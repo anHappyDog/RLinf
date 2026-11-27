@@ -814,7 +814,7 @@ def get_lr_scheduler(
         # the optimizer's base lr (the peak).
         from torch.optim.lr_scheduler import LambdaLR
 
-        base_lr = optimizer.param_groups[0]["lr"]
+        base_lr = max(group["lr"] for group in optimizer.param_groups)
         if min_lr_rate is not None:
             min_mult = min_lr_rate
         elif min_lr and base_lr > 0:

@@ -588,7 +588,7 @@ class FSDPModelManager:
                         mult = float(value)
                         break
                 grouped.setdefault(base_lr * mult, []).append(param)
-            for lr_value, params in sorted(grouped.items()):
+            for lr_value, params in sorted(grouped.items(), reverse=True):
                 param_groups.append({"params": params, "lr": lr_value, "betas": betas})
             self._logger.info(
                 f"[FSDP] Applied lr_multipliers={dict(lr_multipliers)} -> "

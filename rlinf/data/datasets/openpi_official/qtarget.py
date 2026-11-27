@@ -137,6 +137,12 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         zero_loss_groups_path: str | Path | None = None,
         auxiliary_view_keep_prob: float | None = None,
         auxiliary_view_seed: int = 0,
+        external_slot_swap_prob: float = 0.0,
+        wrist_geom_aug: bool = False,
+        sim2real_photometric_aug: bool = False,
+        external_bg_aug: bool = False,
+        state_qpos_dropout_prob: float = 0.0,
+        state_qpos_noise_std: float = 0.0,
         **kwargs: Any,
     ) -> None:
         assets = qtarget_assets(manifest_dir)
@@ -151,11 +157,37 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             0 <= auxiliary_view_keep_prob <= 1
         ):
             raise ValueError("Expected auxiliary_view_keep_prob in [0, 1]")
+        if not (0.0 <= external_slot_swap_prob <= 1.0):
+            raise ValueError("Expected external_slot_swap_prob in [0, 1]")
+        if not (0.0 <= state_qpos_dropout_prob <= 1.0):
+            raise ValueError("Expected state_qpos_dropout_prob in [0, 1]")
+        if state_qpos_noise_std < 0.0:
+            raise ValueError("Expected state_qpos_noise_std >= 0")
         self.auxiliary_view_keep_prob = auxiliary_view_keep_prob
         self.auxiliary_view_seed = auxiliary_view_seed
+        self.external_slot_swap_prob = float(external_slot_swap_prob)
+        self.wrist_geom_aug = bool(wrist_geom_aug)
+        self.sim2real_photometric_aug = bool(sim2real_photometric_aug)
+        self.external_bg_aug = bool(external_bg_aug)
+        self.state_qpos_dropout_prob = float(state_qpos_dropout_prob)
+        self.state_qpos_noise_std = float(state_qpos_noise_std)
         if auxiliary_view_keep_prob is not None:
             self.manifest_fingerprint += (
                 f":auxiliary_view={auxiliary_view_keep_prob}:{auxiliary_view_seed}"
+            )
+        if (
+            self.external_slot_swap_prob
+            or self.wrist_geom_aug
+            or self.sim2real_photometric_aug
+            or self.external_bg_aug
+            or self.state_qpos_dropout_prob
+            or self.state_qpos_noise_std
+        ):
+            self.manifest_fingerprint += (
+                f":sim2real=swap={self.external_slot_swap_prob}"
+                f":wrist={self.wrist_geom_aug}:photo={self.sim2real_photometric_aug}"
+                f":bg={self.external_bg_aug}:drop={self.state_qpos_dropout_prob}"
+                f":noise={self.state_qpos_noise_std}"
             )
         self.action_width = width
         self.time_grid = self.assets["normalization"].get("time_grid")
@@ -313,6 +345,34 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         value = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big")
         return value < probability * 2**64
 
+    def _swap_external_slots(self, catalog_id: str, epoch: int) -> bool:
+        probability = self.external_slot_swap_prob
+        if probability <= 0.0:
+            return False
+        if probability >= 1.0:
+            return True
+        key = f"{self.auxiliary_view_seed}:swap:{epoch}:{catalog_id}".encode()
+        value = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big")
+        return value < probability * 2**64
+
+    def _apply_train_state_perturbation(
+        self, state: np.ndarray, rng: np.random.Generator
+    ) -> np.ndarray:
+        if self.split != "train" or (
+            self.state_qpos_dropout_prob <= 0.0 and self.state_qpos_noise_std <= 0.0
+        ):
+            return state
+        out = state.copy()
+        if self.state_qpos_dropout_prob > 0.0 and rng.random() < self.state_qpos_dropout_prob:
+            out[:7] = 0.0
+        elif self.state_qpos_noise_std > 0.0:
+            out[:7] = np.clip(
+                out[:7] + rng.normal(0.0, self.state_qpos_noise_std, size=7).astype(np.float32),
+                -1.5,
+                1.5,
+            )
+        return out
+
     def __getitem__(
         self, index: int | tuple[int, int] | tuple[int, None, int]
     ) -> dict:
@@ -329,6 +389,19 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             else:
                 index, global_position = index
                 rng = np.random.default_rng(global_position)
+        sample_rng = (
+            rng
+            if rng is not None
+            else np.random.default_rng(
+                int.from_bytes(
+                    hashlib.blake2b(
+                        f"{self.auxiliary_view_seed}:aug:{epoch}:{index}".encode(),
+                        digest_size=8,
+                    ).digest(),
+                    "big",
+                )
+            )
+        )
         row, frame, state, state_mask, actions, loss_mask, clock, target_times = (
             self.raw_item(index)
         )
@@ -336,11 +409,15 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         state, actions, loss_mask = normalize_qtarget_sample(
             state, state_mask, actions, loss_mask, stats, self.model_adapter
         )
+        # Apply qpos perturbation only after ee_local encoding uses exact physical state.
+        state = self._apply_train_state_perturbation(state, sample_rng)
         images, camera_features, heatmap = self.read_images(
             row,
             frame,
             rng=rng,
             include_auxiliary=self._keep_auxiliary_view(row["catalog_id"], epoch),
+            swap_external_slots=self._swap_external_slots(row["catalog_id"], epoch),
+            aug_rng=sample_rng,
         )
         observation = {
             "state": state,
@@ -415,12 +492,15 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         *,
         rng: np.random.Generator | None = None,
         include_auxiliary: bool = True,
+        swap_external_slots: bool = False,
+        aug_rng: np.random.Generator | None = None,
     ) -> tuple[dict, dict, np.ndarray | None]:
         """Read role-routed views and the aligned cue at the observation timestamp."""
         from rlinf.data.datasets.video import VideoFrameCache
 
         from .camera_index import MolmoCameraIndex
         from .image import (
+            augment_sim2real_image,
             camera_feature,
             camera_role,
             preprocess_molmo_image,
@@ -446,6 +526,15 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                 video for video in videos if camera_role(video) == "wrist"
             ]
         selected = select_camera_slots(videos, randomize=self.split == "train", rng=rng)
+        if (
+            swap_external_slots
+            and "base_0_rgb" in selected
+            and "base_1_rgb" in selected
+        ):
+            selected["base_0_rgb"], selected["base_1_rgb"] = (
+                selected["base_1_rgb"],
+                selected["base_0_rgb"],
+            )
         if self._video_cache is None:
             self._video_cache = VideoFrameCache(self.video_cache_files)
         video_feature = row.get("video_timestamp_feature")
@@ -462,6 +551,12 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             video_offset = frame / row["fps"]
         images, features = {}, {}
         heatmap = None
+        has_image_aug = self.split == "train" and (
+            self.wrist_geom_aug
+            or self.sim2real_photometric_aug
+            or self.external_bg_aug
+        )
+        effective_aug_rng = aug_rng if aug_rng is not None else np.random.default_rng()
         for slot, video in selected.items():
             if slot == "base_1_rgb" and not include_auxiliary:
                 continue
@@ -487,7 +582,21 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                     heatmap = target_heatmap(pixels.shape, points)
                 else:
                     pixels = target_region(pixels, points)
-            images[slot] = preprocess_molmo_image(pixels)
+            if has_image_aug:
+
+                def apply_aug(crop: np.ndarray, *, _slot: str = slot) -> np.ndarray:
+                    return augment_sim2real_image(
+                        crop,
+                        slot=_slot,
+                        rng=effective_aug_rng,
+                        wrist_geom_aug=self.wrist_geom_aug,
+                        photometric_aug=self.sim2real_photometric_aug,
+                        external_bg_aug=self.external_bg_aug,
+                    )
+
+                images[slot] = preprocess_molmo_image(pixels, post_crop_fn=apply_aug)
+            else:
+                images[slot] = preprocess_molmo_image(pixels)
             features[slot] = feature
         return images, features, heatmap
 

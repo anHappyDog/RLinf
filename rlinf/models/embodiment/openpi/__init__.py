@@ -295,10 +295,21 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         load_base_safetensors(model, safetensors_path)
 
     _freeze_after_load(model, task)
-    if bool(OmegaConf.select(model_cfg, "freeze_vision", default=False)):
+    freeze_vision = bool(OmegaConf.select(model_cfg, "freeze_vision", default=False))
+    if freeze_vision:
         model.img.requires_grad_(False)
         # The checkpoint's vision_tower excludes the multimodal projection.
         model.img.head.requires_grad_(True)
+    else:
+        vision_lr_scale = OmegaConf.select(model_cfg, "vision_lr_scale", default=None)
+        if vision_lr_scale is not None:
+            scale = float(vision_lr_scale)
+            if not (0.0 < scale <= 1.0):
+                raise ValueError(
+                    f"Expected actor.model.openpi.vision_lr_scale in (0, 1], got {scale}"
+                )
+            if scale < 1.0:
+                model.lr_multipliers = {"img.head": 1.0, "img.": scale}
 
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path

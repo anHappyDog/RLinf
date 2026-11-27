@@ -14,17 +14,105 @@
 
 """Image geometry used by the published MolmoBot policy."""
 
+from collections.abc import Callable
+
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
+
+
+def augment_sim2real_image(
+    image: np.ndarray,
+    *,
+    slot: str,
+    rng: np.random.Generator,
+    wrist_geom_aug: bool = False,
+    photometric_aug: bool = False,
+    external_bg_aug: bool = False,
+) -> np.ndarray:
+    """Apply training-only Sim-to-Real shortcut-breaking augmentations at crop scale."""
+    out = image
+    h, w = out.shape[:2]
+
+    if external_bg_aug and slot != "left_wrist_0_rgb" and rng.random() < 0.7:
+        void = (out <= 1).all(axis=-1)
+        void_frac = float(void.mean())
+        if 0.02 <= void_frac <= 0.85:
+            c0 = rng.uniform(55.0, 175.0, size=3)
+            c1 = np.clip(c0 + rng.uniform(-35.0, 35.0, size=3), 35.0, 210.0)
+            gx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :, None]
+            gy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+            wx = float(rng.uniform(0.0, 1.0))
+            t = wx * gx + (1.0 - wx) * gy
+            bg = ((1.0 - t) * c0 + t * c1).astype(np.float32)
+            for _ in range(int(rng.integers(2, 6))):
+                tone = rng.uniform(35.0, 200.0, size=3).astype(np.float32)
+                if rng.random() < 0.5:
+                    y0 = int(rng.integers(0, h))
+                    y1 = min(h, y0 + int(rng.integers(4, max(8, h // 8))))
+                    bg[y0:y1, :, :] = 0.55 * bg[y0:y1, :, :] + 0.45 * tone
+                else:
+                    x0 = int(rng.integers(0, w))
+                    x1 = min(w, x0 + int(rng.integers(6, max(10, w // 8))))
+                    bg[:, x0:x1, :] = 0.55 * bg[:, x0:x1, :] + 0.45 * tone
+            out = np.where(void[..., None], np.clip(bg, 0, 255).astype(np.uint8), out)
+
+    if wrist_geom_aug and slot == "left_wrist_0_rgb":
+        pad_y, pad_x = h // 4, w // 4
+        padded = np.pad(out, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="edge")
+        ph, pw = padded.shape[:2]
+        cx, cy = pw * 0.5, ph * 0.5
+        scale = float(rng.uniform(0.82, 1.15))
+        theta = float(np.deg2rad(rng.uniform(-12.0, 12.0)))
+        dx = float(rng.uniform(-0.20, 0.20) * w)
+        dy = float(rng.uniform(-0.15, 0.15) * h)
+        inv_s = 1.0 / scale
+        cos_a = inv_s * float(np.cos(theta))
+        sin_a = inv_s * float(np.sin(theta))
+        a, b = cos_a, sin_a
+        c = cx - a * (cx + dx) - b * (cy + dy)
+        d, e = -sin_a, cos_a
+        f = cy - d * (cx + dx) - e * (cy + dy)
+        warped = Image.fromarray(padded).transform(
+            (pw, ph),
+            Image.Transform.AFFINE,
+            (a, b, c, d, e, f),
+            resample=Image.Resampling.BILINEAR,
+        )
+        out = np.asarray(warped)[pad_y : pad_y + h, pad_x : pad_x + w]
+
+    if photometric_aug:
+        arr = out.astype(np.float32) / 255.0
+        gains = rng.uniform(0.82, 1.18, size=(1, 1, 3)).astype(np.float32)
+        arr = np.clip(arr * gains, 0.0, 1.0)
+        gamma = float(rng.uniform(0.75, 1.30))
+        arr = np.power(arr, gamma) * 255.0 + float(rng.uniform(-15.0, 15.0))
+        if rng.random() < 0.5:
+            sigma = float(rng.uniform(2.0, 8.0))
+            arr = arr + rng.normal(0.0, sigma, size=arr.shape).astype(np.float32)
+        out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+        if rng.random() < 0.25:
+            radius = float(rng.uniform(0.4, 1.1))
+            out = np.asarray(
+                Image.fromarray(out).filter(ImageFilter.GaussianBlur(radius=radius))
+            )
+
+    return out
 
 
 # Crop primitive from allenai/MolmoBot, commit 33c0ca77bf6062a23d60ffd4a6859334c4a46d30,
 # molmobot_pi0/eval/utils.py. Keep its integer rounding and PIL interpolation.
-def preprocess_molmo_image(image: np.ndarray) -> np.ndarray:
+def preprocess_molmo_image(
+    image: np.ndarray,
+    *,
+    post_crop_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> np.ndarray:
     """Apply the official 360x640 center crop and 224x224 letterboxing."""
     from openpi_client.image_tools import resize_with_pad
 
-    return resize_with_pad(_resize_with_crop(image, 360, 640), 224, 224)
+    cropped = _resize_with_crop(image, 360, 640)
+    if post_crop_fn is not None:
+        cropped = post_crop_fn(cropped)
+    return resize_with_pad(cropped, 224, 224)
 
 
 def _resize_with_crop(images: np.ndarray, height: int, width: int) -> np.ndarray:

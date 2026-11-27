@@ -637,11 +637,36 @@ def build_official_mixture_sft_dataloader(
         "numeric_cache_dir": settings.get("numeric_cache_dir"),
     }
     auxiliary_view_keep_prob = settings.get("auxiliary_view_keep_prob")
+    external_slot_swap_prob = (
+        0.0 if eval_dataset else float(settings.get("external_slot_swap_prob", 0.0))
+    )
+    wrist_geom_aug = False if eval_dataset else bool(settings.get("wrist_geom_aug", False))
+    sim2real_photometric_aug = (
+        False if eval_dataset else bool(settings.get("sim2real_photometric_aug", False))
+    )
+    external_bg_aug = (
+        False if eval_dataset else bool(settings.get("external_bg_aug", False))
+    )
+    state_qpos_dropout_prob = (
+        0.0 if eval_dataset else float(settings.get("state_qpos_dropout_prob", 0.0))
+    )
+    state_qpos_noise_std = (
+        0.0 if eval_dataset else float(settings.get("state_qpos_noise_std", 0.0))
+    )
+    epoch_indexed_qtarget = bool(
+        auxiliary_view_keep_prob is not None
+        or external_slot_swap_prob > 0.0
+        or wrist_geom_aug
+        or sim2real_photometric_aug
+        or external_bg_aug
+        or state_qpos_dropout_prob > 0.0
+        or state_qpos_noise_std > 0.0
+    )
     if settings.get("recipe") == "canonical_qtarget":
         from .qtarget import CanonicalQtargetDataset, EpochIndexedQtargetSampler
 
         if (
-            auxiliary_view_keep_prob is not None
+            epoch_indexed_qtarget
             and not eval_dataset
             and (
                 settings.sampling != "weighted"
@@ -649,7 +674,7 @@ def build_official_mixture_sft_dataloader(
             )
         ):
             raise ValueError(
-                "Auxiliary view sampling requires weighted canonical qtarget sampling"
+                "Auxiliary view and Sim-to-Real sampling require weighted canonical qtarget sampling"
             )
 
         dataset = CanonicalQtargetDataset(
@@ -669,6 +694,12 @@ def build_official_mixture_sft_dataloader(
                 else auxiliary_view_keep_prob
             ),
             auxiliary_view_seed=int(cfg.actor.seed),
+            external_slot_swap_prob=external_slot_swap_prob,
+            wrist_geom_aug=wrist_geom_aug,
+            sim2real_photometric_aug=sim2real_photometric_aug,
+            external_bg_aug=external_bg_aug,
+            state_qpos_dropout_prob=state_qpos_dropout_prob,
+            state_qpos_noise_std=state_qpos_noise_std,
             **dataset_kwargs,
         )
     elif settings.get("recipe") == "realized_trajectory":
@@ -729,7 +760,7 @@ def build_official_mixture_sft_dataloader(
         sampler_type = (
             EpochIndexedQtargetSampler
             if settings.get("recipe") == "canonical_qtarget"
-            and auxiliary_view_keep_prob is not None
+            and epoch_indexed_qtarget
             and not eval_dataset
             else MixtureSampler
         )
