@@ -194,6 +194,8 @@ class FrankaPickupCubeEnv(FrankaEnv):
                     0.08,
                 ]
         else:
+            self._end_effector.open()
+            time.sleep(0.8)
             if self.config.auto_home_on_reset:
                 self._arm.reset_joint(self.config.joint_reset_qpos)
             self._franka_state = self._read_robot()

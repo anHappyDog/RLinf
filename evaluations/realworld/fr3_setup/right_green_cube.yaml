@@ -32,9 +32,9 @@ env:
         "142122070838": external
         "233622072915": wrist
       grasp_site_to_control: [0.0, 0.0, -0.0516, 0.0, 0.0, -0.382683432365, 0.923879532511]
-      # Reuse the right-arm box-pick bounds with the measured tabletop Z floor.
-      ee_pose_limit_min: [0.30, -0.40, 0.06762, -3.1416, -3.1416, -3.1416]
-      ee_pose_limit_max: [0.80, 0.40, 0.70, 3.1416, 3.1416, 3.1416]
+      # Expanded XY/Z-max workspace bounds while keeping the measured tabletop Z floor.
+      ee_pose_limit_min: [0.18, -0.55, 0.06762, -3.1416, -3.1416, -3.1416]
+      ee_pose_limit_max: [0.85, 0.55, 0.80, 3.1416, 3.1416, 3.1416]
     video_cfg:
       save_video: true
       include_extra_views: true
