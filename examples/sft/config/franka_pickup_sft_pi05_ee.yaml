@@ -1,0 +1,39 @@
+defaults:
+  - franka_pickup_sft_pi05
+  - _self_
+
+cluster:
+  num_nodes: 3
+  component_placement:
+    actor: 0-15
+
+runner:
+  max_steps: 6144
+  save_interval: ???
+  logger:
+    experiment_name: fixed_scene_ee
+
+data:
+  val_data_paths: null
+  num_workers: 8
+  samples_per_epoch: ???
+
+actor:
+  micro_batch_size: 8
+  global_batch_size: 256
+  model:
+    num_action_chunks: 8
+    action_dim: 10
+    openpi:
+      action_horizon: 8
+      freeze_vision: true
+  optim:
+    lr: 1.0e-5
+    min_lr: 1.0e-6
+    lr_warmup_steps: 256
+    use_fp32_master_params: false
+  fsdp_config:
+    strategy: fsdp
+    sharding_strategy: hybrid_shard
+    hybrid_shard_size: 4
+    use_orig_params: true

@@ -1,0 +1,31 @@
+defaults:
+  - franka_pickup_sft_pi05_ee_bjd_ft3456
+  - _self_
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    actor: 0-15
+
+runner:
+  max_steps: ???
+  save_interval: ???
+  logger:
+    experiment_name: pickup_multiscene_c
+
+data:
+  train_data_paths: ???
+  samples_per_epoch: ???
+  official:
+    auxiliary_view_keep_prob: 0.5
+
+actor:
+  global_batch_size: 384
+  micro_batch_size: 8
+  model:
+    model_path: ???
+  optim:
+    total_training_steps: ???
+  fsdp_config:
+    hybrid_shard_size: 8
+    backward_prefetch: pre

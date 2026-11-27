@@ -1698,13 +1698,17 @@ class EnvOutput:
             else None
         )
 
-        return {
+        observations = {
             "main_images": image_tensor,  # [N_ENV, H, W, C]
             "wrist_images": wrist_image_tensor,  # [N_ENV, H, W, C] or [N_ENV, N_IMG, H, W, C]
             "extra_view_images": extra_view_image_tensor,  # [N_ENV, N_IMG, H, W, C]
             "states": states,
             "task_descriptions": task_descriptions,
         }
+        for key in ("policy_seed", "policy_generation"):
+            if key in obs:
+                observations[key] = obs[key]
+        return observations
 
     def to_dict(self) -> dict[str, Any]:
         return {

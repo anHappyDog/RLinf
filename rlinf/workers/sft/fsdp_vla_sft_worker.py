@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import hashlib
 import json
 import os
 import shutil
@@ -23,9 +24,141 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.config import SupportedModel
 from rlinf.data.datasets.common.epoch import forward_set_epoch
+from rlinf.data.datasets.openpi_official.action_space import EE_REPRESENTATIONS
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def validate_data_transform_contract(source_dir, target_dir, saved_assets) -> dict:
+    """Bind a physical-time transform stage to unchanged prepared sample lists."""
+    from rlinf.data.datasets.openpi_official.time_grid import (
+        PHYSICAL_TIME_GRID,
+        physical_qtarget_recipe,
+    )
+
+    source, target = Path(source_dir), Path(target_dir)
+    old_contract = json.loads((source / "contract.json").read_text())
+    new_contract = json.loads((target / "contract.json").read_text())
+    old_norm = json.loads((source / "normalization.json").read_text())
+    new_norm = json.loads((target / "normalization.json").read_text())
+    if saved_assets["normalization"] != old_norm:
+        raise ValueError(
+            "Transform-stage source statistics do not match the checkpoint"
+        )
+    source_hash = _file_sha256(source / "contract.json")
+    if new_norm["source_contract_sha256"] != source_hash:
+        raise ValueError(
+            "Physical-time preparation is not bound to the source contract"
+        )
+    manifests = {}
+    for name in ("train.jsonl", "val.jsonl", "test.jsonl"):
+        expected = old_contract["files"][name]
+        if new_contract["files"][name] != expected or any(
+            _file_sha256(root / name) != expected for root in (source, target)
+        ):
+            raise ValueError(f"Transform-stage sample list changed: {name}")
+        manifests[name] = expected
+    for root, contract in ((source, old_contract), (target, new_contract)):
+        if (
+            _file_sha256(root / "normalization.json")
+            != contract["files"]["normalization.json"]
+        ):
+            raise ValueError("Transform-stage normalization differs from its contract")
+    for key in (
+        "action_horizon",
+        "action_dim",
+        "sampling_unit",
+        "model_adapter",
+        "approved_manifest_sha256",
+    ):
+        if old_norm[key] != new_norm[key]:
+            raise ValueError(f"Transform-stage representation changed: {key}")
+    if (
+        old_norm["action_horizon"] != 16
+        or old_norm["action_dim"] != 8
+        or old_norm["model_adapter"] != {"action_representation": "joint_delta"}
+    ):
+        raise ValueError(
+            "Transform-stage continuation requires joint_delta action8/H16"
+        )
+    if (
+        new_norm["target_recipe"] != physical_qtarget_recipe(old_norm["target_recipe"])
+        or new_norm.get("time_grid") != PHYSICAL_TIME_GRID
+    ):
+        raise ValueError(
+            "Transform-stage continuation requires the approved 16Hz physical grid"
+        )
+    if old_norm["schemas"].keys() != new_norm["schemas"].keys():
+        raise ValueError("Transform-stage sources differ from the checkpoint")
+    for schema, old in old_norm["schemas"].items():
+        new = new_norm["schemas"][schema]
+        for key in ("weight", "robot_identity"):
+            if old[key] != new[key]:
+                raise ValueError(
+                    f"Transform-stage source identity or weight changed: {schema}/{key}"
+                )
+        for key in ("state", "action"):
+            if old[key]["transform"] != new[key]["transform"] or any(
+                len(new[key][statistic]) != 8
+                for statistic in ("mean", "std", "q01", "q99")
+            ):
+                raise ValueError(
+                    f"Transform-stage canonical units changed: {schema}/{key}"
+                )
+    return {
+        "source_prepared_dir": str(source),
+        "prepared_dir": str(target),
+        "source_contract_sha256": source_hash,
+        "manifest_sha256": manifests,
+        "old_normalization_sha256": old_contract["files"]["normalization.json"],
+        "new_normalization_sha256": new_contract["files"]["normalization.json"],
+        "old_target_recipe": old_norm["target_recipe"],
+        "new_target_recipe": new_norm["target_recipe"],
+        "old_time_grid": old_norm.get("time_grid"),
+        "new_time_grid": new_norm["time_grid"],
+        "weights": {
+            schema: value["weight"] for schema, value in old_norm["schemas"].items()
+        },
+        "bitwise_resume": False,
+        "restore_policy": "checkpoint model, Adam, scheduler and rank RNG; unchanged delivered sample prefix",
+    }
+
+
+def data_transform_sampler_state(reader, expected, saved_fingerprint, micro_batch_size):
+    """Rebind only the fingerprint after validating the delivered prefix."""
+    if reader["_steps_since_snapshot"] != 0 or reader["_iterator_finished"]:
+        raise ValueError(
+            "Transform-stage resume requires a complete active reader snapshot"
+        )
+    delivered = reader["_snapshot"]["_main_snapshot"]["_sampler_iter_state"]
+    state = dict(delivered["sampler_state"])
+    if state["manifest_fingerprint"] != saved_fingerprint:
+        raise ValueError(
+            "Transform-stage sampler does not match the checkpoint contract"
+        )
+    for key, value in expected.items():
+        if (
+            key not in {"epoch", "position", "manifest_fingerprint"}
+            and state.get(key) != value
+        ):
+            raise ValueError(f"Transform-stage sampler identity changed: {key}")
+    position = delivered["samples_yielded"]
+    budget = expected["global_samples"] // expected["world_size"]
+    if position != state["position"] or not 0 <= position <= budget:
+        raise ValueError(
+            "Transform-stage resume requires a valid delivered sample prefix"
+        )
+    state["manifest_fingerprint"] = expected["manifest_fingerprint"]
+    return state
 
 
 class _ProfiledDataIterator:
@@ -39,13 +172,50 @@ class _ProfiledDataIterator:
 
 class FSDPVlaSftWorker(FSDPSftWorker):
     def __init__(self, cfg: DictConfig):
+        if (
+            cfg.actor.get("physical_micro_batch_size") is not None
+            and cfg.data.get("type") != "official_mixture"
+        ):
+            raise ValueError(
+                "Physical microbatch partitioning requires the official mixture loader"
+            )
         super().__init__(cfg)
+        if cfg.actor.get("physical_micro_batch_size") is not None:
+            self.micro_batch_size = int(self.data_loader.batch_size)
+            self.gradient_accumulation = (
+                self.global_batch_size // self.micro_batch_size // self._world_size
+            )
+            self.log_info(
+                f"Logical microbatch={cfg.actor.micro_batch_size}; "
+                f"physical microbatch={self.micro_batch_size}, "
+                f"physical accumulation={self.gradient_accumulation}, "
+                f"global batch={self.global_batch_size}"
+            )
         self._mixture_exposure = {"schemas": {}, "groups": {}}
         self._world_size_migrations = []
+        self._data_transform_migrations = []
         self._short_profiler = None
         self._short_profile_steps = 0
 
     def _dataset_loss_components(self):
+        if self.cfg.data.official.get("recipe") == "canonical_qtarget":
+            dataset = self.data_loader.dataset
+            adapter = dataset.model_adapter
+            if dataset.assets.get("loss_contract", {}).get("name") == "official_full32":
+                return (
+                    ("", slice(None)),
+                    ("/physical8", slice(0, 8)),
+                    ("/padding24", slice(8, 32)),
+                    ("/joint7", slice(0, 7)),
+                    ("/gripper1", slice(7, 8)),
+                )
+            if adapter.get("action_representation") in EE_REPRESENTATIONS:
+                return (
+                    ("", slice(None)),
+                    ("/position3", slice(0, 3)),
+                    ("/rotation6", slice(3, 9)),
+                    ("/gripper1", slice(9, 10)),
+                )
         if self.cfg.data.official.get("recipe") in (
             "realized_trajectory",
             "canonical_qtarget",
@@ -231,6 +401,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             was_training = self.model.training
             self.model.eval()
             totals = torch.zeros(2, device=self.device, dtype=torch.float64)
+            target_aux_totals = None
             if official:
                 schemas = self.eval_data_loader.dataset.schemas
                 dataset_totals = torch.zeros(
@@ -260,6 +431,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                         self._accumulate_dataset_loss(
                             dataset_totals, batch, output["loss_statistics"], schemas
                         )
+                        if "target_aux_statistics" in output:
+                            stats = output["target_aux_statistics"].detach().double()
+                            if target_aux_totals is None:
+                                target_aux_totals = torch.zeros_like(stats)
+                            target_aux_totals += stats
+                            loss = output["action_loss"]
                     count = batch["actions"].shape[0]
                     totals[0] += loss.detach().double() * count
                     totals[1] += count
@@ -271,6 +448,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             metrics = {metric: (totals[0] / totals[1]).item()}
             if official:
                 metrics.update(self._reduce_dataset_loss(dataset_totals, schemas))
+            if target_aux_totals is not None:
+                torch.distributed.all_reduce(target_aux_totals)
+                error_sum, valid_count, count = target_aux_totals.tolist()
+                metrics["target_aux_valid_fraction"] = valid_count / count
+                if valid_count:
+                    metrics["target_aux_mae_m"] = error_sum / valid_count
             return metrics
 
     def get_train_model_output(self, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -340,6 +523,10 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     (root / "world_size_migrations.json").write_text(
                         json.dumps(self._world_size_migrations, indent=2) + "\n"
                     )
+                if self._data_transform_migrations:
+                    (root / "data_transform_migrations.json").write_text(
+                        json.dumps(self._data_transform_migrations, indent=2) + "\n"
+                    )
                 model_path = Path(self.cfg.actor.model.model_path)
                 source_assets = next(
                     model_path / directory
@@ -406,15 +593,16 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
             torch.distributed.barrier()
 
-    def _migrate_realized_data(self, load_path: str, exposures: list[dict]) -> dict:
+    def _migrate_official_data(self, load_path: str, exposures: list[dict]) -> dict:
+        from rlinf.data.datasets.openpi.mixture import MixtureSampler
         from rlinf.data.datasets.openpi.realized_trajectory import (
             RealizedTrajectorySampler,
         )
 
         sampler = self.data_loader.sampler
-        if not isinstance(sampler, RealizedTrajectorySampler):
+        if not isinstance(sampler, (MixtureSampler, RealizedTrajectorySampler)):
             raise ValueError(
-                "World-size migration requires the realized trajectory sampler"
+                "World-size migration requires a weighted or realized trajectory sampler"
             )
         all_states = torch.load(Path(load_path) / "data.pt", weights_only=False)
         if len(all_states) != len(exposures):
@@ -461,7 +649,8 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                 "checkpoint": str(Path(load_path)),
                 "historical_exposure_samples": total_exposure,
                 "historical_exposure_owner_rank": 0,
-                "rng_policy": "reinitialize all ranks with actor.seed + rank",
+                "rng_policy": "restore saved RNG for surviving ranks; seed added ranks",
+                "checkpoint_world_size": len(exposures),
                 "actor_seed": int(self.cfg.actor.seed),
                 "bitwise_resume": False,
             }
@@ -471,6 +660,24 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def load_checkpoint(self, load_path: str) -> None:
         migration = None
+        transform_receipt = None
+        transform_states = None
+        transform_requested = self.cfg.runner.get("resume_data_transform_change", False)
+        transform_history = Path(load_path) / "data_transform_migrations.json"
+        self._data_transform_migrations = (
+            json.loads(transform_history.read_text())
+            if transform_history.exists()
+            else []
+        )
+        if transform_requested and (
+            self.cfg.data.get("type") != "official_mixture"
+            or self.cfg.data.official.get("recipe") != "canonical_qtarget"
+            or self.cfg.runner.get("resume_world_size_migration", False)
+            or not isinstance(self.data_loader, StatefulDataLoader)
+        ):
+            raise ValueError(
+                "Data-transform continuation requires a same-world canonical-qtarget stateful loader"
+            )
         migration_path = Path(load_path) / "world_size_migrations.json"
         self._world_size_migrations = (
             json.loads(migration_path.read_text()) if migration_path.exists() else []
@@ -478,10 +685,11 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         migrate = self.cfg.get("runner", {}).get("resume_world_size_migration", False)
         if migrate and (
             self.cfg.data.get("type") != "official_mixture"
-            or self.cfg.data.official.get("recipe") != "realized_trajectory"
+            or self.cfg.data.official.get("recipe")
+            not in ("canonical_qtarget", "realized_trajectory")
         ):
             raise ValueError(
-                "World-size migration is supported only for official realized trajectories"
+                "World-size migration requires official canonical targets or realized trajectories"
             )
         if self.cfg.data.get("type") == "official_mixture":
             root = Path(load_path)
@@ -498,20 +706,107 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                         "Checkpoint trajectory recipe or normalization differs from this dataset"
                     )
             contract = json.loads((root / "official_data_contract.json").read_text())
-            if (
+            contract_changed = (
                 contract["manifest_fingerprint"]
                 != self.data_loader.dataset.manifest_fingerprint
-            ):
+            )
+            if contract_changed and not transform_requested:
                 raise ValueError(
                     "Official mixture checkpoint data contract differs from this dataset"
                 )
             exposures = json.loads((root / "official_exposure.json").read_text())
+            if transform_requested:
+                if (
+                    len(exposures) != self._world_size
+                    or self.cfg.actor.model.action_dim != 32
+                    or self.cfg.actor.model.num_action_chunks != 16
+                ):
+                    raise ValueError(
+                        "Data-transform continuation requires the checkpoint world size and action32/H16 model"
+                    )
+                if (
+                    Path(
+                        self.cfg.actor.model.openpi_official.qtarget_manifest_dir
+                    ).resolve()
+                    != self.data_loader.dataset.root.resolve()
+                ):
+                    raise ValueError(
+                        "Model and loader must use the same transformed statistics"
+                    )
+                if not (root / "rng.pt").is_file():
+                    raise ValueError(
+                        "Data-transform continuation requires the checkpoint rank RNG states"
+                    )
+                if contract_changed:
+                    result = [None]
+                    if self._rank == 0:
+                        try:
+                            saved_assets = json.loads(
+                                (
+                                    root / "upstream_assets" / "canonical_qtarget.json"
+                                ).read_text()
+                            )
+                            result[0] = {
+                                "receipt": validate_data_transform_contract(
+                                    self.cfg.runner.resume_data_transform_source_dir,
+                                    self.data_loader.dataset.root,
+                                    saved_assets,
+                                )
+                            }
+                        except Exception as error:
+                            result[0] = {"error": repr(error)}
+                    torch.distributed.broadcast_object_list(result, src=0)
+                    if "error" in result[0]:
+                        raise ValueError(
+                            f"Data-transform contract rejected: {result[0]['error']}"
+                        )
+                    transform_receipt = {
+                        **result[0]["receipt"],
+                        "checkpoint": str(root),
+                        "old_manifest_fingerprint": contract["manifest_fingerprint"],
+                        "new_manifest_fingerprint": self.data_loader.dataset.manifest_fingerprint,
+                        "actor_seed": int(self.cfg.actor.seed),
+                        "world_size": self._world_size,
+                        "global_batch_size": self.global_batch_size,
+                    }
+                transform_states = torch.load(root / "data.pt", weights_only=False)
+                if len(transform_states) != self._world_size:
+                    raise ValueError(
+                        "Data-transform reader rank count differs from the checkpoint"
+                    )
+                expected = self.data_loader.sampler.state_dict()
+                adapted = [
+                    data_transform_sampler_state(
+                        reader,
+                        {**expected, "rank": rank},
+                        contract["manifest_fingerprint"],
+                        self.micro_batch_size,
+                    )
+                    for rank, reader in enumerate(transform_states)
+                ]
+                if len({(item["epoch"], item["position"]) for item in adapted}) != 1:
+                    raise ValueError(
+                        "Data-transform checkpoint readers do not share one delivered prefix"
+                    )
+                transform_states = adapted
+                if transform_receipt is not None:
+                    transform_receipt.update(
+                        sampler_epoch=adapted[0]["epoch"],
+                        rank_sample_position=adapted[0]["position"],
+                        target_micro_batch_size=self.micro_batch_size,
+                        first_epoch_tail_samples_per_rank=(
+                            expected["global_samples"] // self._world_size
+                            - adapted[0]["position"]
+                        )
+                        % self.micro_batch_size,
+                    )
+                    self._data_transform_migrations.append(transform_receipt)
             if len(exposures) != self._world_size:
                 if not migrate:
                     raise ValueError(
                         "Official mixture exact resume requires the original world size"
                     )
-                migration = self._migrate_realized_data(load_path, exposures)
+                migration = self._migrate_official_data(load_path, exposures)
             else:
                 self._mixture_exposure = exposures[self._rank]
         assets = Path(load_path) / "mixture_assets"
@@ -546,6 +841,9 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             self.data_iter = None
             seed_everything(self.cfg.actor.seed + self._rank)
             self.data_iter = iter(self.data_loader)
+            if self._rank < migration["checkpoint_world_size"]:
+                rng_states = torch.load(Path(load_path) / "rng.pt", weights_only=False)
+                set_rng_state(rng_states[self._rank])
             self._data_epoch = self.data_loader.sampler.epoch
             self._data_iter_offset = (
                 migration["new_rank_position"] // self.micro_batch_size
@@ -563,15 +861,34 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             state = all_states[self._rank]
             self.data_iter = None
             rebatch = self.cfg.runner.get("resume_rebatch", False)
-            if rebatch:
+            if transform_requested:
+                sampler_state = transform_states[self._rank]
+                self.data_loader.sampler.load_state_dict(sampler_state)
+                self._data_iter_offset = (
+                    sampler_state["position"] // self.micro_batch_size
+                )
+                if self._rank == 0:
+                    receipt_dir = (
+                        Path(self.cfg.runner.logger.log_path)
+                        / self.cfg.runner.logger.experiment_name
+                    )
+                    receipt_dir.mkdir(parents=True, exist_ok=True)
+                    (receipt_dir / "data_transform_migrations.json").write_text(
+                        json.dumps(self._data_transform_migrations, indent=2) + "\n"
+                    )
+                self.log_info(
+                    "Data-transform stage restores Adam/scheduler/RNG and the delivered sampler prefix; bitwise_resume=False"
+                )
+            elif rebatch:
                 if (
                     self.cfg.data.get("type") != "official_mixture"
-                    or self.cfg.data.official.get("recipe") != "realized_trajectory"
+                    or self.cfg.data.official.get("recipe")
+                    not in ("realized_trajectory", "canonical_qtarget")
                     or state["_steps_since_snapshot"] != 0
                     or state["_iterator_finished"]
                 ):
                     raise ValueError(
-                        "Rebatch requires a complete active realized-trajectory reader snapshot"
+                        "Rebatch requires a complete active official-mixture reader snapshot"
                     )
                 delivered = state["_snapshot"]["_main_snapshot"]["_sampler_iter_state"]
                 sampler_state = delivered["sampler_state"]
@@ -586,7 +903,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                 self.data_loader.sampler.load_state_dict(sampler_state)
                 self._data_iter_offset = position // self.micro_batch_size
                 self.log_info(
-                    f"Rebatch reader from delivered position {position} with micro batch {self.micro_batch_size}; checkpoint RNG retained"
+                    f"Rebatch reader from delivered position {position} with micro batch {self.micro_batch_size}; checkpoint RNG retained; worker augmentation RNG was not saved; bitwise_resume=False"
                 )
             else:
                 self.data_loader.load_state_dict(state)

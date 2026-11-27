@@ -66,6 +66,11 @@ class KeyboardEvalControlWrapper(KeyboardSession):
             for key in self.listener.pop_pressed_keys():
                 if key == "a":
                     self._reset_inner_counters()
+                    read_start = getattr(
+                        self.env.unwrapped, "read_eval_start_observation", None
+                    )
+                    if read_start is not None:
+                        obs = self._last_obs = read_start()
                     self._running = True
                     self.log("Key 'a' pressed; starting rollout.")
                     return obs, info

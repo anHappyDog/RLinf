@@ -39,6 +39,7 @@ infer_benchmark() {
     local config_name="$1"
     case "${config_name}" in
         behavior_*|behavior-* ) echo "behavior" ;;
+        molmobot_*|molmobot-* ) echo "molmobot" ;;
         libero_*|libero-* ) echo "libero" ;;
         robotwin_*|robotwin-* ) echo "robotwin" ;;
         realworld_*|realworld-* ) echo "realworld" ;;
@@ -68,11 +69,12 @@ run_eval_cmd() {
         python "${SRC_FILE}"
         --config-path "${config_path}/"
         --config-name "${config_name}"
-        "runner.logger.log_path=${log_dir}"
     )
     if [ ${#extra_args[@]} -gt 0 ]; then
         cmd+=("${extra_args[@]}")
     fi
+
+    cmd+=("runner.logger.log_path=${log_dir}")
 
     echo "${cmd[*]}" | tee "${log_file}"
     "${cmd[@]}" 2>&1 | tee -a "${log_file}"
@@ -197,7 +199,7 @@ else
 fi
 
 echo "Using Python at $(which python)"
-LOG_DIR="${REPO_PATH}/logs/$(date +'%Y%m%d-%H:%M:%S')-${CONFIG_NAME}"
+LOG_DIR="${RLINF_LOG_DIR:-${REPO_PATH}/logs/$(date +'%Y%m%d-%H:%M:%S')-${CONFIG_NAME}}"
 
 MEGA_LOG_FILE="${LOG_DIR}/eval_embodiment.log"
 

@@ -29,6 +29,7 @@ class SupportedEnvType(Enum):
     ROBOTWIN = "robotwin"
     ISAACLAB = "isaaclab"
     METAWORLD = "metaworld"
+    MOLMOBOT = "molmobot"
     BEHAVIOR = "behavior"
     CALVIN = "calvin"
     ROBOCASA = "robocasa"
@@ -129,6 +130,10 @@ def get_env_cls(env_type: str, env_cfg=None):
         from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv
 
         return MetaWorldEnv
+    elif env_type == SupportedEnvType.MOLMOBOT:
+        from rlinf.envs.sim.molmobot.molmobot_env import MolmoBotEnv
+
+        return MolmoBotEnv
     elif env_type == SupportedEnvType.BEHAVIOR:
         from rlinf.envs.sim.behavior.behavior_env import BehaviorEnv
 

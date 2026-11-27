@@ -1,0 +1,112 @@
+defaults:
+  - model/pi0_5@rollout.model
+  - _self_
+  - optional fr3_setup: null
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env:
+      node_group: franka
+      placement: 0
+    rollout: 0
+  node_groups:
+    - label: franka
+      node_ranks: 0
+      hardware:
+        type: Franka
+        configs:
+          - node_rank: 0
+            disable_validate: true
+            backend: franky
+            robot_ip: null
+            camera_type: realsense
+            camera_serials: [dummy-exterior, dummy-wrist]
+            gripper_type: robotiq
+            gripper_connection: null
+
+runner:
+  task_type: embodied_eval
+  only_eval: true
+  val_check_interval: -1
+  ckpt_path: null
+  logger:
+    log_path: ???
+    project_name: rlinf
+    experiment_name: fr3_pickup_cube_pi05
+    logger_backends: [tensorboard]
+
+env:
+  group_name: EnvGroup
+  enable_offload: false
+  eval:
+    env_type: real
+    rollout_epoch: 3
+    total_num_envs: 1
+    auto_reset: false
+    ignore_terminations: false
+    # Align the standard 300-step Franka horizon to a complete H8 chunk.
+    max_episode_steps: 296
+    max_steps_per_rollout_epoch: 296
+    seed: 0
+    group_size: 1
+    is_eval: true
+    use_fixed_reset_state_ids: false
+    main_image_key: external
+    teleop: none
+    keyboard_reward_wrapper: eval_control
+    keyboard_device: null
+    init_params:
+      id: FrankaPickupCubeEnv-v1
+    override_cfg:
+      is_dummy: true
+      recorded_observation: null
+      task_description: Pick up the cube.
+      enable_camera_player: false
+      camera_names:
+        dummy-exterior: external
+        dummy-wrist: wrist
+      step_frequency: 15.151515151515152
+      max_num_steps: ${env.eval.max_episode_steps}
+      # Supply measured frame calibration and safe motion settings for the live run.
+      grasp_site_to_control: null
+      ee_pose_limit_min: null
+      ee_pose_limit_max: null
+    video_cfg:
+      save_video: false
+      video_base_dir: ${runner.logger.log_path}/video
+      fps: 15
+      info_on_video: false
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  generation_backend: huggingface
+  recompute_logprobs: false
+  collect_prev_infos: false
+  collect_final_values: false
+  enable_offload: false
+  pipeline_stage_num: 1
+  model:
+    model_path: ${oc.env:REPO_PATH}/../models/pi05_pickup_ee_renorm_step864
+    precision: bf16
+    action_dim: 10
+    num_action_chunks: 8
+    num_steps: 10
+    openpi:
+      task: eval
+      config_name: molmobot_pickup
+      action_horizon: 8
+      use_wrist_image: true
+      discrete_state_input: true
+      max_token_len: 200
+      attention_backend: eager
+      torch_compile: false

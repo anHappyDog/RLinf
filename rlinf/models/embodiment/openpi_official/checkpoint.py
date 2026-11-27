@@ -53,13 +53,19 @@ def export_core_weights(
     os.replace(partial_path, output_path)
 
 
-def export_checkpoint(actor_dir: str | Path, output_dir: str | Path) -> dict:
+def export_checkpoint(
+    actor_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    strip_target_position_head: bool = False,
+) -> dict:
     """Create an exclusive official checkpoint, retaining failed output for inspection.
 
     The actor directory must contain ``model_state_dict/full_weights.pt`` and
     ``upstream_assets``.
     ``EXPORT.json`` is written only after the official weight file is complete.
     Model construction and restoration run on CPU and do not read base weights.
+    The optional target-position readout is used only for training.
     """
     from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
     from safetensors import safe_open
@@ -75,6 +81,18 @@ def export_checkpoint(actor_dir: str | Path, output_dir: str | Path) -> dict:
     core.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     source = actor_dir / "model_state_dict" / "full_weights.pt"
     state = torch.load(source, map_location="cpu", weights_only=True)
+    stripped_keys = []
+    if strip_target_position_head:
+        stripped_keys = [
+            "core.target_position_head.weight",
+            "core.target_position_head.bias",
+        ]
+        for name in stripped_keys:
+            if name not in state:
+                raise ValueError(f"Expected training-only readout parameter {name}")
+            del state[name]
+    if "core.target_heatmap_proj.weight" in state:
+        core.enable_target_heatmap()
     weights_path = output_dir / "model.safetensors"
     export_core_weights(core, state, weights_path)
     with weights_path.open("rb") as stream:
@@ -107,6 +125,8 @@ def export_checkpoint(actor_dir: str | Path, output_dir: str | Path) -> dict:
         "precision": "upstream selective bfloat16; original float32 projections retained",
         "base_weights_loaded": False,
     }
+    if stripped_keys:
+        result["stripped_training_keys"] = stripped_keys
     trajectory_path = output_dir / "assets" / "realized_trajectory.json"
     if trajectory_path.is_file():
         trajectory = json.loads(trajectory_path.read_text())
@@ -117,7 +137,27 @@ def export_checkpoint(actor_dir: str | Path, output_dir: str | Path) -> dict:
     qtarget_path = output_dir / "assets" / "canonical_qtarget.json"
     if qtarget_path.is_file():
         qtarget = json.loads(qtarget_path.read_text())
+        representation = (
+            qtarget["normalization"]
+            .get("model_adapter", {})
+            .get("action_representation", "absolute")
+        )
+        result["model_action_representation"] = representation
+        if "sampler_contract" in qtarget:
+            result["sampler_contract"] = qtarget["sampler_contract"]
+        if "loss_contract" in qtarget:
+            result["loss_contract"] = qtarget["loss_contract"]
         result["action_target"] = "absolute joint qtarget rad7 and gripper closedness01"
+        if representation == "ee_delta_pose6d":
+            result["action_target"] = (
+                "chunk-anchor-relative end-effector delta position in base frame, "
+                "spatial rotation6d and gripper closedness01"
+            )
+        elif representation == "ee_local_delta_pose6d":
+            result["action_target"] = (
+                "chunk-anchor-relative end-effector delta position in end-effector local frame, "
+                "body-frame rotation6d and gripper closedness01"
+            )
         result["target_recipe"] = qtarget["recipe"]
         result["normalization"] = "source-routed train-only canonical statistics"
         result["inference_loader"] = "rlinf.models.embodiment.openpi_official.get_model"
@@ -133,8 +173,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--actor-dir", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--strip-target-position-head", action="store_true")
     args = parser.parse_args()
-    result = export_checkpoint(args.actor_dir, args.output_dir)
+    result = export_checkpoint(
+        args.actor_dir,
+        args.output_dir,
+        strip_target_position_head=args.strip_target_position_head,
+    )
     get_logger().info(f"Exported official checkpoint to {result['output_dir']}")
 
 

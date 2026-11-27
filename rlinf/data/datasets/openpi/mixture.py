@@ -186,9 +186,13 @@ def _episode_metadata(
 class NumericEpisodeCache:
     """Bounded process-local cache of selected numeric Parquet columns."""
 
-    def __init__(self, max_files: int = 4) -> None:
+    def __init__(
+        self, max_files: int = 4, *, numeric_cache_dir: str | Path | None = None
+    ) -> None:
         self.max_files = max_files
-        self._parquet = ParquetEpisodeCache(max_files)
+        self._parquet = ParquetEpisodeCache(
+            max_files, numeric_cache_dir=numeric_cache_dir
+        )
 
     def read_columns(self, row: dict, columns: list[str]) -> dict[str, np.ndarray]:
         """Read only requested columns and row groups, sliced to one episode."""
@@ -827,6 +831,8 @@ class MixtureSftDataset(Dataset):
         action_dim: int = 32,
         max_token_len: int = 200,
         cache_files: int = 4,
+        video_cache_files: int | None = None,
+        numeric_cache_dir: str | Path | None = None,
         max_samples: int | None = None,
         sample_multiple: int = 1,
         sample_cache_dir: str | Path | None = None,
@@ -910,6 +916,10 @@ class MixtureSftDataset(Dataset):
                 )
         self.action_horizon, self.action_dim = action_horizon, action_dim
         self.max_token_len, self.cache_files = max_token_len, cache_files
+        self.video_cache_files = (
+            cache_files if video_cache_files is None else video_cache_files
+        )
+        self.numeric_cache_dir = numeric_cache_dir
         if action_horizon < 1 or action_dim < 1:
             raise ValueError("Action horizon and dimension must be positive")
         self.ends = (
@@ -1002,7 +1012,9 @@ class MixtureSftDataset(Dataset):
         offset = index - (int(self.ends[episode_index - 1]) if episode_index else 0)
         frame = row["anchor_indices"][offset]
         if self._cache is None:
-            self._cache = NumericEpisodeCache(self.cache_files)
+            self._cache = NumericEpisodeCache(
+                self.cache_files, numeric_cache_dir=self.numeric_cache_dir
+            )
         schema = self.schemas[row["schema_id"]]
         if row.get("target_recipe") is not None:
             from rlinf.data.datasets.openpi.realized_trajectory import (
@@ -1065,7 +1077,7 @@ class MixtureSftDataset(Dataset):
                 video = row["videos"][slot]
                 timestamp = video["from_timestamp"] + frame / row["fps"]
                 if self._video_cache is None:
-                    self._video_cache = VideoFrameCache(self.cache_files)
+                    self._video_cache = VideoFrameCache(self.video_cache_files)
                 images[slot] = self._video_cache.read(
                     video["path"], timestamp, tolerance_s=0.5 / row["fps"] + 1e-5
                 )
@@ -1095,6 +1107,7 @@ class MixtureSampler(Sampler[int]):
         if not 0 <= rank < world_size or batch_size < 1:
             raise ValueError("Invalid rank/world size or batch size")
         self.dataset, self.rank, self.world_size = dataset, rank, world_size
+        self.batch_size = batch_size
         self.seed, self.shuffle, self.epoch = seed, shuffle, 0
         self.position = 0
         self.num_samples = (
@@ -1197,6 +1210,51 @@ class MixtureSampler(Sampler[int]):
         self.set_epoch(state["epoch"])
         self.position = state["position"]
 
+    def migrate_world_size(self, states: list[dict]) -> dict:
+        """Repartition an already delivered global draw prefix across new ranks."""
+        old_world_size = len(states)
+        if not states or old_world_size == self.world_size or not self.shuffle:
+            raise ValueError(
+                "Sampler migration requires a different nonempty training topology"
+            )
+        reference = states[0]
+        budget = self.num_samples * self.world_size
+        for rank, state in enumerate(states):
+            if (
+                state.get("manifest_fingerprint") != self.dataset.manifest_fingerprint
+                or state.get("seed") != self.seed
+                or state.get("global_samples") != budget
+            ):
+                raise ValueError(
+                    "Sampler migration requires identical manifests, seed and global budget"
+                )
+            if (
+                state["rank"] != rank
+                or state["world_size"] != old_world_size
+                or state["epoch"] != reference["epoch"]
+                or state["position"] != reference["position"]
+                or not 0 <= state["position"] <= budget // old_world_size
+            ):
+                raise ValueError(
+                    "Sampler migration requires aligned checkpoint rank prefixes"
+                )
+        consumed = reference["position"] * old_world_size
+        if budget % old_world_size or consumed % (self.world_size * self.batch_size):
+            raise ValueError(
+                "Sampler migration requires a global prefix aligned to the new rank batches"
+            )
+        self.epoch = reference["epoch"]
+        self.position = consumed // self.world_size
+        return {
+            "old_world_size": old_world_size,
+            "new_world_size": self.world_size,
+            "epoch": self.epoch,
+            "global_samples_consumed_in_epoch": consumed,
+            "global_samples_per_epoch": budget,
+            "old_rank_position": reference["position"],
+            "new_rank_position": self.position,
+        }
+
 
 def build_mixture_sft_dataloader(
     cfg: Any, world_size: int, rank: int, data_paths: Any, eval_dataset: bool = False
@@ -1228,6 +1286,8 @@ def build_mixture_sft_dataloader(
         action_dim=int(cfg.actor.model.openpi.model_action_dim),
         max_token_len=int(cfg.actor.model.openpi.max_token_len),
         cache_files=int(OmegaConf.select(cfg, "data.mixture.cache_files", default=4)),
+        video_cache_files=OmegaConf.select(cfg, "data.mixture.video_cache_files"),
+        numeric_cache_dir=OmegaConf.select(cfg, "data.mixture.numeric_cache_dir"),
         max_samples=(
             int(OmegaConf.select(cfg, "data.eval_max_samples", default=128))
             if eval_dataset

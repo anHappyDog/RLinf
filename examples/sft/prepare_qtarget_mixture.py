@@ -26,6 +26,10 @@ from rlinf.data.datasets.openpi.manifest_index import build_manifest_indexes
 from rlinf.data.datasets.openpi.mixture import NumericEpisodeCache, _episode_metadata
 from rlinf.data.datasets.openpi.realized_trajectory import MaskedMoments
 from rlinf.data.datasets.openpi_official.qtarget import RECIPE, CanonicalQtargetDataset
+from rlinf.data.datasets.openpi_official.time_grid import (
+    PHYSICAL_TIME_GRID,
+    physical_qtarget_recipe,
+)
 
 
 def prepare(
@@ -34,12 +38,15 @@ def prepare(
     *,
     action_horizon: int,
     stats_samples: int,
+    target_hz: float | None = None,
 ) -> dict:
     """Prepare episode routes and bounded, deterministic train-only statistics."""
     manifest_path, output_dir = Path(manifest_path), Path(output_dir)
     manifest = json.loads(manifest_path.read_text())
     if manifest["schema_version"] != 1 or manifest["contract"] != "qtarget_width_v1":
         raise ValueError("Expected qtarget_width_v1 manifest")
+    if target_hz is not None and (target_hz != 16.0 or action_horizon != 16):
+        raise ValueError("Physical target preparation requires H16 at 16Hz")
     output_dir.mkdir(parents=True, exist_ok=False)
     rows = {"train": [], "val": [], "test": []}
     schemas = {}
@@ -186,7 +193,9 @@ def prepare(
             "Validation-only schema requires normalization_schema pointing to its train source"
         )
     normalization = {
-        "target_recipe": RECIPE,
+        "target_recipe": physical_qtarget_recipe(RECIPE)
+        if target_hz is not None
+        else RECIPE,
         "purpose": manifest.get("purpose", "training"),
         "action_horizon": action_horizon,
         "action_dim": 8,
@@ -197,6 +206,10 @@ def prepare(
             manifest_path.read_bytes()
         ).hexdigest(),
     }
+    if target_hz is not None:
+        normalization["time_grid"] = dict(PHYSICAL_TIME_GRID)
+        normalization["statistics_revision"] = "physical_time_grid_v1"
+        normalization["statistics_representation"] = "absolute"
 
     def write_contract():
         for split, records in rows.items():
@@ -262,6 +275,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True)
     parser.add_argument("--action-horizon", type=int, required=True)
     parser.add_argument("--stats-samples-per-schema", type=int, required=True)
+    parser.add_argument("--target-hz", type=float, choices=[16.0])
     args = parser.parse_args()
     if args.stats_samples_per_schema <= 0:
         parser.error("stats-samples-per-schema must be positive")
@@ -270,4 +284,5 @@ if __name__ == "__main__":
         args.output,
         action_horizon=args.action_horizon,
         stats_samples=args.stats_samples_per_schema,
+        target_hz=args.target_hz,
     )

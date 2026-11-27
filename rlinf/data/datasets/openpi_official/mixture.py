@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from rlinf.data.datasets.openpi.manifest_index import ManifestIndex
 from rlinf.data.datasets.openpi.mixture import (
@@ -61,6 +62,8 @@ class OfficialMixtureDataset(Dataset):
         max_samples: int | None = None,
         sample_multiple: int = 1,
         cache_files: int = 4,
+        video_cache_files: int | None = None,
+        numeric_cache_dir: str | Path | None = None,
     ) -> None:
         self.roots = (
             {name: Path(path) for name, path in manifest_dir.items()}
@@ -72,7 +75,13 @@ class OfficialMixtureDataset(Dataset):
         self.action_horizon = action_horizon
         self.split = split
         self.cache_files = cache_files
-        self._cache = NumericEpisodeCache(cache_files)
+        self.video_cache_files = (
+            cache_files if video_cache_files is None else video_cache_files
+        )
+        self.numeric_cache_dir = numeric_cache_dir
+        self._cache = NumericEpisodeCache(
+            cache_files, numeric_cache_dir=numeric_cache_dir
+        )
         self._input_transforms = {}
         self._video_cache = None
         self.schemas = {}
@@ -222,7 +231,9 @@ class OfficialMixtureDataset(Dataset):
         offset = index - (int(self.ends[episode_index - 1]) if episode_index else 0)
         frame = row["anchor_indices"][offset]
         if self._cache is None:
-            self._cache = NumericEpisodeCache(self.cache_files)
+            self._cache = NumericEpisodeCache(
+                self.cache_files, numeric_cache_dir=self.numeric_cache_dir
+            )
         action, state, _ = self._cache.read(row)
         return (
             row,
@@ -284,7 +295,7 @@ class OfficialMixtureDataset(Dataset):
         from .image import preprocess_molmo_image
 
         if self._video_cache is None:
-            self._video_cache = VideoFrameCache(self.cache_files)
+            self._video_cache = VideoFrameCache(self.video_cache_files)
 
         row, frame, raw = self.numeric_item(index)
         for slot, input_key in (
@@ -349,7 +360,7 @@ class RealizedOfficialMixtureDataset(MixtureSftDataset):
         if row["target_recipe"]["name"] != "realized_joint_trajectory":
             raise ValueError("Expected measured-joint trajectory targets")
         if self._video_cache is None:
-            self._video_cache = VideoFrameCache(self.cache_files)
+            self._video_cache = VideoFrameCache(self.video_cache_files)
         images = {}
         for slot in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"):
             if slot in row["videos"]:
@@ -499,6 +510,82 @@ class ExposureMatchedSampler(MixtureSampler):
         super().load_state_dict(state)
 
 
+class SamplePlanSampler(Sampler[tuple[int, int]]):
+    """Shard immutable packed dataset indices and expose the sample position."""
+
+    def __init__(
+        self,
+        dataset: MixtureSftDataset,
+        *,
+        path: str | Path,
+        global_samples: int,
+        batch_size: int,
+        world_size: int,
+        rank: int,
+        seed: int,
+    ) -> None:
+        path = Path(path)
+        self.indices = np.load(path, mmap_mode="r", allow_pickle=False)
+        if (
+            self.indices.ndim != 1
+            or self.indices.dtype.kind not in "iu"
+            or len(self.indices) != global_samples
+            or global_samples <= 0
+            or global_samples % (batch_size * world_size)
+        ):
+            raise ValueError(
+                f"Expected an integer sample plan of {global_samples} indices "
+                f"aligned to {batch_size * world_size} samples per distributed batch"
+            )
+        if self.indices.min() < 0 or self.indices.max() >= len(dataset):
+            raise ValueError(
+                f"Sample plan contains indices outside [0, {len(dataset)})"
+            )
+        self.identity = {
+            "sample_plan_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "manifest_fingerprint": dataset.manifest_fingerprint,
+            "global_samples": global_samples,
+            "world_size": world_size,
+            "rank": rank,
+            "seed": seed,
+        }
+        self.world_size = world_size
+        self.rank = rank
+        self.set_epoch(0)
+
+    def __len__(self) -> int:
+        return len(self.indices) // self.world_size
+
+    def set_epoch(self, epoch: int) -> None:
+        """Start a new pass over the packed indices."""
+        self.epoch = epoch
+        self.position = 0
+
+    def __iter__(self) -> Iterator[tuple[int, int]]:
+        offset = self.epoch * len(self.indices)
+        for position in range(self.position, len(self)):
+            global_index = position * self.world_size + self.rank
+            self.position = position + 1
+            yield int(self.indices[global_index]), offset + global_index
+
+    def state_dict(self) -> dict:
+        """Return the rank cursor and immutable plan identity."""
+        return {**self.identity, "epoch": self.epoch, "position": self.position}
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore a cursor for an identical plan and rank layout."""
+        if any(state.get(key) != value for key, value in self.identity.items()):
+            raise ValueError(
+                "Sample plan resume requires the original plan and rank layout"
+            )
+        epoch, position = state["epoch"], state["position"]
+        if epoch < 0 or not 0 <= position <= len(self):
+            raise ValueError(
+                f"Invalid sample plan cursor: epoch={epoch}, position={position}"
+            )
+        self.epoch, self.position = epoch, position
+
+
 def build_official_mixture_sft_dataloader(
     cfg: Any, world_size: int, rank: int, data_paths: Any, eval_dataset: bool = False
 ) -> tuple[Any, dict]:
@@ -515,24 +602,75 @@ def build_official_mixture_sft_dataloader(
         data_paths = data_paths[0]
     model_path = cfg.actor.model.model_path
     train_config = load_train_config(model_path)
+    physical_micro_batch_size = cfg.actor.get("physical_micro_batch_size")
     batch_size = int(
         cfg.actor.get("eval_batch_size", cfg.actor.micro_batch_size)
         if eval_dataset
         else cfg.actor.micro_batch_size
+        if physical_micro_batch_size is None
+        else physical_micro_batch_size
     )
+    if not eval_dataset and (batch_size < 1 or cfg.actor.micro_batch_size % batch_size):
+        raise ValueError(
+            "Physical microbatch must positively divide the logical microbatch"
+        )
     settings = cfg.data.official
+    input_model = train_config.model
+    if (
+        settings.get("recipe") == "canonical_qtarget"
+        and cfg.actor.model.model_type == "openpi"
+    ):
+        input_model = replace(
+            input_model,
+            action_horizon=int(
+                cfg.actor.model.openpi.get("action_horizon", input_model.action_horizon)
+            ),
+        )
     dataset_kwargs = {
         "model_path": model_path,
-        "action_horizon": train_config.model.action_horizon,
+        "action_horizon": input_model.action_horizon,
         "split": "val" if eval_dataset else "train",
         "max_samples": int(cfg.data.eval_max_samples) if eval_dataset else None,
         "sample_multiple": world_size * batch_size if eval_dataset else 1,
         "cache_files": int(settings.cache_files),
+        "video_cache_files": settings.get("video_cache_files"),
+        "numeric_cache_dir": settings.get("numeric_cache_dir"),
     }
+    auxiliary_view_keep_prob = settings.get("auxiliary_view_keep_prob")
     if settings.get("recipe") == "canonical_qtarget":
-        from .qtarget import CanonicalQtargetDataset
+        from .qtarget import CanonicalQtargetDataset, EpochIndexedQtargetSampler
 
-        dataset = CanonicalQtargetDataset(data_paths, **dataset_kwargs)
+        if (
+            auxiliary_view_keep_prob is not None
+            and not eval_dataset
+            and (
+                settings.sampling != "weighted"
+                or settings.get("sample_plan_path") is not None
+            )
+        ):
+            raise ValueError(
+                "Auxiliary view sampling requires weighted canonical qtarget sampling"
+            )
+
+        dataset = CanonicalQtargetDataset(
+            data_paths,
+            input_model=input_model,
+            target_cue_path=settings.get("target_cue_path"),
+            target_cue_mode=settings.get("target_cue_mode", "region"),
+            target_aux_labels_path=settings.get("target_aux_labels_path"),
+            tcp_path_mask_path=settings.get("tcp_path_mask_path"),
+            zero_loss_schemas=None if eval_dataset else settings.get("zero_loss_schemas"),
+            zero_loss_groups_path=(
+                None if eval_dataset else settings.get("zero_loss_groups_path")
+            ),
+            auxiliary_view_keep_prob=(
+                0.0
+                if eval_dataset and auxiliary_view_keep_prob is not None
+                else auxiliary_view_keep_prob
+            ),
+            auxiliary_view_seed=int(cfg.actor.seed),
+            **dataset_kwargs,
+        )
     elif settings.get("recipe") == "realized_trajectory":
         if not isinstance(data_paths, (str, Path)):
             raise ValueError(
@@ -549,7 +687,20 @@ def build_official_mixture_sft_dataloader(
             ),
             **dataset_kwargs,
         )
-    if settings.get("recipe") == "realized_trajectory":
+    plan_path = settings.get("sample_plan_path") if not eval_dataset else None
+    if plan_path is not None:
+        if settings.get("recipe") != "canonical_qtarget":
+            raise ValueError("Sample plans require the canonical_qtarget recipe")
+        sampler = SamplePlanSampler(
+            dataset,
+            path=plan_path,
+            global_samples=int(cfg.data.samples_per_epoch),
+            batch_size=batch_size,
+            world_size=world_size,
+            rank=rank,
+            seed=int(cfg.actor.seed),
+        )
+    elif settings.get("recipe") == "realized_trajectory":
         from rlinf.data.datasets.openpi.realized_trajectory import (
             RealizedTrajectorySampler,
         )
@@ -575,7 +726,14 @@ def build_official_mixture_sft_dataloader(
             seed=int(cfg.actor.seed),
         )
     elif settings.sampling == "weighted" or eval_dataset:
-        sampler = MixtureSampler(
+        sampler_type = (
+            EpochIndexedQtargetSampler
+            if settings.get("recipe") == "canonical_qtarget"
+            and auxiliary_view_keep_prob is not None
+            and not eval_dataset
+            else MixtureSampler
+        )
+        sampler = sampler_type(
             dataset,
             batch_size=batch_size,
             world_size=world_size,
@@ -591,6 +749,7 @@ def build_official_mixture_sft_dataloader(
         dataset,
         batch_size=batch_size,
         sampler=sampler,
+        generator=torch.Generator().manual_seed(int(cfg.actor.seed) + rank),
         num_workers=workers,
         prefetch_factor=int(cfg.data.get("prefetch_factor", 2)) if workers else None,
         multiprocessing_context="spawn" if workers else None,
@@ -635,6 +794,8 @@ def build_official_mixture_sft_dataloader(
             if eval_dataset
             else "source_episode_anchor"
             if isinstance(dataset, RealizedOfficialMixtureDataset)
+            else "sample_plan"
+            if plan_path is not None
             else settings.sampling
         ),
         "samples_per_rank": len(sampler),

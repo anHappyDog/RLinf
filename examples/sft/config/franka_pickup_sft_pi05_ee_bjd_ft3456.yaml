@@ -1,0 +1,17 @@
+defaults:
+  - franka_pickup_sft_pi05_ee_bjd
+  - _self_
+
+runner:
+  max_steps: 1728
+  save_interval: 864
+  logger:
+    experiment_name: fixed_scene_new_assets_ft3456
+
+actor:
+  model:
+    model_path: /mnt/public/daibo/results/pickup_fixed_scene_random_ee_20261123/sft/fixed_scene_random_ee/checkpoints/global_step_3456
+  optim:
+    lr: 5.0e-6
+    min_lr: 1.0e-6
+    lr_warmup_steps: 64

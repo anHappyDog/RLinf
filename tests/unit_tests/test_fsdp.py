@@ -15,6 +15,7 @@
 """Tests for FSDP meshes, wrapping, precision policies, and optimizer dtypes."""
 
 import logging
+import math
 import os
 import socket
 from datetime import timedelta
@@ -42,6 +43,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
     create_device_mesh,
+    get_lr_scheduler,
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster
@@ -54,6 +56,142 @@ from rlinf.scheduler.cluster import Cluster
 # them.
 CONFIGURED_TIMEOUT = timedelta(minutes=97)
 RLINF_DEFAULT_TIMEOUT = timedelta(minutes=180)
+
+
+def _make_openpi_scheduler(**kwargs):
+    parameter = nn.Parameter(torch.tensor(1.0))
+    optimizer = torch.optim.SGD([parameter], lr=1e-6)
+    scheduler = get_lr_scheduler(
+        "openpi_cosine", optimizer, 960, 19200, min_lr=1e-7, **kwargs
+    )
+    return optimizer, scheduler
+
+
+def _advance_scheduler(optimizer, scheduler, step):
+    while scheduler.last_epoch < step:
+        optimizer.step()
+        scheduler.step()
+
+
+def test_openpi_cosine_default_preserves_warmup_and_decay():
+    optimizer, scheduler = _make_openpi_scheduler()
+    for step, expected in (
+        (0, 1e-6 / 961),
+        (480, 1e-6 * (1 / 961 + (1 - 1 / 961) / 2)),
+        (960, 1e-6),
+        (10080, 5.5e-7),
+        (19200, 1e-7),
+        (19210, 1e-7),
+    ):
+        _advance_scheduler(optimizer, scheduler, step)
+        assert optimizer.param_groups[0]["lr"] == pytest.approx(expected, rel=1e-14)
+
+
+def test_openpi_cosine_resume_adds_absolute_step_lr_ramp():
+    optimizer, scheduler = _make_openpi_scheduler()
+    start = 1200
+    _advance_scheduler(optimizer, scheduler, start)
+    old_state = scheduler.state_dict()
+    old_state["lr_lambdas"] = [None]
+    resumed_optimizer, resumed = _make_openpi_scheduler(
+        resume_lr_multiplier=10.0,
+        resume_lr_ramp_steps=100,
+        resume_lr_ramp_start_step=start,
+    )
+    resumed_optimizer.load_state_dict(optimizer.state_dict())
+    resumed.load_state_dict(old_state)
+    assert resumed.last_epoch == start
+    assert resumed._step_count == scheduler._step_count
+    for offset, multiplier in (
+        (0, 1.0),
+        (1, 1.09),
+        (50, 5.5),
+        (100, 10.0),
+        (110, 10.0),
+    ):
+        _advance_scheduler(optimizer, scheduler, start + offset)
+        _advance_scheduler(resumed_optimizer, resumed, start + offset)
+        assert resumed_optimizer.param_groups[0]["lr"] == pytest.approx(
+            optimizer.param_groups[0]["lr"] * multiplier, rel=1e-14
+        )
+
+
+@pytest.mark.parametrize("offset", [40, 140])
+def test_openpi_cosine_ramp_round_trip_retains_progress(offset):
+    start = 1200
+    optimizer, scheduler = _make_openpi_scheduler(
+        resume_lr_multiplier=10.0,
+        resume_lr_ramp_steps=100,
+        resume_lr_ramp_start_step=start,
+    )
+    _advance_scheduler(optimizer, scheduler, start + offset)
+    resumed_optimizer, resumed = _make_openpi_scheduler()
+    resumed_optimizer.load_state_dict(optimizer.state_dict())
+    resumed.load_state_dict(scheduler.state_dict())
+    assert resumed.last_epoch == start + offset
+    assert resumed.resume_lr_ramp_start_step == start
+    assert resumed_optimizer.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"]
+    for _ in range(110):
+        optimizer.step()
+        scheduler.step()
+        resumed_optimizer.step()
+        resumed.step()
+        assert (
+            resumed_optimizer.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"]
+        )
+
+
+def test_openpi_cosine_new_ramp_config_overrides_saved_ramp():
+    optimizer, scheduler = _make_openpi_scheduler(
+        resume_lr_multiplier=2.0,
+        resume_lr_ramp_steps=20,
+        resume_lr_ramp_start_step=1000,
+    )
+    start = 1200
+    _advance_scheduler(optimizer, scheduler, start)
+    resumed_optimizer, resumed = _make_openpi_scheduler(
+        resume_lr_multiplier=10.0,
+        resume_lr_ramp_steps=100,
+        resume_lr_ramp_start_step=start,
+    )
+    resumed_optimizer.load_state_dict(optimizer.state_dict())
+    resumed.load_state_dict(scheduler.state_dict())
+    cosine = 0.5 * (1.0 + math.cos(math.pi * (start - 960) / (19200 - 960)))
+    assert resumed_optimizer.param_groups[0]["lr"] == pytest.approx(
+        1e-6 * (0.1 + 0.9 * cosine), rel=1e-14
+    )
+    assert resumed.resume_lr_multiplier == 10.0
+    assert resumed.resume_lr_ramp_start_step == start
+
+
+def test_openpi_cosine_ramp_loads_old_dcp_scheduler(tmp_path):
+    from torch.distributed.checkpoint import load, save
+
+    optimizer, scheduler = _make_openpi_scheduler()
+    _advance_scheduler(optimizer, scheduler, 1200)
+    old_state = scheduler.state_dict()
+    old_state["lr_lambdas"] = [None]
+    save({"scheduler": old_state}, checkpoint_id=tmp_path / "old")
+    resumed_optimizer, resumed = _make_openpi_scheduler(
+        resume_lr_multiplier=10.0,
+        resume_lr_ramp_steps=100,
+        resume_lr_ramp_start_step=1200,
+    )
+    load({"scheduler": resumed}, checkpoint_id=tmp_path / "old")
+    assert resumed.last_epoch == 1200
+    assert resumed_optimizer.param_groups[0]["lr"] == optimizer.param_groups[0]["lr"]
+    _advance_scheduler(resumed_optimizer, resumed, 1240)
+    save({"scheduler": resumed}, checkpoint_id=tmp_path / "ramp")
+    continued_optimizer, continued = _make_openpi_scheduler()
+    load({"scheduler": continued}, checkpoint_id=tmp_path / "ramp")
+    assert continued.last_epoch == 1240
+    assert continued.resume_lr_multiplier == 10.0
+    _advance_scheduler(continued_optimizer, continued, 1310)
+    _advance_scheduler(resumed_optimizer, resumed, 1310)
+    assert (
+        continued_optimizer.param_groups[0]["lr"]
+        == resumed_optimizer.param_groups[0]["lr"]
+    )
 
 
 def free_port() -> str:

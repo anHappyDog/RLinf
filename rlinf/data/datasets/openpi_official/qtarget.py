@@ -14,6 +14,7 @@
 
 """Canonical command targets at each source's original frame rate."""
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -21,9 +22,60 @@ from typing import Any
 import numpy as np
 
 from rlinf.data.datasets.openpi.control_schema import normalize, unnormalize
-from rlinf.data.datasets.openpi.mixture import MixtureSftDataset, NumericEpisodeCache
+from rlinf.data.datasets.openpi.mixture import (
+    MixtureSampler,
+    MixtureSftDataset,
+    NumericEpisodeCache,
+)
 
-SLOTS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+from .action_space import (
+    EE_LOCAL_REPRESENTATION,
+    EE_REPRESENTATIONS,
+    action_dimension,
+    ee_local_to_base_delta,
+    encode_actions,
+)
+from .image import PI05_IMAGE_KEYS
+
+SLOTS = PI05_IMAGE_KEYS
+OFFICIAL_FULL32_LOSS_CONTRACT = {
+    "name": "official_full32",
+    "version": 1,
+    "physical_action_dim": 8,
+    "supervised_action_dim": 32,
+    "padding_clean_value": 0.0,
+    "padding_time_mask": "any_valid_physical_target",
+    "loss_reduction": "full_action_mean",
+}
+OFFICIAL_FULL32_SAMPLER_CONTRACT = {
+    "name": "official_full_action_fm",
+    "version": 1,
+    "action_dim": 32,
+}
+
+
+class EpochIndexedQtargetSampler(MixtureSampler):
+    """Send the sampler epoch to persistent dataset workers with each index."""
+
+    def __iter__(self):
+        for index in super().__iter__():
+            yield index, None, self.epoch
+
+
+def pad_qtarget_actions(actions, loss_mask, model_action_dim, loss_contract=None):
+    """Pad physical targets and supervise structural zeros only at valid times."""
+    padding = model_action_dim - actions.shape[-1]
+    time_valid = loss_mask.any(axis=-1)
+    actions = np.pad(actions, ((0, 0), (0, padding)))
+    loss_mask = np.pad(loss_mask, ((0, 0), (0, padding)))
+    if loss_contract is not None:
+        if loss_contract != OFFICIAL_FULL32_LOSS_CONTRACT or model_action_dim != 32:
+            raise ValueError("Expected the official_full32 loss contract and action_dim32")
+        if padding != 24:
+            raise ValueError("Official full32 requires eight physical targets")
+        loss_mask[:, -padding:] = time_valid[:, None]
+    return actions, loss_mask
+
 RECIPE = {
     "name": "canonical_qtarget",
     "state_layout": "qpos_width8",
@@ -38,6 +90,30 @@ RECIPE = {
 }
 
 
+def normalize_qtarget_sample(
+    state: np.ndarray,
+    state_mask: np.ndarray,
+    actions: np.ndarray,
+    action_mask: np.ndarray,
+    stats: dict,
+    adapter: dict,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Encode physical targets before normalization, preserving validity masks."""
+    actions, action_mask = encode_actions(
+        state,
+        actions,
+        action_mask,
+        state_mask,
+        adapter.get("action_representation", "absolute"),
+        common_arm_mask=adapter.get("common_arm_mask", False),
+    )
+    state = np.where(state_mask, normalize(state, stats["state"]), 0).astype(np.float32)
+    actions = np.where(action_mask, normalize(actions, stats["action"]), 0).astype(
+        np.float32
+    )
+    return state, actions, action_mask
+
+
 class CanonicalQtargetDataset(MixtureSftDataset):
     """Consume prepared command/state8 rows; state masks gate normalization.
 
@@ -47,17 +123,100 @@ class CanonicalQtargetDataset(MixtureSftDataset):
     """
 
     def __init__(
-        self, manifest_dir: str | Path, *, model_path: str | Path, **kwargs: Any
+        self,
+        manifest_dir: str | Path,
+        *,
+        model_path: str | Path,
+        input_model: Any = None,
+        camera_index_dir: str | Path | None = None,
+        target_cue_path: str | Path | None = None,
+        target_cue_mode: str = "region",
+        target_aux_labels_path: str | Path | None = None,
+        tcp_path_mask_path: str | Path | None = None,
+        zero_loss_schemas: list[str] | None = None,
+        zero_loss_groups_path: str | Path | None = None,
+        auxiliary_view_keep_prob: float | None = None,
+        auxiliary_view_seed: int = 0,
+        **kwargs: Any,
     ) -> None:
-        super().__init__(manifest_dir, action_dim=8, **kwargs)
+        assets = qtarget_assets(manifest_dir)
+        adapter = assets["normalization"].get("model_adapter", {})
+        width = action_dimension(adapter.get("action_representation", "absolute"))
+        super().__init__(manifest_dir, action_dim=width, **kwargs)
         self.model_path = Path(model_path)
-        self.assets = qtarget_assets(self.root)
+        self.input_model = input_model
+        self.assets = assets
+        self.model_adapter = adapter
+        if auxiliary_view_keep_prob is not None and not (
+            0 <= auxiliary_view_keep_prob <= 1
+        ):
+            raise ValueError("Expected auxiliary_view_keep_prob in [0, 1]")
+        self.auxiliary_view_keep_prob = auxiliary_view_keep_prob
+        self.auxiliary_view_seed = auxiliary_view_seed
+        if auxiliary_view_keep_prob is not None:
+            self.manifest_fingerprint += (
+                f":auxiliary_view={auxiliary_view_keep_prob}:{auxiliary_view_seed}"
+            )
+        self.action_width = width
+        self.time_grid = self.assets["normalization"].get("time_grid")
+        self.camera_index_dir = (
+            Path(camera_index_dir)
+            if camera_index_dir is not None
+            else self.root / "camera_index"
+        )
+        self._camera_indexes = {}
+        self.target_cue_path = Path(target_cue_path) if target_cue_path else None
+        if target_cue_mode not in {"region", "heatmap"} or (
+            target_cue_mode == "heatmap" and self.target_cue_path is None
+        ):
+            raise ValueError(
+                "Expected target_cue_mode=region, or heatmap with target_cue_path"
+            )
+        self.target_cue_mode = target_cue_mode
+        self.target_aux_labels_path = (
+            Path(target_aux_labels_path) if target_aux_labels_path is not None else None
+        )
+        self._target_aux_labels = None
+        self.tcp_path_mask_path = (
+            Path(tcp_path_mask_path) if tcp_path_mask_path is not None else None
+        )
+        if self.tcp_path_mask_path is not None:
+            with self.tcp_path_mask_path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            self.manifest_fingerprint += ":tcp_path_mask=" + digest
+        self._tcp_path_masks = None
+        self.zero_loss_schemas = frozenset(zero_loss_schemas or ())
+        if self.zero_loss_schemas:
+            unknown = self.zero_loss_schemas - self.schemas.keys()
+            if unknown:
+                raise ValueError(f"Unknown canonical qtarget loss schemas: {sorted(unknown)}")
+            self.manifest_fingerprint += ":zero_loss=" + ",".join(
+                sorted(self.zero_loss_schemas)
+            )
+        self.zero_loss_groups = frozenset()
+        if zero_loss_groups_path is not None:
+            groups_path = Path(zero_loss_groups_path)
+            groups_data = groups_path.read_bytes()
+            groups = json.loads(groups_data)
+            if not isinstance(groups, list) or not all(
+                isinstance(group, str) and group for group in groups
+            ):
+                raise ValueError(f"Expected a list of group IDs in {groups_path}")
+            self.zero_loss_groups = frozenset(groups)
+            self.manifest_fingerprint += (
+                ":zero_loss_groups=" + hashlib.sha256(groups_data).hexdigest()
+            )
+        self._target_cues = None
         self._model_transform = None
         self.incomplete_chunk_dropped = 0
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
         state["_model_transform"] = None
+        state["_camera_indexes"] = {}
+        state["_target_cues"] = None
+        state["_target_aux_labels"] = None
+        state["_tcp_path_masks"] = None
         return state
 
     def raw_item(self, index: int) -> tuple:
@@ -67,7 +226,9 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         offset = index - (int(self.ends[episode - 1]) if episode else 0)
         frame = int(row["anchor_indices"][offset])
         if self._cache is None:
-            self._cache = NumericEpisodeCache(self.cache_files)
+            self._cache = NumericEpisodeCache(
+                self.cache_files, numeric_cache_dir=self.numeric_cache_dir
+            )
         columns = ["action", "observation.state", "observation.state_mask"]
         if row.get("action_mask_feature"):
             columns.append(row["action_mask_feature"])
@@ -85,27 +246,47 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             raise ValueError(
                 f"Expected strictly increasing finite timestamps: {row['catalog_id']}"
             )
-        source_indices = frame + np.arange(self.action_horizon)
-        valid = source_indices < row["frames"]
-        selected = np.minimum(source_indices, row["frames"] - 1)
-        target_times = clock[selected]
-        actions = arrays["action"][selected].astype(np.float32)
-        lo, hi = row["core_range"]
-        valid &= (selected >= lo) & (selected < hi)
-        if row.get("supervision_mask_feature"):
-            valid &= (
-                arrays[row["supervision_mask_feature"]]
-                .reshape(-1)[selected]
-                .astype(bool)
+        dimension_mask = (
+            arrays[row["action_mask_feature"]]
+            if row.get("action_mask_feature")
+            else None
+        )
+        supervision_mask = (
+            arrays[row["supervision_mask_feature"]]
+            if row.get("supervision_mask_feature")
+            else None
+        )
+        if self.time_grid is not None:
+            from .time_grid import resample_qtarget_actions
+
+            actions, action_mask, target_times = resample_qtarget_actions(
+                arrays["action"],
+                clock,
+                frame,
+                source_fps=row["fps"],
+                action_horizon=self.action_horizon,
+                target_hz=self.time_grid["target_hz"],
+                core_range=row["core_range"],
+                supervision_mask=supervision_mask,
+                dimension_mask=dimension_mask,
             )
-        action_mask = valid[:, None] & np.isfinite(actions)
-        if row.get("action_mask_feature"):
-            dimension_mask = arrays[row["action_mask_feature"]]
-            if dimension_mask.shape != arrays["action"].shape:
-                raise ValueError(
-                    "Expected action_mask to match canonical action8 shape"
-                )
-            action_mask &= dimension_mask[selected].astype(bool)
+        else:
+            source_indices = frame + np.arange(self.action_horizon)
+            valid = source_indices < row["frames"]
+            selected = np.minimum(source_indices, row["frames"] - 1)
+            target_times = clock[selected]
+            actions = arrays["action"][selected].astype(np.float32)
+            lo, hi = row["core_range"]
+            valid &= (selected >= lo) & (selected < hi)
+            if supervision_mask is not None:
+                valid &= supervision_mask.reshape(-1)[selected].astype(bool)
+            action_mask = valid[:, None] & np.isfinite(actions)
+            if dimension_mask is not None:
+                if dimension_mask.shape != arrays["action"].shape:
+                    raise ValueError(
+                        "Expected action_mask to match canonical action8 shape"
+                    )
+                action_mask &= dimension_mask[selected].astype(bool)
         state = arrays["observation.state"][frame].astype(np.float32)
         state_mask = arrays["observation.state_mask"][frame].astype(bool) & np.isfinite(
             state
@@ -117,51 +298,50 @@ class CanonicalQtargetDataset(MixtureSftDataset):
     def numeric_item(self, index: int) -> tuple:
         row, frame, state, state_mask, actions, action_mask, _, _ = self.raw_item(index)
         stats = self.schemas[row["schema_id"]]
-        state = np.where(state_mask, normalize(state, stats["state"]), 0).astype(
-            np.float32
-        )
-        actions = np.where(action_mask, normalize(actions, stats["action"]), 0).astype(
-            np.float32
+        state, actions, action_mask = normalize_qtarget_sample(
+            state, state_mask, actions, action_mask, stats, self.model_adapter
         )
         return row, frame, state, actions, action_mask
 
-    def __getitem__(self, index: int) -> dict:
+    def _keep_auxiliary_view(self, catalog_id: str, epoch: int) -> bool:
+        probability = self.auxiliary_view_keep_prob
+        if probability is None or probability == 1:
+            return True
+        if probability == 0:
+            return False
+        key = f"{self.auxiliary_view_seed}:{epoch}:{catalog_id}".encode()
+        value = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big")
+        return value < probability * 2**64
+
+    def __getitem__(
+        self, index: int | tuple[int, int] | tuple[int, None, int]
+    ) -> dict:
         from openpi import transforms
         from openpi.training.config import ModelTransformFactory
 
-        from rlinf.data.datasets.video import VideoFrameCache
         from rlinf.models.embodiment.openpi_official.config import load_train_config
 
-        from .image import preprocess_molmo_image
-
+        rng = None
+        epoch = 0
+        if isinstance(index, tuple):
+            if len(index) == 3:
+                index, _, epoch = index
+            else:
+                index, global_position = index
+                rng = np.random.default_rng(global_position)
         row, frame, state, state_mask, actions, loss_mask, clock, target_times = (
             self.raw_item(index)
         )
         stats = self.schemas[row["schema_id"]]
-        state = np.where(state_mask, normalize(state, stats["state"]), 0).astype(
-            np.float32
+        state, actions, loss_mask = normalize_qtarget_sample(
+            state, state_mask, actions, loss_mask, stats, self.model_adapter
         )
-        actions = np.where(loss_mask, normalize(actions, stats["action"]), 0).astype(
-            np.float32
+        images, camera_features, heatmap = self.read_images(
+            row,
+            frame,
+            rng=rng,
+            include_auxiliary=self._keep_auxiliary_view(row["catalog_id"], epoch),
         )
-        if self._video_cache is None:
-            self._video_cache = VideoFrameCache(self.cache_files)
-        images = {}
-        video_feature = row.get("video_timestamp_feature")
-        if video_feature:
-            video_clock = self._cache.read_columns(row, [video_feature])[
-                video_feature
-            ].reshape(-1)
-            video_offset = float(video_clock[frame] - video_clock[0])
-        else:
-            video_offset = frame / row["fps"]
-        for slot, video in row["videos"].items():
-            pixels = self._video_cache.read(
-                video["path"],
-                video["from_timestamp"] + video_offset,
-                tolerance_s=0.5 / row["fps"] + 1e-5,
-            )
-            images[slot] = preprocess_molmo_image(pixels)
         observation = {
             "state": state,
             "image": {
@@ -171,36 +351,205 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             "image_mask": {slot: slot in images for slot in SLOTS},
             "prompt": row["task"],
         }
+        if self.target_cue_path is not None:
+            from rlinf.data.datasets.openpi_official.target_cue import TARGET_PROMPT
+
+            observation["prompt"] = TARGET_PROMPT
         if self._model_transform is None:
-            config = load_train_config(str(self.model_path))
+            model = self.input_model
+            if model is None:
+                model = load_train_config(str(self.model_path)).model
             if (
-                config.model.action_dim != 8
-                or config.model.action_horizon != self.action_horizon
+                model.action_dim < self.action_width
+                or model.action_horizon != self.action_horizon
             ):
                 raise ValueError(
-                    "Canonical action8/horizon differs from checkpoint architecture"
+                    "Canonical data requires sufficient model action_dim and matching horizon"
                 )
             self._model_transform = transforms.compose(
-                ModelTransformFactory()(config.model).inputs
+                ModelTransformFactory()(model).inputs
             )
-        return {
-            "observation": self._model_transform(observation),
+            self._model_action_dim = model.action_dim
+        actions, loss_mask = pad_qtarget_actions(
+            actions, loss_mask, self._model_action_dim, self.assets.get("loss_contract")
+        )
+        observation = self._model_transform(observation)
+        if heatmap is not None:
+            observation["target_heatmap"] = heatmap
+        sample = {
+            "observation": observation,
             "actions": actions,
             "action_loss_mask": loss_mask,
             "state_mask": state_mask,
             "target_timestamps": target_times,
             "sample_schema": row["schema_id"],
             "sample_group": row["source_group_id"],
+            "sample_camera_features": {
+                slot: camera_features.get(slot, "") for slot in SLOTS
+            },
         }
+        if self.zero_loss_schemas or self.zero_loss_groups:
+            sample["sample_loss_weight"] = np.float32(
+                row["schema_id"] not in self.zero_loss_schemas
+                and row["source_group_id"] not in self.zero_loss_groups
+            )
+        if self.target_aux_labels_path is not None:
+            if self._target_aux_labels is None:
+                with np.load(self.target_aux_labels_path) as archive:
+                    self._target_aux_labels = dict(archive.items())
+            sample["target_aux_label"] = self._target_aux_labels[row["catalog_id"]][frame]
+        if self.tcp_path_mask_path is not None:
+            if self._tcp_path_masks is None:
+                with np.load(self.tcp_path_mask_path, allow_pickle=False) as archive:
+                    self._tcp_path_masks = dict(archive.items())
+            sample["tcp_path_mask"] = (
+                self._tcp_path_masks[row["catalog_id"]][frame]
+                & loss_mask[:, :7].all(axis=-1)
+            )
+        return sample
+
+    def read_images(
+        self,
+        row: dict,
+        frame: int,
+        *,
+        rng: np.random.Generator | None = None,
+        include_auxiliary: bool = True,
+    ) -> tuple[dict, dict, np.ndarray | None]:
+        """Read role-routed views and the aligned cue at the observation timestamp."""
+        from rlinf.data.datasets.video import VideoFrameCache
+
+        from .camera_index import MolmoCameraIndex
+        from .image import (
+            camera_feature,
+            camera_role,
+            preprocess_molmo_image,
+            select_camera_slots,
+        )
+
+        videos = list(row["videos"].values())
+        if row["catalog_id"].split(":", 1)[0] in {"molmobot", "molmobot_val"}:
+            reference = next(
+                video for video in videos if camera_role(video) == "external"
+            )
+            source = Path(reference["path"]).parents[3]
+            if source.name not in self._camera_indexes:
+                self._camera_indexes[source.name] = MolmoCameraIndex(
+                    self.camera_index_dir / source.name
+                )
+            camera = 0
+            if self.split == "train":
+                camera = int(np.random.randint(3) if rng is None else rng.integers(3))
+            episode = int(row["catalog_id"].rsplit(":", 1)[1])
+            external = self._camera_indexes[source.name].video(source, episode, camera)
+            videos = [external] + [
+                video for video in videos if camera_role(video) == "wrist"
+            ]
+        selected = select_camera_slots(videos, randomize=self.split == "train", rng=rng)
+        if self._video_cache is None:
+            self._video_cache = VideoFrameCache(self.video_cache_files)
+        video_feature = row.get("video_timestamp_feature")
+        if video_feature:
+            if self._cache is None:
+                self._cache = NumericEpisodeCache(
+                    self.cache_files, numeric_cache_dir=self.numeric_cache_dir
+                )
+            video_clock = self._cache.read_columns(row, [video_feature])[
+                video_feature
+            ].reshape(-1)
+            video_offset = float(video_clock[frame] - video_clock[0])
+        else:
+            video_offset = frame / row["fps"]
+        images, features = {}, {}
+        heatmap = None
+        for slot, video in selected.items():
+            if slot == "base_1_rgb" and not include_auxiliary:
+                continue
+            pixels = self._video_cache.read(
+                video["path"],
+                video["from_timestamp"] + video_offset,
+                tolerance_s=0.5 / row["fps"] + 1e-5,
+            )
+            feature = camera_feature(video)
+            if self.target_cue_path is not None and slot == "base_0_rgb":
+                from rlinf.data.datasets.openpi_official.target_cue import (
+                    target_heatmap,
+                    target_region,
+                )
+
+                if self._target_cues is None:
+                    with np.load(self.target_cue_path) as archive:
+                        self._target_cues = dict(archive.items())
+                key = f"{row['catalog_id']}/{feature.rsplit('.', 1)[-1]}"
+                count = int(self._target_cues[f"{key}/num_points"][frame])
+                points = self._target_cues[f"{key}/points"][frame, :count]
+                if self.target_cue_mode == "heatmap":
+                    heatmap = target_heatmap(pixels.shape, points)
+                else:
+                    pixels = target_region(pixels, points)
+            images[slot] = preprocess_molmo_image(pixels)
+            features[slot] = feature
+        return images, features, heatmap
 
 
 def qtarget_assets(manifest_dir: str | Path) -> dict:
     """Read source-routed train-only statistics for native-frame command chunks."""
     root = Path(manifest_dir)
     metadata = json.loads((root / "normalization.json").read_text())
-    if metadata["target_recipe"] != RECIPE:
-        raise ValueError("Expected canonical qtarget native-frame recipe")
-    return {"version": 1, "recipe": RECIPE, "normalization": metadata}
+    from .time_grid import PHYSICAL_TIME_GRID, physical_qtarget_recipe
+
+    representation = metadata.get("model_adapter", {}).get(
+        "action_representation", "absolute"
+    )
+    if metadata["target_recipe"] == physical_qtarget_recipe(RECIPE):
+        if (
+            metadata.get("time_grid") != PHYSICAL_TIME_GRID
+            or metadata.get("action_horizon") != PHYSICAL_TIME_GRID["action_horizon"]
+            or metadata.get("statistics_revision") != "physical_time_grid_v1"
+            or metadata.get("statistics_representation") != representation
+        ):
+            raise ValueError("Physical qtargets require matching time-grid statistics")
+    elif metadata["target_recipe"] != RECIPE or metadata.get("time_grid") is not None:
+        raise ValueError("Expected a canonical native or physical qtarget recipe")
+    width = action_dimension(representation)
+    if metadata.get("action_dim", 8) != width:
+        raise ValueError(
+            "Canonical statistics width does not match action representation"
+        )
+    if representation in EE_REPRESENTATIONS and any(
+        stats["robot_identity"]["robot_type"] != "franka_fr3"
+        or stats["robot_identity"]["gripper_type"] != "robotiq_2f85"
+        for stats in metadata["schemas"].values()
+    ):
+        raise ValueError(
+            "EE pose targets require native FR3/Robotiq grasp-site geometry"
+        )
+    loss_contract = metadata.get("loss_contract")
+    if loss_contract is not None:
+        if loss_contract != OFFICIAL_FULL32_LOSS_CONTRACT or representation != "absolute":
+            raise ValueError("Official full32 requires absolute action8 and matching loss contract")
+        adapter = metadata["model_adapter"]
+        if adapter.get("loss_reduction") != "full_action_mean" or adapter.get("common_arm_mask", False):
+            raise ValueError("Official full32 requires full_action_mean without grouped physical masking")
+    sampler_contract = (
+        dict(OFFICIAL_FULL32_SAMPLER_CONTRACT)
+        if loss_contract is not None
+        else {
+            "name": "known_zero_linear_fm_padding",
+            "version": 1,
+            "physical_action_dim": width,
+            "padding_clean_value": 0.0,
+            "padding_path": "time_times_initial_noise",
+        }
+    )
+    return {
+        "version": 1,
+        "recipe": metadata["target_recipe"],
+        "normalization": metadata,
+        "image_keys": list(SLOTS),
+        **({"loss_contract": dict(loss_contract)} if loss_contract is not None else {}),
+        "sampler_contract": sampler_contract,
+    }
 
 
 def save_qtarget_assets(
@@ -222,28 +571,56 @@ class QtargetInputTransform:
         from openpi.training.config import ModelTransformFactory
 
         if (
-            train_config.model.action_dim != 8
+            train_config.model.action_dim
+            < action_dimension(
+                assets["normalization"]
+                .get("model_adapter", {})
+                .get("action_representation", "absolute")
+            )
             or train_config.model.action_horizon
             != assets["normalization"]["action_horizon"]
         ):
             raise ValueError(
-                "Canonical action8/horizon differs from checkpoint architecture"
+                "Canonical data requires sufficient model action_dim and matching horizon"
             )
         self.schemas = assets["normalization"]["schemas"]
+        self.model_adapter = assets["normalization"].get("model_adapter", {})
+        self.image_keys = tuple(assets.get("image_keys", ()))
         self.model_transform = transforms.compose(
             ModelTransformFactory()(train_config.model).inputs
         )
 
     def __call__(self, observation: dict) -> dict:
         observation = dict(observation)
+        if self.image_keys == SLOTS:
+            images = dict(observation["image"])
+            masks = dict(observation.get("image_mask", {}))
+            if "base_1_rgb" not in images and "right_wrist_0_rgb" in images:
+                images["base_1_rgb"] = images.pop("right_wrist_0_rgb")
+                masks["base_1_rgb"] = masks.pop("right_wrist_0_rgb", True)
+            observation["image"] = {
+                slot: images.get(slot, np.zeros((224, 224, 3), dtype=np.uint8))
+                for slot in SLOTS
+            }
+            observation["image_mask"] = {
+                slot: masks.get(slot, slot in images) for slot in SLOTS
+            }
         schema = observation.pop("source_schema")
         stats = self.schemas[schema]
         mask = np.asarray(observation.pop("state_mask"), dtype=bool)
-        observation["state"] = np.where(
-            mask, normalize(observation["state"], stats["state"]), 0
-        ).astype(np.float32)
         if "actions" in observation:
-            observation["actions"] = normalize(observation["actions"], stats["action"])
+            observation["state"], observation["actions"], _ = normalize_qtarget_sample(
+                np.asarray(observation["state"]),
+                mask,
+                np.asarray(observation["actions"]),
+                np.isfinite(observation["actions"]),
+                stats,
+                self.model_adapter,
+            )
+        else:
+            observation["state"] = np.where(
+                mask, normalize(observation["state"], stats["state"]), 0
+            ).astype(np.float32)
         return self.model_transform(observation)
 
 
@@ -256,11 +633,22 @@ class QtargetOutputTransform:
 
     def __init__(self, assets: dict) -> None:
         self.schemas = assets["normalization"]["schemas"]
+        self.model_adapter = assets["normalization"].get("model_adapter", {})
+        self.action_width = action_dimension(
+            self.model_adapter.get("action_representation", "absolute")
+        )
 
     def __call__(self, output: dict) -> dict:
         output = dict(output)
         schema = output.pop("source_schema")
         output["actions"] = unnormalize(
-            output["actions"], self.schemas[schema]["action"]
+            output["actions"][..., : self.action_width], self.schemas[schema]["action"]
         )
+        representation = self.model_adapter.get("action_representation", "absolute")
+        if representation == "joint_delta":
+            state = unnormalize(output["state"][..., :8], self.schemas[schema]["state"])
+            output["actions"][..., :7] += state[..., None, :7]
+        elif representation == EE_LOCAL_REPRESENTATION:
+            state = unnormalize(output["state"][..., :8], self.schemas[schema]["state"])
+            output["actions"] = ee_local_to_base_delta(state, output["actions"])
         return output

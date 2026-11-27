@@ -57,6 +57,7 @@ class RecordVideo(gym.Wrapper):
             ``video_base_dir`` (output directory root),
             ``fps`` (optional FPS override),
             ``info_on_video`` (whether to render overlay text),
+            ``include_extra_views`` (append extra observation views horizontally),
             ``extra_info_on_video`` (list of ``info`` keys to render).
         fps: Explicit FPS override. If ``None``, FPS is resolved from
             ``video_cfg.fps``, environment config/metadata, then fallback ``30``.
@@ -115,6 +116,10 @@ class RecordVideo(gym.Wrapper):
 
     def _get_image_from_dict(self, obs: dict) -> Optional[Any]:
         """Pick the best image field from an observation dict."""
+        if self.video_cfg.get("include_extra_views", False):
+            primary = self._to_numpy(obs["main_images"])
+            extra_views = self._to_numpy(obs["extra_view_images"])
+            return np.concatenate((primary, *np.moveaxis(extra_views, 1, 0)), axis=-2)
         if hasattr(self.env, "capture_image"):
             return self.env.capture_image()
         for key in ("main_images", "images", "rgb", "full_image", "main_image"):

@@ -2208,6 +2208,7 @@ def test_official_trajectory_loss_ignores_padding_and_missing_targets(monkeypatc
 
     policy = OfficialOpenPiPolicy.__new__(OfficialOpenPiPolicy)
     torch.nn.Module.__init__(policy)
+    policy.arm_action_dim = None
     policy.core = RegressionCore()
     actions = torch.full((2, 16, 8), 1_000_000.0)
     actions[0, 0, 0] = 2
@@ -2285,3 +2286,133 @@ def test_official_dataset_loss_pools_counts_across_microbatches_and_ranks(monkey
     assert metrics["loss_by_dataset/b/gripper1"] == 17
     assert "loss_by_dataset/a/gripper1" not in metrics
     assert not any("absent" in key for key in metrics)
+
+
+@pytest.mark.parametrize("arm_dim", [7, 9])
+def test_official_action_groups_keep_gripper_weight(monkeypatch, arm_dim):
+    from rlinf.models.embodiment.base_policy import ForwardType
+    from rlinf.models.embodiment.openpi_official.policy import OfficialOpenPiPolicy
+
+    upstream = ModuleType("openpi.models.model")
+    upstream.Observation = SimpleNamespace(from_dict=lambda observation: observation)
+    monkeypatch.setitem(sys.modules, "openpi.models.model", upstream)
+
+    class RegressionCore(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.prediction = torch.nn.Parameter(torch.zeros(2, 16, 32))
+
+        def forward(self, observation, actions, noise=None, time=None):
+            return (self.prediction - actions).square()
+
+    policy = OfficialOpenPiPolicy.__new__(OfficialOpenPiPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.core = RegressionCore()
+    policy.arm_action_dim = arm_dim
+    actions = torch.full((2, 16, 32), 1_000_000.0)
+    actions[0, :2, :arm_dim] = 2
+    actions[0, :2, arm_dim] = 4
+    actions[1, 0, :arm_dim] = 3
+    actions[1, 0, arm_dim] = 1
+    mask = torch.zeros_like(actions, dtype=torch.bool)
+    mask[0, :2, : arm_dim + 1] = True
+    mask[1, 0, : arm_dim + 1] = True
+    batch = {"observation": {}, "actions": actions, "action_loss_mask": mask}
+    output = policy(ForwardType.SFT, data=batch, return_loss_statistics=True)
+    assert output["loss"].item() == pytest.approx(6.75)
+    torch.testing.assert_close(
+        output["loss_statistics"][:, 0, 0],
+        torch.tensor([5.5, 8.0], dtype=torch.float64),
+    )
+    output["loss"].backward()
+    expected = torch.zeros_like(actions)
+    expected[0, :2, :arm_dim] = -0.875 / arm_dim
+    expected[0, :2, arm_dim] = -0.25
+    expected[1, 0, :arm_dim] = -2.625 / arm_dim
+    expected[1, 0, arm_dim] = -0.125
+    torch.testing.assert_close(policy.core.prediction.grad, expected)
+    batch["actions"] = actions.masked_fill(~mask, -12)
+    assert policy(ForwardType.SFT, data=batch).item() == pytest.approx(6.75)
+    mask[1, 0, arm_dim] = False
+    with pytest.raises(ValueError, match="each action group"):
+        policy(ForwardType.SFT, data=batch)
+
+
+@pytest.mark.parametrize("physical_dim", [8, 10])
+def test_official_known_zero_padding_follows_training_path(physical_dim):
+    from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
+
+    class PrefixCache:
+        def __init__(self):
+            self.paligemma = SimpleNamespace(
+                language_model=SimpleNamespace(config=SimpleNamespace())
+            )
+
+        def forward(self, **kwargs):
+            return None, ()
+
+    class AnalyticFlow:
+        sample_actions = PI0Pytorch.sample_actions
+
+        def __init__(self):
+            self.config = SimpleNamespace(action_horizon=3, action_dim=32)
+            self.paligemma_with_expert = PrefixCache()
+            self.calls = []
+
+        def _preprocess_observation(self, observation, train=False):
+            return None, None, None, None, observation.state
+
+        def embed_prefix(self, *args):
+            return (
+                torch.zeros(2, 1, 1),
+                torch.ones(2, 1, dtype=torch.bool),
+                torch.zeros(2, 1, dtype=torch.bool),
+            )
+
+        def _prepare_attention_masks_4d(self, mask):
+            return mask[:, None]
+
+        def denoise_step(self, state, masks, cache, actions, time):
+            self.calls.append((actions.clone(), time.clone()))
+            velocity = torch.full_like(actions, 123)
+            velocity[..., :physical_dim] = actions[..., physical_dim:].mean(
+                dim=-1, keepdim=True
+            )
+            return velocity
+
+    observation = SimpleNamespace(state=torch.zeros(2, 32))
+    noise = torch.linspace(-1, 1, 2 * 3 * 32).reshape(2, 3, 32)
+    original = noise.clone()
+    rng_state = torch.get_rng_state().clone()
+    flow = AnalyticFlow()
+    actual = flow.sample_actions(
+        "cpu",
+        observation,
+        noise=noise,
+        num_steps=4,
+        physical_action_dim=physical_dim,
+    )
+    assert len(flow.calls) == 4
+    for inputs, flow_time in flow.calls:
+        torch.testing.assert_close(
+            inputs[..., physical_dim:],
+            flow_time[:, None, None] * original[..., physical_dim:],
+            rtol=0,
+            atol=0,
+        )
+    expected = original[..., :physical_dim] - 0.625 * original[..., physical_dim:].mean(
+        dim=-1, keepdim=True
+    )
+    torch.testing.assert_close(actual[..., :physical_dim], expected)
+    assert torch.count_nonzero(actual[..., physical_dim:]) == 0
+    assert actual.dtype == noise.dtype and actual.device == noise.device
+    assert torch.equal(noise, original)
+    assert torch.equal(torch.get_rng_state(), rng_state)
+    legacy = AnalyticFlow()
+    legacy_result = legacy.sample_actions("cpu", observation, noise=noise, num_steps=4)
+    torch.testing.assert_close(
+        legacy_result[..., physical_dim:], original[..., physical_dim:] - 123
+    )
+    assert not torch.allclose(
+        legacy_result[..., :physical_dim], actual[..., :physical_dim]
+    )

@@ -1,0 +1,16 @@
+defaults:
+  - franka_pickup_sft_pi05_ee
+  - _self_
+
+cluster:
+  component_placement:
+    actor: 0-23
+
+runner:
+  logger:
+    experiment_name: fixed_scene_random_ee
+
+actor:
+  global_batch_size: 384
+  fsdp_config:
+    hybrid_shard_size: 8

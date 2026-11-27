@@ -868,3 +868,148 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     Patcher.clear_stub_import("flash_attn")
 
     assert sys.modules["flash_attn"] is real_flash_attn
+
+
+@pytest.fixture
+def data_transform_preparations(tmp_path):
+    import copy
+    import hashlib
+
+    from rlinf.data.datasets.openpi_official.time_grid import (
+        PHYSICAL_TIME_GRID,
+        physical_qtarget_recipe,
+    )
+
+    source, target = tmp_path / "native", tmp_path / "physical"
+    source.mkdir()
+    target.mkdir()
+    moments = {
+        "transform": "quantile",
+        "mean": [0.0] * 8,
+        "std": [1.0] * 8,
+        "q01": [-1.0] * 8,
+        "q99": [1.0] * 8,
+    }
+    old = {
+        "target_recipe": {"name": "canonical_qtarget", "target_hz": "source_native"},
+        "action_horizon": 16,
+        "action_dim": 8,
+        "sampling_unit": "episode",
+        "model_adapter": {"action_representation": "joint_delta"},
+        "approved_manifest_sha256": "same-approved-selection",
+        "schemas": {
+            "fr3": {
+                "weight": 1.0,
+                "robot_identity": {"robot_type": "fr3"},
+                "state": moments,
+                "action": moments,
+            }
+        },
+    }
+
+    def write(root, normalization):
+        (root / "normalization.json").write_text(json.dumps(normalization))
+        for name in ("train.jsonl", "val.jsonl", "test.jsonl"):
+            (root / name).write_text('{"sample": 1}\n')
+        contract = {
+            "files": {
+                name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                for name in (
+                    "train.jsonl",
+                    "val.jsonl",
+                    "test.jsonl",
+                    "normalization.json",
+                )
+            }
+        }
+        (root / "contract.json").write_text(json.dumps(contract))
+
+    write(source, old)
+    new = copy.deepcopy(old)
+    new.update(
+        target_recipe=physical_qtarget_recipe(old["target_recipe"]),
+        time_grid=PHYSICAL_TIME_GRID,
+        source_contract_sha256=hashlib.sha256(
+            (source / "contract.json").read_bytes()
+        ).hexdigest(),
+    )
+    new["schemas"]["fr3"]["action"]["mean"] = [0.5] * 8
+    write(target, new)
+    return source, target, {"normalization": old}
+
+
+def test_data_transform_preserves_manifest_and_representation_contract(
+    data_transform_preparations,
+):
+    from rlinf.workers.sft.fsdp_vla_sft_worker import validate_data_transform_contract
+
+    source, target, assets = data_transform_preparations
+    receipt = validate_data_transform_contract(source, target, assets)
+    assert receipt["bitwise_resume"] is False
+    assert receipt["old_normalization_sha256"] != receipt["new_normalization_sha256"]
+    assert set(receipt["manifest_sha256"]) == {"train.jsonl", "val.jsonl", "test.jsonl"}
+    assert receipt["new_time_grid"]["target_hz"] == 16
+
+
+@pytest.mark.parametrize(
+    "change", ["manifest", "weight", "representation", "source_binding"]
+)
+def test_data_transform_rejects_non_transform_changes(
+    data_transform_preparations, change
+):
+    import hashlib
+
+    from rlinf.workers.sft.fsdp_vla_sft_worker import validate_data_transform_contract
+
+    source, target, assets = data_transform_preparations
+    normalization = json.loads((target / "normalization.json").read_text())
+    if change == "manifest":
+        (target / "train.jsonl").write_text('{"sample": 2}\n')
+    elif change == "weight":
+        normalization["schemas"]["fr3"]["weight"] = 0.5
+    elif change == "representation":
+        normalization["model_adapter"]["action_representation"] = "absolute"
+    else:
+        normalization["source_contract_sha256"] = "wrong"
+    (target / "normalization.json").write_text(json.dumps(normalization))
+    contract = json.loads((target / "contract.json").read_text())
+    for name in ("train.jsonl", "normalization.json"):
+        contract["files"][name] = hashlib.sha256(
+            (target / name).read_bytes()
+        ).hexdigest()
+    (target / "contract.json").write_text(json.dumps(contract))
+    with pytest.raises(ValueError):
+        validate_data_transform_contract(source, target, assets)
+
+
+def test_data_transform_sampler_retains_delivered_position_and_rejects_seed_change():
+    from rlinf.workers.sft.fsdp_vla_sft_worker import data_transform_sampler_state
+
+    old = {
+        "epoch": 4,
+        "position": 70900,
+        "seed": 0,
+        "global_samples": 3072000,
+        "world_size": 32,
+        "rank": 0,
+        "manifest_fingerprint": "native",
+    }
+    reader = {
+        "_steps_since_snapshot": 0,
+        "_iterator_finished": False,
+        "_snapshot": {
+            "_main_snapshot": {
+                "_sampler_iter_state": {"samples_yielded": 70900, "sampler_state": old}
+            }
+        },
+    }
+    expected = {**old, "position": 0, "epoch": 0, "manifest_fingerprint": "physical"}
+    restored = data_transform_sampler_state(reader, expected, "native", 50)
+    assert restored == {**old, "manifest_fingerprint": "physical"}
+    assert data_transform_sampler_state(reader, expected, "native", 40) == restored
+    assert old["manifest_fingerprint"] == "native"
+    with pytest.raises(ValueError, match="seed"):
+        data_transform_sampler_state(reader, {**expected, "seed": 1}, "native", 50)
+    reader["_steps_since_snapshot"] = 1
+    with pytest.raises(ValueError, match="complete active"):
+        data_transform_sampler_state(reader, expected, "native", 50)

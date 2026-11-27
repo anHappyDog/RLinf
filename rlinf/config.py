@@ -558,18 +558,26 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 sharding == "no_shard"
                 or (
                     cfg.fsdp_config.strategy == "fsdp"
-                    and sharding in ("shard_grad_op", "full_shard")
+                    and sharding in ("shard_grad_op", "full_shard", "hybrid_shard")
                 )
                 or (
                     cfg.fsdp_config.strategy == "fsdp2"
                     and sharding in ("full_shard", "hybrid_shard")
                 )
             ), (
-                "openpi sharded training requires FSDP1 full_shard/shard_grad_op "
+                "openpi sharded training requires FSDP1 full_shard/shard_grad_op/hybrid_shard "
                 "or FSDP2 full_shard/hybrid_shard; "
                 f"got strategy={cfg.fsdp_config.strategy!r}, "
                 f"sharding_strategy={cfg.fsdp_config.sharding_strategy!r}."
             )
+
+        if (
+            cfg.fsdp_config.strategy == "fsdp"
+            and cfg.fsdp_config.sharding_strategy == "hybrid_shard"
+        ):
+            shard_size = cfg.fsdp_config.get("hybrid_shard_size")
+            if type(shard_size) is not int or shard_size < 2:
+                raise ValueError("FSDP1 hybrid_shard requires hybrid_shard_size >= 2.")
 
         cfg.fsdp_config.forward_prefetch = cfg.fsdp_config.get(
             "forward_prefetch", False

@@ -36,14 +36,19 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     train_config = load_train_config(cfg.model_path, cfg.openpi_official.config_name)
     qtarget_path = Path(cfg.model_path) / "assets" / "canonical_qtarget.json"
     qtarget_manifest = cfg.openpi_official.get("qtarget_manifest_dir")
+    arm_action_dim = None
+    physical_action_dim = None
     recipe_assets = Path(cfg.model_path) / "assets" / "realized_trajectory.json"
     manifest_dir = cfg.openpi_official.get("trajectory_manifest_dir")
     if qtarget_path.is_file() or qtarget_manifest is not None:
         from types import SimpleNamespace
 
+        from safetensors import safe_open
         from safetensors.torch import load_model
 
         from rlinf.data.datasets.openpi_official.qtarget import (
+            OFFICIAL_FULL32_LOSS_CONTRACT,
+            OFFICIAL_FULL32_SAMPLER_CONTRACT,
             QtargetInputTransform,
             QtargetOutputTransform,
             qtarget_assets,
@@ -54,13 +59,49 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             if qtarget_manifest is not None
             else json.loads(qtarget_path.read_text())
         )
+        adapter = assets["normalization"].get("model_adapter", {})
+        if adapter.get("loss_reduction") == "arm_gripper_7_1":
+            arm_action_dim = adapter["arm_action_dim"]
+        sampler = assets.get("sampler_contract")
+        loss_contract = assets.get("loss_contract")
+        if loss_contract is not None:
+            if (
+                loss_contract != OFFICIAL_FULL32_LOSS_CONTRACT
+                or sampler != OFFICIAL_FULL32_SAMPLER_CONTRACT
+                or adapter.get("loss_reduction") != "full_action_mean"
+                or adapter.get("action_representation") != "absolute"
+                or adapter.get("common_arm_mask", False)
+                or train_config.model.action_dim != 32
+            ):
+                raise ValueError("Unsupported official full32 loss/sampler contract")
+            arm_action_dim = None
+            physical_action_dim = None
+        elif sampler is not None:
+            physical_action_dim = assets["normalization"]["action_dim"]
+            if sampler != {
+                "name": "known_zero_linear_fm_padding",
+                "version": 1,
+                "physical_action_dim": physical_action_dim,
+                "padding_clean_value": 0.0,
+                "padding_path": "time_times_initial_noise",
+            }:
+                raise ValueError("Unsupported canonical sampler contract")
         if qtarget_path.is_file() and assets != json.loads(qtarget_path.read_text()):
             raise ValueError("Checkpoint and requested canonical qtarget assets differ")
         weight_path = str(Path(cfg.model_path) / "model.safetensors")
-        core = train_config.model.load_pytorch(train_config, weight_path)
+        with safe_open(weight_path, framework="pt", device="cpu") as file:
+            saved_heatmap = "target_heatmap_proj.weight" in file.keys()
+        if saved_heatmap:
+            from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
+
+            core = PI0Pytorch(train_config.model)
+            core.enable_target_heatmap()
+        else:
+            core = train_config.model.load_pytorch(train_config, weight_path)
         core.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
-        if (Path(cfg.model_path) / "EXPORT.json").is_file():
-            load_model(core, weight_path, strict=True, device="cpu")
+        load_model(core, weight_path, strict=True, device="cpu")
+        if not saved_heatmap and cfg.openpi_official.get("target_heatmap", False):
+            core.enable_target_heatmap()
         core.to("cpu").eval()
         policy = SimpleNamespace(
             _model=core,
@@ -112,4 +153,26 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             pytorch_device="cpu",
             sample_kwargs={"num_steps": cfg.num_steps},
         )
-    return OfficialOpenPiPolicy(policy, freeze_vision=cfg.openpi_official.freeze_vision)
+    target_aux_mode = cfg.openpi_official.get("target_aux_mode")
+    if target_aux_mode is not None:
+        policy._model.enable_target_position_head(target_aux_mode)
+    tcp_path_weight = cfg.openpi_official.get("tcp_path_loss_weight")
+    tcp_path = None
+    if tcp_path_weight is not None:
+        if not (qtarget_path.is_file() or qtarget_manifest is not None):
+            raise ValueError("TCP path loss requires canonical qtarget assets")
+        if target_aux_mode is not None or tcp_path_weight < 0:
+            raise ValueError(
+                "TCP path loss requires a nonnegative weight and no position head"
+            )
+        from rlinf.models.embodiment.openpi_official.tcp_path import TcpPathLoss
+
+        tcp_path = TcpPathLoss(assets["normalization"])
+    return OfficialOpenPiPolicy(
+        policy,
+        freeze_vision=cfg.openpi_official.freeze_vision,
+        arm_action_dim=arm_action_dim,
+        physical_action_dim=physical_action_dim,
+        tcp_path=tcp_path,
+        tcp_path_weight=tcp_path_weight,
+    )

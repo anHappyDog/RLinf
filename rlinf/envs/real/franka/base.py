@@ -268,6 +268,9 @@ class FrankaEnv(gym.Env):
         self._open_cameras()
         self.camera_player = VideoPlayer(self.config.enable_camera_player)
 
+        self._initialize_pose()
+
+    def _initialize_pose(self) -> None:
         self._interpolate_move(self._reset_pose)
         time.sleep(1.0)
         self._franka_state = self._read_robot()

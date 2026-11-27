@@ -41,6 +41,7 @@ from torch.distributed.fsdp.wrap import (
     transformer_auto_wrap_policy,
 )
 from torch.optim import Optimizer
+from torch.optim.lr_scheduler import LambdaLR
 from transformers.trainer_pt_utils import get_module_class_from_name
 
 from rlinf.config import SupportedModel
@@ -65,7 +66,7 @@ class FSDPVersion(str, Enum):
 
 
 def create_device_mesh(world_size: int, fsdp_config=None) -> DeviceMesh:
-    """Build the device mesh for full, hybrid, or replicated FSDP2 training.
+    """Build the device mesh for full, hybrid, or replicated sharding.
 
     The default process group is created here rather than left to
     ``init_device_mesh``. When no default group exists, ``init_device_mesh``
@@ -95,6 +96,35 @@ def create_device_mesh(world_size: int, fsdp_config=None) -> DeviceMesh:
         torch.distributed.init_process_group(timeout=Cluster.get_collective_timeout())
     mesh_shape = (world_size,)
     mesh_dim_names = ("fsdp",)
+    if (
+        fsdp_config is not None
+        and fsdp_config.get("strategy") == "fsdp"
+        and fsdp_config.get("sharding_strategy") == "hybrid_shard"
+    ):
+        shard_size = fsdp_config.hybrid_shard_size
+        if world_size % shard_size:
+            raise ValueError(
+                f"Actor world size ({world_size}) must be divisible by "
+                f"hybrid_shard_size ({shard_size})."
+            )
+        mesh_shape = (world_size // shard_size, shard_size)
+        rank_mesh = torch.arange(world_size, device="cpu").reshape(mesh_shape)
+        rank = torch.distributed.get_rank()
+        timeout = Cluster.get_collective_timeout()
+        # Explicit groups retain the collective timeout on both mesh dimensions.
+        groups = []
+        for dim in range(2):
+            for ranks in rank_mesh.movedim(dim, -1).reshape(-1, mesh_shape[dim]).tolist():
+                group = torch.distributed.new_group(ranks=ranks, timeout=timeout)
+                if rank in ranks:
+                    groups.append(group)
+        return DeviceMesh.from_group(
+            groups,
+            Worker.torch_device_type,
+            mesh=rank_mesh,
+            mesh_dim_names=("ddp", "fsdp"),
+        )
+
     if fsdp_config is not None and fsdp_config.get("strategy") == "fsdp2":
         sharding = fsdp_config.get("sharding_strategy", "full_shard")
         if sharding in ("hybrid_shard", "no_shard"):
@@ -639,6 +669,98 @@ def get_fsdp2_full_state_dict_all_ranks(
         return clean_state_dict
 
 
+class _OpenPiCosineLR(LambdaLR):
+    """OpenPI cosine with a checkpointed multiplier on absolute update steps."""
+
+    _schedule_fields = (
+        "num_warmup_steps",
+        "num_training_steps",
+        "min_mult",
+        "resume_lr_multiplier",
+        "resume_lr_ramp_steps",
+        "resume_lr_ramp_start_step",
+    )
+
+    def __init__(
+        self,
+        optimizer: Optimizer,
+        num_warmup_steps: int,
+        num_training_steps: int,
+        min_mult: float,
+        last_epoch: int,
+        resume_lr_multiplier: float,
+        resume_lr_ramp_steps: int,
+        resume_lr_ramp_start_step: int,
+    ) -> None:
+        if resume_lr_multiplier <= 0 or resume_lr_ramp_steps < 0:
+            raise ValueError(
+                "Expected a positive LR multiplier and nonnegative ramp steps"
+            )
+        if resume_lr_ramp_start_step < 0:
+            raise ValueError("Expected a nonnegative LR ramp start step")
+        self.num_warmup_steps = num_warmup_steps
+        self.num_training_steps = num_training_steps
+        self.min_mult = min_mult
+        self.resume_lr_multiplier = resume_lr_multiplier
+        self.resume_lr_ramp_steps = resume_lr_ramp_steps
+        self.resume_lr_ramp_start_step = resume_lr_ramp_start_step
+        super().__init__(optimizer, lambda step: self._multiplier(step), last_epoch)
+
+    def _multiplier(self, step: int) -> float:
+        if step < self.num_warmup_steps:
+            init_mult = 1.0 / (self.num_warmup_steps + 1)
+            cosine_mult = init_mult + (1.0 - init_mult) * step / max(
+                1, self.num_warmup_steps
+            )
+        else:
+            progress = (step - self.num_warmup_steps) / max(
+                1, self.num_training_steps - self.num_warmup_steps
+            )
+            cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+            cosine_mult = self.min_mult + (1.0 - self.min_mult) * cosine
+        if step < self.resume_lr_ramp_start_step:
+            ramp = 0.0
+        elif self.resume_lr_ramp_steps:
+            ramp = min(
+                1.0,
+                (step - self.resume_lr_ramp_start_step) / self.resume_lr_ramp_steps,
+            )
+        else:
+            ramp = 1.0
+        return cosine_mult * (1.0 + (self.resume_lr_multiplier - 1.0) * ramp)
+
+    def state_dict(self) -> dict:
+        state = super().state_dict()
+        schedule = {key: state.pop(key) for key in self._schedule_fields}
+        # Tuples remain one DCP leaf, matching old LambdaLR's lr_lambdas key.
+        state["lr_lambdas"] = (schedule,)
+        return state
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        configured_ramp = {
+            key: getattr(self, key)
+            for key in (
+                "resume_lr_multiplier",
+                "resume_lr_ramp_steps",
+                "resume_lr_ramp_start_step",
+            )
+        }
+        saved_schedule = state_dict["lr_lambdas"][0]
+        state = dict(state_dict)
+        state["lr_lambdas"] = [None] * len(self.lr_lambdas)
+        super().load_state_dict(state)
+        if saved_schedule is not None:
+            self.__dict__.update(saved_schedule)
+        # Explicit configuration starts a new ramp; otherwise retain the saved ramp.
+        if configured_ramp["resume_lr_multiplier"] != 1.0:
+            self.__dict__.update(configured_ramp)
+        self._last_lr = [
+            base_lr * self._multiplier(self.last_epoch) for base_lr in self.base_lrs
+        ]
+        for group, lr in zip(self.optimizer.param_groups, self._last_lr, strict=True):
+            group["lr"] = lr
+
+
 def get_lr_scheduler(
     lr_scheduler: str,
     optimizer: Optimizer,
@@ -648,7 +770,15 @@ def get_lr_scheduler(
     last_epoch: int = -1,
     min_lr: float = 0.0,
     min_lr_rate: float | None = None,
+    resume_lr_multiplier: float = 1.0,
+    resume_lr_ramp_steps: int = 0,
+    resume_lr_ramp_start_step: int = 0,
 ):
+    if resume_lr_multiplier != 1.0 and lr_scheduler not in (
+        "openpi_cosine",
+        "ref_warmup_cosine",
+    ):
+        raise ValueError("Resume LR multipliers require the OpenPI cosine scheduler")
     # only one of min_lr and min_lr_rate should be set. If min_lr_rate is set, min_lr will be ignored.
     if min_lr_rate is not None:
         min_lr = None
@@ -692,20 +822,16 @@ def get_lr_scheduler(
         else:
             min_mult = 0.0
 
-        def lr_lambda(current_step):
-            if current_step < num_warmup_steps:
-                init_mult = 1.0 / (num_warmup_steps + 1)
-                return init_mult + (1.0 - init_mult) * current_step / max(
-                    1, num_warmup_steps
-                )
-            progress = (current_step - num_warmup_steps) / max(
-                1, num_training_steps - num_warmup_steps
-            )
-            progress = min(1.0, progress)
-            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-            return min_mult + (1.0 - min_mult) * cosine
-
-        return LambdaLR(optimizer, lr_lambda, last_epoch=last_epoch)
+        return _OpenPiCosineLR(
+            optimizer,
+            num_warmup_steps,
+            num_training_steps,
+            min_mult,
+            last_epoch,
+            resume_lr_multiplier,
+            resume_lr_ramp_steps,
+            resume_lr_ramp_start_step,
+        )
     elif lr_scheduler == "fastwam_cosine":
         # FastWAM's official trainer uses a LinearLR warmup followed by a
         # torch CosineAnnealingLR with eta_min=learning_rate*0.01.

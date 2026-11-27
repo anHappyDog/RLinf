@@ -26,10 +26,12 @@ from .dual_base import DualFrankaEnv, DualFrankaEnvConfig
 from .dual_franka_joint import DualFrankaJointEnv, DualFrankaJointEnvConfig
 from .dual_franka_tcp import DualFrankaTCPEnv, DualFrankaTCPEnvConfig
 from .peg_insertion import PegInsertionEnv
+from .pickup_cube import FrankaPickupCubeEnv
 
 #: Mapping from Gymnasium IDs to registered Franka environment classes.
 TASKS: dict[str, type] = {
     "FrankaEnv-v1": FrankaEnv,
+    "FrankaPickupCubeEnv-v1": FrankaPickupCubeEnv,
     "PegInsertionEnv-v1": PegInsertionEnv,
     "FrankaBinRelocationEnv-v1": FrankaBinRelocationEnv,
     "BottleEnv-v1": BottleEnv,
@@ -53,6 +55,7 @@ __all__ = [
     "FrankaBinRelocationEnv",
     "FrankaEnv",
     "FrankaEnvConfig",
+    "FrankaPickupCubeEnv",
     "FrankaRobotState",
     "PegInsertionEnv",
     *_ENTRY_POINTS,

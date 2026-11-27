@@ -526,6 +526,9 @@ class FSDPModelManager:
             min_lr=min_lr,
             min_lr_rate=min_lr_rate,
             last_epoch=last_epoch,
+            resume_lr_multiplier=optim_config.get("resume_lr_multiplier", 1.0),
+            resume_lr_ramp_steps=optim_config.get("resume_lr_ramp_steps", 0),
+            resume_lr_ramp_start_step=optim_config.get("resume_lr_ramp_start_step", 0),
         )
 
     def build_optimizer(
@@ -614,16 +617,23 @@ class FSDPModelManager:
             model, use_fp32_master_params=use_fp32_master_params
         )
 
-        # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
+        # Keep fused AdamW automatic for NO_SHARD and opt-in for sharded models.
         all_params = [p for group in param_groups for p in group["params"]]
-        use_fused_adamw = (
+        fused_requested = self._cfg.optim.get("fused_adamw", False)
+        fused_supported = (
             not use_fp32_master_params
-            and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
-            == "no_shard"
             and Worker.torch_device_type == "cuda"
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)
+        )
+        if fused_requested and not fused_supported:
+            raise ValueError(
+                "Fused AdamW requires CUDA, native AdamW and non-scalar parameters"
+            )
+        use_fused_adamw = fused_supported and (
+            fused_requested
+            or self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
+            == "no_shard"
         )
         optimizer = build_adamw(
             param_groups,
@@ -637,6 +647,10 @@ class FSDPModelManager:
         # to avoid KeyError during get_state_dict/set_state_dict
         # in save/load_checkpoint calls
         warmup_optimizer_state(optimizer)
+        if fused_requested:
+            if not optimizer.defaults.get("fused"):
+                raise RuntimeError("Fused AdamW was requested but did not initialize")
+            self._logger.info("[FSDP] Fused AdamW enabled")
         return optimizer
 
     def build_optimizers(

@@ -60,6 +60,10 @@ class SFTRunner:
         self.stop_at = datetime.fromisoformat(stop_at) if stop_at else None
         if self.stop_at is not None and self.stop_at.utcoffset() is None:
             raise ValueError("runner.stop_at must include a timezone offset")
+        self.max_training_seconds = cfg.runner.get("max_training_seconds", None)
+        if self.max_training_seconds is not None and self.max_training_seconds <= 0:
+            raise ValueError("runner.max_training_seconds must be positive")
+        self._training_deadline = None
         early_stop_cfg = cfg.runner.get("early_stop", None)
         self.early_stop = (
             EarlyStopController(early_stop_cfg) if early_stop_cfg is not None else None
@@ -90,6 +94,11 @@ class SFTRunner:
     def run(self) -> None:
         start_step = self.global_step
         self._last_checkpoint_time = time.monotonic()
+        self._training_deadline = (
+            self._last_checkpoint_time + self.max_training_seconds
+            if self.max_training_seconds is not None
+            else None
+        )
         global_pbar = tqdm(
             initial=start_step,
             total=self.max_steps,
@@ -125,6 +134,12 @@ class SFTRunner:
                 )
 
                 deadline_reached = self._deadline_reached()
+                save_model = save_model or self.global_step in self.cfg.runner.get(
+                    "save_at_steps", []
+                )
+                eval_model = eval_model or self.global_step in self.cfg.runner.get(
+                    "val_at_steps", []
+                )
                 timed_save = self.save_interval_seconds is not None and (
                     time.monotonic() - self._last_checkpoint_time
                     >= self.save_interval_seconds
@@ -188,7 +203,12 @@ class SFTRunner:
         self.metric_logger.finish()
 
     def _deadline_reached(self) -> bool:
-        return self.stop_at is not None and datetime.now(timezone.utc) >= self.stop_at
+        return (
+            self.stop_at is not None and datetime.now(timezone.utc) >= self.stop_at
+        ) or (
+            self._training_deadline is not None
+            and time.monotonic() >= self._training_deadline
+        )
 
     def run_eval(self) -> None:
         with self.timer("evaluate"):

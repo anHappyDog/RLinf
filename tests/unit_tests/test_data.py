@@ -4340,6 +4340,27 @@ def test_reward_loaders_accept_one_batch_per_rank(tmp_path):
     assert len(val_loader) == 1
 
 
+def _write_video_fixture(path, *, fps=15, frames=32):
+    av = pytest.importorskip("av")
+    y, x = np.indices((24, 32))
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("libx264", rate=fps)
+        stream.width, stream.height = 32, 24
+        stream.pix_fmt = "yuv420p"
+        stream.options = {"g": "10", "bf": "2", "threads": "1"}
+        for index in range(frames):
+            pixels = np.stack(
+                ((x * 7 + index * 17) % 256, (y * 9) % 256, (x + y * index) % 256),
+                axis=-1,
+            ).astype(np.uint8)
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return path
+
+
 def _write_official_mixture_fixture(
     tmp_path,
     name,
@@ -4484,6 +4505,7 @@ def test_official_mixture_keeps_closure_units_across_source_order(
     from rlinf.data.datasets.openpi_official import OfficialMixtureDataset
 
     second_source = "droid" if first_source == "molmo" else "molmo"
+    video_path = _write_video_fixture(tmp_path / "cameras.mp4")
     fixtures = {
         "molmo": _write_official_mixture_fixture(tmp_path, "molmo", "molmo"),
         "droid": _write_official_mixture_fixture(
@@ -4516,7 +4538,7 @@ def test_official_mixture_keeps_closure_units_across_source_order(
             row.update(
                 fps=15,
                 videos={
-                    slot: {"path": f"{slot}.mp4", "from_timestamp": 1.0}
+                    slot: {"path": str(video_path), "from_timestamp": 1.0}
                     for slot in ("base_0_rgb", "left_wrist_0_rgb")
                 },
             )
@@ -4535,14 +4557,7 @@ def test_official_mixture_keeps_closure_units_across_source_order(
         model_path=model_path,
         action_horizon=3,
     )
-    # External tokenization and video decoding need neither downloads nor assets.
-    with (
-        mock.patch("openpi.models.tokenizer.PaligemmaTokenizer") as tokenizer,
-        mock.patch(
-            "lerobot.common.datasets.video_utils.decode_video_frames",
-            return_value=torch.zeros(1, 3, 16, 16),
-        ),
-    ):
+    with mock.patch("openpi.models.tokenizer.PaligemmaTokenizer") as tokenizer:
         tokenizer.return_value.tokenize.return_value = (
             np.zeros(4, dtype=np.int32),
             np.ones(4, dtype=bool),
@@ -5004,3 +5019,984 @@ def test_realized_sampler_world_size_migration_preserves_global_prefix(tmp_path)
         changed[0][field] = value
         with pytest.raises(ValueError, match="migration"):
             make_sampler(0, 16).migrate_world_size(changed)
+
+
+@pytest.mark.parametrize(
+    "old_world_size,new_world_size,samples_per_epoch,consumed_per_rank,sampler_seed",
+    [
+        (40, 32, 6400, 0, 17),
+        (40, 32, 6400, 80, 17),
+        (40, 32, 6400, 160, 17),
+        (32, 40, 3072000, 85100, 0),
+    ],
+)
+def test_mixture_sampler_world_size_migration_preserves_global_draws(
+    tmp_path,
+    old_world_size,
+    new_world_size,
+    samples_per_epoch,
+    consumed_per_rank,
+    sampler_seed,
+):
+    from itertools import islice
+
+    from rlinf.data.datasets.openpi.mixture import (
+        MixtureSampler,
+        MixtureSftDataset,
+        prepare_mixture,
+    )
+
+    root, sources = _write_native_mixture_fixture(tmp_path)
+    prepared = tmp_path / "prepared"
+    prepare_mixture(root, prepared, sources, val_fraction=0, sampling_unit="episode")
+    dataset = MixtureSftDataset(prepared, action_horizon=3, action_dim=4)
+
+    def make_sampler(rank, world_size):
+        return MixtureSampler(
+            dataset,
+            batch_size=20,
+            samples_per_epoch=samples_per_epoch,
+            rank=rank,
+            world_size=world_size,
+            seed=sampler_seed,
+        )
+
+    reference = make_sampler(0, 1)
+    reference.set_epoch(1)
+    stream = list(reference)
+    states, old_prefix = [], []
+    for rank in range(old_world_size):
+        sampler = make_sampler(rank, old_world_size)
+        sampler.set_epoch(1)
+        old_prefix.append(list(islice(iter(sampler), consumed_per_rank)))
+        states.append(sampler.state_dict())
+    consumed = consumed_per_rank * old_world_size
+    assert [value for row in zip(*old_prefix, strict=True) for value in row] == stream[
+        :consumed
+    ]
+
+    new_suffix = []
+    for rank in range(new_world_size):
+        sampler = make_sampler(rank, new_world_size)
+        migration = sampler.migrate_world_size(states)
+        assert migration["epoch"] == 1
+        assert migration["global_samples_consumed_in_epoch"] == consumed
+        assert migration["global_samples_per_epoch"] == samples_per_epoch
+        assert migration["new_rank_position"] == consumed // new_world_size
+        iterator = iter(sampler)
+        delivered = list(islice(iterator, 20))
+        restored = make_sampler(rank, new_world_size)
+        restored.load_state_dict(sampler.state_dict())
+        remaining = list(iterator)
+        assert list(restored) == remaining
+        new_suffix.append(delivered + remaining)
+    assert [value for row in zip(*new_suffix, strict=True) for value in row] == stream[
+        consumed:
+    ]
+
+    for field, value in (
+        ("manifest_fingerprint", "changed"),
+        ("seed", 18),
+        ("global_samples", samples_per_epoch + old_world_size),
+        ("world_size", old_world_size - 1),
+        ("rank", 1),
+        ("epoch", 2),
+        ("position", -1),
+    ):
+        changed = copy.deepcopy(states)
+        changed[0][field] = value
+        sampler = make_sampler(0, new_world_size)
+        before = sampler.state_dict()
+        with pytest.raises(ValueError, match="migration"):
+            sampler.migrate_world_size(changed)
+        assert sampler.state_dict() == before
+    unaligned = copy.deepcopy(states)
+    for state in unaligned:
+        state["position"] = 79
+    with pytest.raises(ValueError, match="aligned"):
+        make_sampler(0, new_world_size).migrate_world_size(unaligned)
+    with pytest.raises(ValueError, match="training topology"):
+        make_sampler(0, old_world_size).migrate_world_size(states)
+    with pytest.raises(ValueError, match="training topology"):
+        make_sampler(0, new_world_size).migrate_world_size([])
+
+
+@pytest.mark.parametrize("representation", ["absolute", "joint_delta"])
+def test_canonical_qtarget_padded_output_preserves_physical_targets(representation):
+    from rlinf.data.datasets.openpi_official.qtarget import (
+        QtargetOutputTransform,
+        normalize_qtarget_sample,
+    )
+
+    state = np.array([0.1, -0.2, 0.3, -1.4, 0.5, 1.6, -0.7, 0.045], dtype=np.float32)
+    actions = np.stack([state + 0.02, state + 0.04])
+    actions[:, 7] = [0.0, 1.0]
+    stats = {
+        "state": {
+            "transform": "quantile",
+            "q01": [-2.0] * 7 + [0.0],
+            "q99": [2.0] * 7 + [0.085],
+        },
+        "action": {
+            "transform": "quantile",
+            "q01": [-3.0] * 7 + [0.0],
+            "q99": [3.0] * 7 + [1.0],
+        },
+    }
+    adapter = {"action_representation": representation}
+    normalized_state, normalized_actions, mask = normalize_qtarget_sample(
+        state,
+        np.ones(8, dtype=bool),
+        actions,
+        np.ones_like(actions, dtype=bool),
+        stats,
+        adapter,
+    )
+    assets = {"normalization": {"schemas": {"test": stats}, "model_adapter": adapter}}
+    output = QtargetOutputTransform(assets)(
+        {
+            "source_schema": "test",
+            "state": np.pad(normalized_state, (0, 24)),
+            "actions": np.pad(
+                normalized_actions, ((0, 0), (0, 24)), constant_values=99
+            ),
+        }
+    )
+    np.testing.assert_allclose(output["actions"], actions, atol=1e-6)
+    assert mask.all()
+    assert output["actions"].shape == (2, 8)
+
+
+def test_canonical_qtarget_delta_masks_missing_anchor_and_tail():
+    from rlinf.data.datasets.openpi_official.qtarget import normalize_qtarget_sample
+
+    state = np.arange(8, dtype=np.float32)
+    state_mask = np.ones(8, dtype=bool)
+    state_mask[[2, 7]] = False
+    actions = np.ones((3, 8), dtype=np.float32)
+    mask = np.ones_like(actions, dtype=bool)
+    mask[-1] = False
+    stats = {
+        name: {"mean": [0.0] * 8, "std": [1.0] * 8} for name in ("state", "action")
+    }
+    encoded_state, encoded_actions, encoded_mask = normalize_qtarget_sample(
+        state,
+        state_mask,
+        actions,
+        mask,
+        stats,
+        {"action_representation": "joint_delta"},
+    )
+    assert not encoded_mask[:, 2].any()
+    assert not encoded_mask[-1].any()
+    assert (encoded_actions[:, 2] == 0).all()
+    assert (encoded_actions[-1] == 0).all()
+    assert encoded_state[7] == 0
+    np.testing.assert_array_equal(encoded_actions[:2, 7], [1, 1])
+
+
+def test_video_frame_cache_matches_existing_decoder_after_repeated_seeks(tmp_path):
+    import torchvision
+
+    from rlinf.data.datasets.video import VideoFrameCache
+
+    path = _write_video_fixture(tmp_path / "seek.mp4")
+    other = _write_video_fixture(tmp_path / "other.mp4", fps=10)
+    torchvision.set_video_backend("pyav")
+    cache = VideoFrameCache(max_files=1)
+    try:
+        for video, fps, timestamp in (
+            (path, 15, 1.8),
+            (path, 15, 0.0),
+            (path, 15, 0.5 / 15),
+            (path, 15, 2.0),
+            (other, 10, 1.2),
+            (path, 15, 0.4),
+        ):
+            reader = torchvision.io.VideoReader(str(video), "video")
+            reader.seek(timestamp, keyframes_only=True)
+            frames, times = [], []
+            for frame in reader:
+                frames.append(frame["data"])
+                times.append(frame["pts"])
+                if frame["pts"] >= timestamp:
+                    break
+            distances = torch.cdist(
+                torch.tensor([timestamp], dtype=torch.float32)[:, None],
+                torch.tensor(times, dtype=torch.float32)[:, None],
+                p=1,
+            )[0]
+            expected = frames[int(distances.argmin())].permute(1, 2, 0).numpy()
+            reader.container.close()
+            actual = cache.read(video, timestamp, tolerance_s=0.5 / fps + 1e-5)
+            np.testing.assert_array_equal(actual, expected)
+        restored = pickle.loads(pickle.dumps(cache))
+        try:
+            np.testing.assert_array_equal(
+                restored.read(path, 0.4, tolerance_s=0.04),
+                cache.read(path, 0.4, tolerance_s=0.04),
+            )
+        finally:
+            restored.close()
+        with pytest.raises(ValueError, match="Closest video frame"):
+            cache.read(path, 0.03, tolerance_s=0.001)
+        with pytest.raises(ValueError, match="Closest video frame"):
+            cache.read(path, 2.2, tolerance_s=0.01)
+        cache.close()
+        np.testing.assert_array_equal(cache.read(path, 0.4, tolerance_s=0.04), expected)
+    finally:
+        cache.close()
+
+
+def test_numeric_sidecar_preserves_columns_and_episode_offsets(tmp_path):
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from examples.sft.prepare_numeric_cache import collect_numeric_files
+    from rlinf.data.datasets.openpi.manifest_index import build_manifest_indexes
+    from rlinf.data.datasets.openpi_official.qtarget import (
+        RECIPE,
+        CanonicalQtargetDataset,
+    )
+    from rlinf.data.datasets.parquet import (
+        ParquetEpisodeCache,
+        prepare_numeric_cache,
+    )
+
+    source = tmp_path / "packed.parquet"
+    values = np.arange(64 * 8, dtype=np.float32).reshape(64, 8) / 17
+    table = pa.table(
+        {
+            "action": pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 8),
+            "observation.state": values.tolist(),
+            "observation.state_mask": (values % 3 != 0).tolist(),
+            "source.timestamp": np.arange(64, dtype=np.float64) / 15.15,
+            "unrelated": ["unused"] * 64,
+        }
+    )
+    pq.write_table(table, source)
+    columns = [name for name in table.column_names if name != "unrelated"]
+    directory = tmp_path / "numeric"
+    metadata = prepare_numeric_cache({source: columns}, directory, row_group_size=8)
+    entry = metadata["files"][str(source.resolve())]
+    sidecar = directory / entry["path"]
+    cached_metadata = pq.read_metadata(sidecar)
+    assert cached_metadata.num_rows == 64
+    assert all(
+        cached_metadata.row_group(i).num_rows <= 8
+        for i in range(cached_metadata.num_row_groups)
+    )
+    original = ParquetEpisodeCache(1)
+    cached = ParquetEpisodeCache(1, numeric_cache_dir=directory)
+    for offset, length in ((6, 19), (0, 7), (58, 6)):
+        row = {"data_file": str(source), "row_offset": offset, "frames": length}
+        expected = original.read_columns(row, columns)
+        actual = cached.read_columns(row, columns)
+        for name in columns:
+            np.testing.assert_array_equal(actual[name], expected[name])
+            assert actual[name].dtype == expected[name].dtype
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    episode = {
+        "catalog_id": "episode",
+        "schema_id": "test",
+        "source_group_id": "episode",
+        "data_file": str(source),
+        "row_offset": 6,
+        "frames": 19,
+        "anchor_indices": [0, 6, 18],
+        "core_range": [0, 19],
+        "timestamp_feature": "source.timestamp",
+        "fps": 15.15,
+    }
+    (prepared / "train.jsonl").write_text(json.dumps(episode) + "\n")
+    for split in ("val", "test"):
+        (prepared / f"{split}.jsonl").write_text("")
+    (prepared / "normalization.json").write_text(
+        json.dumps(
+            {
+                "target_recipe": RECIPE,
+                "action_horizon": 16,
+                "action_dim": 8,
+                "schemas": {
+                    "test": {
+                        "weight": 1.0,
+                        "state": {"mean": [0.0] * 8, "std": [1.0] * 8},
+                        "action": {"mean": [0.0] * 8, "std": [1.0] * 8},
+                    }
+                },
+            }
+        )
+    )
+    (prepared / "contract.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in prepared.iterdir()
+                }
+            }
+        )
+    )
+    build_manifest_indexes(prepared)
+    assert collect_numeric_files([prepared]) == {str(source.resolve()): sorted(columns)}
+    datasets = [
+        CanonicalQtargetDataset(prepared, model_path="unused", action_horizon=16),
+        CanonicalQtargetDataset(
+            prepared,
+            model_path="unused",
+            action_horizon=16,
+            numeric_cache_dir=directory,
+        ),
+    ]
+    datasets.append(pickle.loads(pickle.dumps(datasets[-1])))
+    for index in range(3):
+        expected = datasets[0].numeric_item(index)
+        for dataset in datasets[1:]:
+            actual = dataset.numeric_item(index)
+            for original_value, cached_value in zip(
+                expected[2:], actual[2:], strict=True
+            ):
+                np.testing.assert_array_equal(original_value, cached_value)
+    with pytest.raises(ValueError, match="missing columns"):
+        cached.read_columns(row, ["unrelated"])
+    changed = tmp_path / "not_prepared.parquet"
+    pq.write_table(table, changed)
+    with pytest.raises(ValueError, match="no prepared source"):
+        cached.read_columns({**row, "data_file": str(changed)}, columns)
+    source.touch()
+    with pytest.raises(ValueError, match="source changed"):
+        cached.read_columns(row, columns)
+
+
+def _write_qtarget_camera_fixture(tmp_path):
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.openpi.manifest_index import build_manifest_indexes
+    from rlinf.data.datasets.openpi_official.camera_index import (
+        MOLMO_EXTERNAL_FEATURES,
+        prepare_molmo_camera_index,
+    )
+    from rlinf.data.datasets.openpi_official.qtarget import RECIPE
+
+    source, prepared = tmp_path / "molmobot", tmp_path / "prepared"
+    (source / "meta/episodes").mkdir(parents=True)
+    prepared.mkdir()
+    info = {
+        "total_episodes": 1,
+        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+        "features": {name: {"dtype": "video"} for name in MOLMO_EXTERNAL_FEATURES},
+    }
+    (source / "meta/info.json").write_text(json.dumps(info))
+    metadata = {"episode_index": [0]}
+    for camera, feature in enumerate(MOLMO_EXTERNAL_FEATURES):
+        values = {
+            "chunk_index": camera + 1,
+            "file_index": camera + 7,
+            "from_timestamp": camera / 5,
+        }
+        for field, value in values.items():
+            metadata[f"videos/{feature}/{field}"] = [value]
+        video = source / info["video_path"].format(video_key=feature, **values)
+        video.parent.mkdir(parents=True)
+        _write_video_fixture(video)
+    pq.write_table(pa.table(metadata), source / "meta/episodes/file.parquet")
+    wrist = source / "videos/observation.images.wrist/chunk-000/file-000.mp4"
+    wrist.parent.mkdir(parents=True)
+    _write_video_fixture(wrist)
+    actions = np.arange(32, dtype=np.float32)[:, None] * np.ones((1, 8)) / 15
+    numeric = source / "numeric.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "action": actions.tolist(),
+                "observation.state": actions.tolist(),
+                "observation.state_mask": np.ones_like(actions, dtype=bool).tolist(),
+            }
+        ),
+        numeric,
+    )
+    row = {
+        "catalog_id": "molmobot:0",
+        "schema_id": "molmobot",
+        "source_group_id": "episode0",
+        "data_file": str(numeric),
+        "row_offset": 0,
+        "frames": 32,
+        "anchor_indices": [0, 4],
+        "core_range": [0, 32],
+        "fps": 15,
+        "task": "pick up the object",
+        "videos": {
+            "base_0_rgb": {
+                "path": str(
+                    source / "videos/observation.images.exterior/chunk-000/file-000.mp4"
+                ),
+                "from_timestamp": 0.0,
+            },
+            "left_wrist_0_rgb": {"path": str(wrist), "from_timestamp": 0.0},
+        },
+    }
+    for split in ("train", "val", "test"):
+        (prepared / f"{split}.jsonl").write_text(json.dumps(row) + "\n")
+    stats = {"mean": [0.0] * 8, "std": [1.0] * 8}
+    (prepared / "normalization.json").write_text(
+        json.dumps(
+            {
+                "target_recipe": RECIPE,
+                "action_horizon": 16,
+                "action_dim": 8,
+                "schemas": {
+                    "molmobot": {"weight": 1.0, "state": stats, "action": stats}
+                },
+            }
+        )
+    )
+    (prepared / "contract.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in prepared.iterdir()
+                }
+            }
+        )
+    )
+    build_manifest_indexes(prepared)
+    prepare_molmo_camera_index(source, prepared / "camera_index/molmobot")
+    return prepared, row
+
+
+def test_qtarget_molmo_uses_all_random_views_and_each_views_own_clock(tmp_path):
+    pytest.importorskip("openpi_client.image_tools")
+    from rlinf.data.datasets.openpi_official.camera_index import (
+        MOLMO_EXTERNAL_FEATURES,
+        MolmoCameraIndex,
+    )
+    from rlinf.data.datasets.openpi_official.image import preprocess_molmo_image
+    from rlinf.data.datasets.openpi_official.qtarget import CanonicalQtargetDataset
+    from rlinf.data.datasets.video import VideoFrameCache
+
+    prepared, row = _write_qtarget_camera_fixture(tmp_path)
+    dataset = CanonicalQtargetDataset(prepared, model_path=tmp_path, action_horizon=16)
+    index = MolmoCameraIndex(prepared / "camera_index/molmobot")
+    source = Path(row["videos"]["base_0_rgb"]["path"]).parents[3]
+    expected = VideoFrameCache(3)
+    observed = set()
+    np.random.seed(9)
+    try:
+        for _ in range(18):
+            images, features = dataset.read_images(row, 0)
+            assert set(images) == {"base_0_rgb", "left_wrist_0_rgb"}
+            feature = features["base_0_rgb"]
+            observed.add(feature)
+            camera = MOLMO_EXTERNAL_FEATURES.index(feature)
+            video = index.video(source, 0, camera)
+            expected_path = (
+                source
+                / f"videos/{feature}/chunk-{camera + 1:03d}/file-{camera + 7:03d}.mp4"
+            )
+            assert video["path"] == str(expected_path)
+            assert video["from_timestamp"] == camera / 5
+            pixels = expected.read(expected_path, camera / 5, tolerance_s=0.04)
+            np.testing.assert_array_equal(
+                images["base_0_rgb"], preprocess_molmo_image(pixels)
+            )
+        assert observed == set(MOLMO_EXTERNAL_FEATURES)
+        restored = pickle.loads(pickle.dumps(dataset))
+        assert not restored._camera_indexes
+        validation = CanonicalQtargetDataset(
+            prepared, model_path=tmp_path, action_horizon=16, split="val"
+        )
+        try:
+            assert {
+                validation.read_images(row, 0)[1]["base_0_rgb"] for _ in range(3)
+            } == {MOLMO_EXTERNAL_FEATURES[0]}
+        finally:
+            validation._video_cache.close()
+    finally:
+        dataset._video_cache.close()
+        expected.close()
+
+
+def test_qtarget_auxiliary_view_mask_follows_episode_and_sampler_epoch(tmp_path):
+    pytest.importorskip("openpi.training.config")
+    from rlinf.data.datasets.openpi_official.camera_index import MolmoCameraIndex
+    from rlinf.data.datasets.openpi_official.qtarget import (
+        CanonicalQtargetDataset,
+        EpochIndexedQtargetSampler,
+    )
+
+    prepared, row = _write_qtarget_camera_fixture(tmp_path)
+    index = MolmoCameraIndex(prepared / "camera_index/molmobot")
+    source = Path(row["videos"]["base_0_rgb"]["path"]).parents[3]
+    row["catalog_id"] = "three_view:0"
+    row["videos"]["base_0_rgb"] = index.video(source, 0, 0)
+    row["videos"]["base_1_rgb"] = index.video(source, 0, 1)
+
+    def sample_masks(probability):
+        dataset = CanonicalQtargetDataset(
+            prepared,
+            model_path=tmp_path,
+            action_horizon=16,
+            auxiliary_view_keep_prob=probability,
+        )
+        dataset.episodes = [row]
+        dataset._model_transform = lambda sample: sample
+        dataset._model_action_dim = 8
+        sampler = EpochIndexedQtargetSampler(dataset, batch_size=1, samples_per_epoch=4)
+        masks = []
+        try:
+            for epoch in range(8):
+                sampler.set_epoch(epoch)
+                samples = [dataset[index]["observation"] for index in sampler]
+                assert all(len(sample["image"]) == 3 for sample in samples)
+                assert all(
+                    sample["image_mask"]["base_0_rgb"]
+                    and sample["image_mask"]["left_wrist_0_rgb"]
+                    for sample in samples
+                )
+                choices = {sample["image_mask"]["base_1_rgb"] for sample in samples}
+                assert len(choices) == 1
+                masks.extend(choices)
+        finally:
+            dataset._video_cache.close()
+        return masks
+
+    assert not any(sample_masks(0.0))
+    mixed = sample_masks(0.5)
+    assert set(mixed) == {False, True}
+    assert mixed == sample_masks(0.5)
+
+
+@pytest.mark.parametrize(
+    "features",
+    [("exterior_1_left", "wrist_left", "exterior_2_left"), ("left", "wrist", "right")],
+)
+def test_qtarget_secondary_external_keeps_its_role(features):
+    from rlinf.data.datasets.openpi_official.image import (
+        camera_role,
+        select_camera_slots,
+    )
+
+    videos = [
+        {"feature": "observation.images." + feature, "path": "unused"}
+        for feature in features
+    ]
+    selected = select_camera_slots(videos, randomize=True)
+    assert {slot: camera_role(video) for slot, video in selected.items()} == {
+        "base_0_rgb": "external",
+        "base_1_rgb": "external",
+        "left_wrist_0_rgb": "wrist",
+    }
+    assert selected["base_1_rgb"]["feature"].endswith(features[2])
+
+
+def test_qtarget_semantic_external_keys_receive_native_spatial_augmentation():
+    preprocessing = pytest.importorskip("openpi.models_pytorch.preprocessing_pytorch")
+    from rlinf.data.datasets.openpi_official.image import (
+        PI05_IMAGE_KEYS,
+        preprocess_pi05_observation,
+    )
+
+    image = torch.linspace(-1, 1, 3 * 224 * 224).reshape(1, 3, 224, 224)
+    observation = SimpleNamespace(
+        images={key: image.clone() for key in PI05_IMAGE_KEYS},
+        image_masks={key: torch.ones(1, dtype=torch.bool) for key in PI05_IMAGE_KEYS},
+        state=torch.zeros(1, 32),
+        tokenized_prompt=None,
+        tokenized_prompt_mask=None,
+        token_ar_mask=None,
+        token_loss_mask=None,
+    )
+    torch.manual_seed(3)
+    with mock.patch(
+        "torch.nn.functional.grid_sample", wraps=torch.nn.functional.grid_sample
+    ) as rotate:
+        result = preprocess_pi05_observation(observation, train=True)
+    assert rotate.call_count == 2  # Both external views, never the physical wrist.
+    assert len(result[0]) == 3
+    for actual in result[0]:
+        assert actual.shape == image.shape and torch.isfinite(actual).all()
+    inference = preprocess_pi05_observation(observation, train=False)
+    for actual in inference[0]:
+        torch.testing.assert_close(actual, image, rtol=0, atol=0)
+    assert preprocessing.IMAGE_KEYS[-1] == "right_wrist_0_rgb"
+
+
+@pytest.mark.parametrize("fps", [10, 16, 20, 30])
+def test_qtarget_physical_grid_matches_joint_motion_and_gripper_events(fps):
+    from rlinf.data.datasets.openpi_official.time_grid import resample_qtarget_actions
+
+    clock = np.arange(2 * fps + 1) / fps
+    slopes = np.arange(1, 8)
+    actions = np.column_stack((clock[:, None] * slopes, clock >= 0.5))
+    actual, mask, times = resample_qtarget_actions(actions, clock, 0, source_fps=fps)
+    np.testing.assert_allclose(actual[:, :7], times[:, None] * slopes, atol=1e-6)
+    np.testing.assert_array_equal(actual[:, 7], times >= 0.5)
+    assert mask.all()
+
+
+@pytest.mark.parametrize("stop", ["dimension", "supervision", "core", "gap", "tail"])
+def test_qtarget_physical_grid_does_not_cross_invalid_source_intervals(stop):
+    from rlinf.data.datasets.openpi_official.time_grid import resample_qtarget_actions
+
+    clock = np.arange(50) / 20
+    actions = np.repeat(clock[:, None], 8, axis=1).astype(np.float32)
+    options = {}
+    anchor = 4
+    if stop == "dimension":
+        valid = np.ones(actions.shape, dtype=bool)
+        valid[6, 2] = False
+        options["dimension_mask"] = valid
+    elif stop == "supervision":
+        valid = np.ones(50, dtype=bool)
+        valid[6] = False
+        options["supervision_mask"] = valid
+    elif stop == "core":
+        options["core_range"] = (0, 6)
+    elif stop == "gap":
+        clock[6:] += 0.05
+    else:
+        clock, actions = clock[:10], actions[:10]
+        anchor = 8
+    actual, mask, times = resample_qtarget_actions(
+        actions, clock, anchor, source_fps=20, **options
+    )
+    np.testing.assert_array_equal(actual[0], actions[anchor])
+    assert times[0] == clock[anchor]
+    if stop == "dimension":
+        assert not mask[1:, 2].any()
+        assert mask[:, [0, 1, 3, 4, 5, 6, 7]].all()
+    else:
+        assert not mask[1:].any()
+    if stop == "tail":
+        np.testing.assert_array_equal(actual[-1], actions[-1])
+
+
+def test_qtarget_physical_grid_rejects_clock_mismatch_and_stale_statistics(tmp_path):
+    from rlinf.data.datasets.openpi_official.qtarget import RECIPE, qtarget_assets
+    from rlinf.data.datasets.openpi_official.time_grid import (
+        PHYSICAL_TIME_GRID,
+        physical_qtarget_recipe,
+        resample_qtarget_actions,
+    )
+
+    with pytest.raises(ValueError, match="differs from declared"):
+        resample_qtarget_actions(
+            np.zeros((20, 8)), np.arange(20) / 10, 0, source_fps=20
+        )
+    metadata = {
+        "target_recipe": physical_qtarget_recipe(RECIPE),
+        "time_grid": PHYSICAL_TIME_GRID,
+        "action_horizon": 16,
+        "statistics_revision": "physical_time_grid_v1",
+        "statistics_representation": "joint_delta",
+        "model_adapter": {"action_representation": "joint_delta"},
+    }
+    path = tmp_path / "normalization.json"
+    path.write_text(json.dumps(metadata))
+    assert qtarget_assets(tmp_path)["image_keys"] == [
+        "base_0_rgb",
+        "left_wrist_0_rgb",
+        "base_1_rgb",
+    ]
+    metadata["statistics_representation"] = "absolute"
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="matching time-grid statistics"):
+        qtarget_assets(tmp_path)
+    metadata["statistics_representation"] = "joint_delta"
+    del metadata["statistics_revision"]
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="matching time-grid statistics"):
+        qtarget_assets(tmp_path)
+
+
+def test_qtarget_dataset_physical_grid_keeps_the_paired_anchor(tmp_path):
+    from rlinf.data.datasets.openpi_official.qtarget import CanonicalQtargetDataset
+    from rlinf.data.datasets.openpi_official.time_grid import PHYSICAL_TIME_GRID
+
+    prepared, _ = _write_qtarget_camera_fixture(tmp_path)
+    dataset = CanonicalQtargetDataset(prepared, model_path=tmp_path, action_horizon=16)
+    dataset.time_grid = dict(PHYSICAL_TIME_GRID)
+    _, frame, state, _, actions, mask, _, timestamps = dataset.raw_item(1)
+    assert frame == 4 and mask.all()
+    assert timestamps[0] == 4 / 15
+    np.testing.assert_allclose(np.diff(timestamps), 1 / 16)
+    np.testing.assert_array_equal(actions[0], state)
+    np.testing.assert_allclose(
+        actions[:, :7], np.repeat(timestamps[:, None], 7, axis=1), atol=1e-6
+    )
+    assert actions[1, 7] == actions[0, 7]  # Gripper keeps its last source command.
+    assert actions[1, 0] > actions[0, 0]
+
+
+def test_qtarget_ee_relative_pose_and_common_validity():
+    from rlinf.data.datasets.openpi_official.action_space import (
+        decode_ee_pose,
+        ee_local_to_base_delta,
+        encode_actions,
+        fr3_fk,
+        rotation_from_6d,
+        rotation_to_6d,
+    )
+
+    state = np.array([0.1, -0.8, 0.2, -2.1, 0.1, 1.5, 0.4, 0.08])
+    actions = np.tile(state, (3, 1))
+    actions[:, :7] += np.array([0.05, -0.03, 0.02, 0, 0.01, -0.04, 0.08])
+    actions[:, 7] = [0, 0.5, 1]
+    mask = np.ones_like(actions, dtype=bool)
+    state_mask = np.ones(8, dtype=bool)
+    ee, ee_mask = encode_actions(
+        state, actions, mask, state_mask, "ee_delta_pose6d", common_arm_mask=True
+    )
+    position, rotation, gripper = decode_ee_pose(state, ee)
+    target_position, target_rotation = fr3_fk(actions[:, :7])
+    np.testing.assert_allclose(position, target_position, atol=1e-7)
+    np.testing.assert_allclose(rotation, target_rotation, atol=1e-7)
+    np.testing.assert_array_equal(gripper, actions[:, 7])
+    assert ee_mask.all()
+
+    ee_local, ee_local_mask = encode_actions(
+        state, actions, mask, state_mask, "ee_local_delta_pose6d", common_arm_mask=True
+    )
+    local_pos, local_rot, local_gripper = decode_ee_pose(
+        state, ee_local, representation="ee_local_delta_pose6d"
+    )
+    np.testing.assert_allclose(local_pos, target_position, atol=1e-6)
+    np.testing.assert_allclose(local_rot, target_rotation, atol=1e-6)
+    np.testing.assert_array_equal(local_gripper, actions[:, 7])
+    assert ee_local_mask.all()
+
+    converted = ee_local_to_base_delta(state, ee_local)
+    np.testing.assert_allclose(converted, ee, atol=1e-6)
+    batched = ee_local_to_base_delta(
+        np.stack([state, state]), np.stack([ee_local, ee_local])
+    )
+    np.testing.assert_allclose(batched[0], ee, atol=1e-6)
+    np.testing.assert_allclose(batched[1], ee, atol=1e-6)
+
+    # A pure tool-X step produces the same EE-local delta across J7 yaw rotations,
+    # whereas the base-frame delta rotates with the gripper.
+    state_rot = state.copy()
+    state_rot[6] += 0.9
+    local_step = np.array([[0.04, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.25]])
+    pos_a, rot_a, _ = decode_ee_pose(
+        state, local_step, representation="ee_local_delta_pose6d"
+    )
+    pos_b, rot_b, _ = decode_ee_pose(
+        state_rot, local_step, representation="ee_local_delta_pose6d"
+    )
+    _, anchor_rot_a = fr3_fk(state[:7])
+    _, anchor_rot_b = fr3_fk(state_rot[:7])
+    np.testing.assert_allclose(
+        (pos_a[0] - fr3_fk(state[:7])[0]) @ anchor_rot_a,
+        (pos_b[0] - fr3_fk(state_rot[:7])[0]) @ anchor_rot_b,
+        atol=1e-7,
+    )
+    assert not np.allclose(
+        pos_a[0] - fr3_fk(state[:7])[0], pos_b[0] - fr3_fk(state_rot[:7])[0]
+    )
+    np.testing.assert_allclose(anchor_rot_a.T @ rot_a[0], anchor_rot_b.T @ rot_b[0], atol=1e-7)
+
+    mask[1, 2] = False
+    for representation in ("joint_delta", "ee_delta_pose6d", "ee_local_delta_pose6d"):
+        _, actual = encode_actions(
+            state, actions, mask, state_mask, representation, common_arm_mask=True
+        )
+        np.testing.assert_array_equal(actual.all(axis=-1), [True, False, True])
+        assert not actual[1].any()
+    angles = np.array([np.pi - 1e-6, np.pi + 1e-6])
+    rotations = np.zeros((2, 3, 3))
+    rotations[:, 0, 0] = rotations[:, 1, 1] = np.cos(angles)
+    rotations[:, 0, 1], rotations[:, 1, 0] = -np.sin(angles), np.sin(angles)
+    rotations[:, 2, 2] = 1
+    values = rotation_to_6d(rotations)
+    assert np.linalg.norm(values[1] - values[0]) < 3e-6
+    np.testing.assert_allclose(rotation_from_6d(values), rotations, atol=1e-12)
+    with pytest.raises(ValueError, match="Degenerate"):
+        rotation_from_6d(np.zeros(6))
+
+
+def test_qtarget_action_space_statistics_and_numeric_round_trip(tmp_path):
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from examples.sft.prepare_pi05_qtarget import prepare
+    from rlinf.data.datasets.openpi.control_schema import unnormalize
+    from rlinf.data.datasets.openpi.manifest_index import build_manifest_indexes
+    from rlinf.data.datasets.openpi_official.action_space import encode_actions
+    from rlinf.data.datasets.openpi_official.qtarget import (
+        RECIPE,
+        CanonicalQtargetDataset,
+        QtargetOutputTransform,
+        qtarget_assets,
+    )
+
+    source = tmp_path / "source"
+    source.mkdir()
+    count = 40
+    clock = np.arange(count) / 15.15
+    state = np.tile([0.1, -0.8, 0.2, -2.1, 0.1, 1.5, 0.4, 0.08], (count, 1))
+    state[:, 0] += clock * 0.02
+    actions = state.copy()
+    actions[:, :7] += np.sin(clock[:, None]) * 0.1
+    actions[:, 7] = clock >= 1
+    numeric = source / "numeric.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "action": actions.tolist(),
+                "observation.state": state.tolist(),
+                "observation.state_mask": np.ones_like(state, dtype=bool).tolist(),
+                "timestamp": clock.tolist(),
+            }
+        ),
+        numeric,
+    )
+    row = {
+        "catalog_id": "molmobot:0",
+        "schema_id": "molmobot",
+        "source_group_id": "house0",
+        "data_file": str(numeric),
+        "row_offset": 0,
+        "frames": count,
+        "anchor_indices": [0, 8, 16, 24, 30],
+        "core_range": [0, count],
+        "fps": 15.15,
+        "task": "pick up the object",
+        "videos": {},
+        "timestamp_feature": "timestamp",
+    }
+    for split in ("train", "val", "test"):
+        (source / f"{split}.jsonl").write_text(json.dumps(row) + "\n")
+    moments = {"mean": [0.0] * 8, "std": [1.0] * 8}
+    (source / "normalization.json").write_text(
+        json.dumps(
+            {
+                "target_recipe": RECIPE,
+                "action_horizon": 16,
+                "action_dim": 8,
+                "schemas": {
+                    "molmobot": {
+                        "weight": 1.0,
+                        "state": moments,
+                        "action": moments,
+                        "robot_identity": {
+                            "robot_type": "franka_fr3",
+                            "gripper_type": "robotiq_2f85",
+                        },
+                    }
+                },
+            }
+        )
+    )
+    (source / "contract.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    name: hashlib.sha256((source / name).read_bytes()).hexdigest()
+                    for name in (
+                        "train.jsonl",
+                        "val.jsonl",
+                        "test.jsonl",
+                        "normalization.json",
+                    )
+                }
+            }
+        )
+    )
+    build_manifest_indexes(source)
+    joint_root, ee_root, ee_local_root = (
+        tmp_path / "joint",
+        tmp_path / "ee",
+        tmp_path / "ee_local",
+    )
+    joint_stats = prepare(
+        source, joint_root, stats_samples=5, target_hz=16, common_arm_mask=True
+    )
+    ee_stats = prepare(
+        source,
+        ee_root,
+        stats_samples=5,
+        target_hz=16,
+        action_representation="ee_delta_pose6d",
+        common_arm_mask=True,
+        statistics_anchors=joint_root / "statistics_anchors.json",
+    )
+    ee_local_stats = prepare(
+        source,
+        ee_local_root,
+        stats_samples=5,
+        target_hz=16,
+        action_representation="ee_local_delta_pose6d",
+        common_arm_mask=True,
+        statistics_anchors=joint_root / "statistics_anchors.json",
+    )
+    assert (
+        joint_stats["statistics_anchors_sha256"]
+        == ee_stats["statistics_anchors_sha256"]
+        == ee_local_stats["statistics_anchors_sha256"]
+    )
+    assert (
+        joint_stats["schemas"]["molmobot"]["state"]
+        == ee_stats["schemas"]["molmobot"]["state"]
+        == ee_local_stats["schemas"]["molmobot"]["state"]
+    )
+    datasets = [
+        CanonicalQtargetDataset(path, model_path=tmp_path, action_horizon=16)
+        for path in (joint_root, ee_root, ee_local_root)
+    ]
+    for index in range(5):
+        _, _, raw_state, state_mask, raw_actions, raw_mask, _, _ = datasets[0].raw_item(
+            index
+        )
+        expected_base_ee, _ = encode_actions(
+            raw_state,
+            raw_actions,
+            raw_mask,
+            state_mask,
+            "ee_delta_pose6d",
+            common_arm_mask=True,
+        )
+        for dataset, representation in zip(
+            datasets,
+            ("joint_delta", "ee_delta_pose6d", "ee_local_delta_pose6d"),
+            strict=True,
+        ):
+            _, _, norm_state, normalized, mask = dataset.numeric_item(index)
+            expected, expected_mask = encode_actions(
+                raw_state,
+                raw_actions,
+                raw_mask,
+                state_mask,
+                representation,
+                common_arm_mask=True,
+            )
+            np.testing.assert_array_equal(mask, expected_mask)
+            physical = unnormalize(normalized, dataset.schemas["molmobot"]["action"])
+            np.testing.assert_allclose(physical[mask], expected[mask], atol=1e-6)
+            output = QtargetOutputTransform(qtarget_assets(dataset.root))(
+                {
+                    "state": norm_state,
+                    "actions": np.pad(
+                        normalized, ((0, 0), (0, 32 - normalized.shape[-1]))
+                    ),
+                    "source_schema": "molmobot",
+                }
+            )["actions"]
+            if representation == "joint_delta":
+                np.testing.assert_allclose(output[mask], raw_actions[mask], atol=1e-6)
+            elif representation == "ee_local_delta_pose6d":
+                np.testing.assert_allclose(
+                    output[mask], expected_base_ee[mask], atol=1e-6
+                )
+            else:
+                np.testing.assert_allclose(output[mask], expected[mask], atol=1e-6)

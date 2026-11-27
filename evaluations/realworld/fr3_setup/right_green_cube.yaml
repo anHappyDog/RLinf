@@ -1,0 +1,40 @@
+# @package _global_
+
+cluster:
+  node_groups:
+    - label: franka
+      node_ranks: 0
+      hardware:
+        type: Franka
+        configs:
+          - node_rank: 0
+            backend: franky
+            realtime_config: enforce
+            robot_ip: 172.16.0.3
+            camera_type: realsense
+            camera_serials: ["142122070838", "233622072915"]
+            gripper_type: robotiq
+            gripper_connection: /dev/serial/by-id/usb-FTDI_USB_TO_RS-485_DAATQWBX-if00-port0
+            end_effector_config:
+              slave_id: 9
+              baudrate: 115200
+
+env:
+  eval:
+    keyboard_device: /dev/input/by-id/usb-MOOK988Web_USB_Keyboard-event-kbd
+    override_cfg:
+      is_dummy: false
+      task_description: Pick up the green cube.
+      # Joint homing occurs at reset, before the keyboard start prompt.
+      auto_home_on_reset: true
+      joint_reset_qpos: [0.0, -0.7, 0.0, -2.35619, 0.0, 1.57079, 0.0]
+      camera_names:
+        "142122070838": external
+        "233622072915": wrist
+      grasp_site_to_control: [0.0, 0.0, -0.0516, 0.0, 0.0, -0.382683432365, 0.923879532511]
+      # Reuse the right-arm box-pick bounds with the measured tabletop Z floor.
+      ee_pose_limit_min: [0.30, -0.40, 0.06762, -3.1416, -3.1416, -3.1416]
+      ee_pose_limit_max: [0.80, 0.40, 0.70, 3.1416, 3.1416, 3.1416]
+    video_cfg:
+      save_video: true
+      include_extra_views: true

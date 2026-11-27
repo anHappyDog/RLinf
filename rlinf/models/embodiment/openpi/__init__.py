@@ -101,6 +101,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "paligemma_variant": str(model_cfg.paligemma_variant),
         "action_expert_variant": str(model_cfg.action_expert_variant),
         "dtype": _pi0_dtype_name(embed_dtype),
+        "attention_backend": str(
+            OmegaConf.select(model_cfg, "attention_backend", default="eager")
+        ),
         "pcd": False,
     }
     discrete_state_input = OmegaConf.select(
@@ -133,15 +136,22 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         OmegaConf.select(model_cfg, "qtarget_manifest_dir", default=None),
     )
     if qtarget_assets is not None and task in ("sft", "eval"):
-        if pi0_config.action_dim != 8 or (
+        if pi0_config.action_dim < qtarget_assets["normalization"]["action_dim"] or (
             pi0_config.action_horizon
             != qtarget_assets["normalization"]["action_horizon"]
         ):
             raise ValueError(
-                "Canonical action8/horizon differs from model architecture"
+                "Canonical action width or horizon is incompatible with the model"
             )
         model = CanonicalQtargetPi0(
-            pi0_config, **runtime, rlt_cfg=rlt_cfg, qtarget_assets=qtarget_assets
+            pi0_config,
+            **runtime,
+            rlt_cfg=rlt_cfg,
+            qtarget_assets=qtarget_assets,
+            use_wrist_image=model_cfg.get("use_wrist_image", True),
+            gripper_geometry_path=OmegaConf.select(
+                model_cfg, "gripper_geometry_path", default=None
+            ),
         )
     elif task == "sft":
         model = Pi0(

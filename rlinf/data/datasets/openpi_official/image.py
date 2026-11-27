@@ -54,3 +54,81 @@ def _resize_with_crop_pil(
     cropped = resized.crop((left, top, left + width, top + height))
     assert cropped.size == (width, height)
     return cropped
+
+
+PI05_IMAGE_KEYS = ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb")
+_CAMERA_ROLES = {
+    "exterior": "external",
+    "exterior_1_left": "external",
+    "exterior_2_left": "external",
+    "exterior_camera": "external",
+    "camera_left": "external",
+    "camera_right": "external",
+    "camera_top": "external",
+    "left": "external",
+    "right": "external",
+    "top": "external",
+    "agent": "external",
+    "head": "external",
+    "wrist": "wrist",
+    "wrist_left": "wrist",
+    "wrist_camera": "wrist",
+    "hand": "wrist",
+}
+
+
+def camera_feature(video: dict) -> str:
+    """Read the recorded source feature, including legacy LeRobot video references."""
+    from pathlib import Path
+
+    return video.get("feature", Path(video["path"]).parent.parent.name)
+
+
+def camera_role(video: dict) -> str:
+    """Route physical camera roles independently of the old compatibility slot."""
+    feature = camera_feature(video)
+    role = video.get("role")
+    if role is None:
+        name = feature.rsplit(".", 1)[-1]
+        role = "external" if name.startswith("randomized_") else _CAMERA_ROLES.get(name)
+    if role not in {"external", "wrist"}:
+        raise ValueError(f"Expected an explicit external/wrist camera role: {feature}")
+    return role
+
+
+def select_camera_slots(
+    videos: list[dict], *, randomize: bool, rng: np.random.Generator | None = None
+) -> dict[str, dict]:
+    """Keep up to two external views and the single physical wrist camera."""
+    external = [video for video in videos if camera_role(video) == "external"]
+    wrists = [video for video in videos if camera_role(video) == "wrist"]
+    if len(wrists) > 1:
+        raise ValueError("Single-arm qtarget data supports at most one wrist camera")
+    if len(external) > 2:
+        choose = np.random.choice if rng is None else rng.choice
+        selected = choose(len(external), 2, replace=False) if randomize else (0, 1)
+        external = [external[int(index)] for index in selected]
+    result = dict(zip((PI05_IMAGE_KEYS[0], PI05_IMAGE_KEYS[2]), external))
+    if wrists:
+        result[PI05_IMAGE_KEYS[1]] = wrists[0]
+    return result
+
+
+def preprocess_pi05_observation(observation, *, train: bool = True) -> tuple:
+    """Use semantic external keys without changing the three-image tensor interface."""
+    from openpi.models_pytorch.preprocessing_pytorch import (
+        IMAGE_KEYS,
+        preprocess_observation_pytorch,
+    )
+
+    keys = PI05_IMAGE_KEYS if "base_1_rgb" in observation.images else IMAGE_KEYS
+    observation = preprocess_observation_pytorch(
+        observation, train=train, image_keys=keys
+    )
+    return (
+        list(observation.images.values()),
+        list(observation.image_masks.values()),
+        observation.tokenized_prompt,
+        observation.tokenized_prompt_mask,
+        observation.state,
+    )
