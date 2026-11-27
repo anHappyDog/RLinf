@@ -210,16 +210,24 @@ class CanonicalQtargetPi0(Pi0):
             raise ValueError(
                 "FR3 states require seven joint angles and aperture in meters"
             )
-        wrist = env_obs["extra_view_images"]
-        if wrist.ndim != 5 or wrist.shape[1] != 1:
+        extra = env_obs["extra_view_images"]
+        if extra.ndim != 5 or extra.shape[1] not in (1, 2):
             raise ValueError(
-                f"FR3 observations require one wrist camera, found {wrist.shape}"
+                f"FR3 observations require 1 or 2 extra cameras, found {extra.shape}"
             )
+        # RealWorldEnv._wrap_obs sorts non-main cameras alphabetically ("auxiliary" < "wrist").
+        if extra.shape[1] == 2:
+            auxiliary = extra[:, 0].cpu().numpy()
+            wrist = extra[:, 1].cpu().numpy()
+        else:
+            auxiliary = None
+            wrist = extra[:, 0].cpu().numpy()
         return self._pickup_observations(
             states,
             env_obs["main_images"].cpu().numpy(),
-            wrist[:, 0].cpu().numpy(),
+            wrist,
             env_obs["task_descriptions"],
+            auxiliary=auxiliary,
         )
 
     def _pickup_observations(
@@ -228,16 +236,21 @@ class CanonicalQtargetPi0(Pi0):
         primary: np.ndarray,
         wrist: np.ndarray,
         tasks: list[str],
+        *,
+        auxiliary: np.ndarray | None = None,
     ) -> list[dict]:
         from rlinf.data.datasets.openpi_official.image import preprocess_molmo_image
 
+        aux_list = [None] * len(tasks) if auxiliary is None else auxiliary
         observations = []
-        for state, exterior, wrist_image, task in zip(
-            states, primary, wrist, tasks, strict=True
+        for state, exterior, wrist_image, aux_image, task in zip(
+            states, primary, wrist, aux_list, tasks, strict=True
         ):
             images = {"base_0_rgb": preprocess_molmo_image(exterior)}
             if self.use_wrist_image:
                 images["left_wrist_0_rgb"] = preprocess_molmo_image(wrist_image)
+            if aux_image is not None:
+                images["base_1_rgb"] = preprocess_molmo_image(aux_image)
             observations.append(
                 {
                     "state": state,

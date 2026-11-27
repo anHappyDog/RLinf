@@ -95,15 +95,21 @@ class FrankaPickupCubeEnv(FrankaEnv):
     def _init_action_obs_spaces(self) -> None:
         self._first_close_trace: deque | None = None
         self._trace_episode = 0
-        if {camera.name for camera in self._camera_infos} != {"external", "wrist"}:
-            raise ValueError("Franka pickup requires one external and one wrist camera")
+        camera_names = {camera.name for camera in self._camera_infos}
+        if camera_names not in (
+            {"external", "wrist"},
+            {"external", "auxiliary", "wrist"},
+        ):
+            raise ValueError(
+                "Franka pickup requires external and wrist cameras, with an optional auxiliary camera"
+            )
         if self.config.recorded_observation is not None:
             with np.load(
                 self.config.recorded_observation, allow_pickle=False
             ) as record:
                 self._recorded = {
                     "state": {"qpos_width": record["state"].astype(np.float32)},
-                    "frames": {name: record[name] for name in ("external", "wrist")},
+                    "frames": {name: record[name] for name in sorted(camera_names)},
                 }
         else:
             self._recorded = None
