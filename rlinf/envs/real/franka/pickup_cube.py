@@ -16,6 +16,7 @@ import json
 import time
 from collections import deque
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
@@ -38,6 +39,7 @@ class FrankaPickupCubeConfig(FrankaEnvConfig):
     camera_resolution: tuple[int, int] = (1280, 720)
     camera_fps: int = 30
     trace_first_close: bool = False
+    prompt_file: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -95,6 +97,7 @@ class FrankaPickupCubeEnv(FrankaEnv):
     def _init_action_obs_spaces(self) -> None:
         self._first_close_trace: deque | None = None
         self._trace_episode = 0
+        self._eval_episode = 0
         camera_names = {camera.name for camera in self._camera_infos}
         if camera_names not in (
             {"external", "wrist"},
@@ -176,6 +179,18 @@ class FrankaPickupCubeEnv(FrankaEnv):
             "frames": self._last_frames,
         }
 
+    def _refresh_task_description(self) -> str:
+        """Reload ``_task_description`` from ``prompt_file`` when configured and non-empty."""
+        if not self.config.prompt_file:
+            return self._task_description
+        path = Path(self.config.prompt_file)
+        if not path.is_file():
+            return self._task_description
+        text = path.read_text(encoding="utf-8").strip()
+        if text:
+            self._task_description = text
+        return self._task_description
+
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -184,6 +199,7 @@ class FrankaPickupCubeEnv(FrankaEnv):
         self._num_steps = 0
         self._last_closedness = None
         self._first_close_trace = None
+        self._refresh_task_description()
         if self.config.is_dummy:
             self._preview_observation = self._recorded
             if self._preview_observation is None:
@@ -212,8 +228,17 @@ class FrankaPickupCubeEnv(FrankaEnv):
         """Capture the pose and cameras after the operator places the cube."""
         self._franka_state = self._read_robot()
         self._verify_control_frame()
+        self._eval_episode += 1
+        self._refresh_task_description()
+        self._logger.info(
+            "FR3_EVAL_TRIAL_START %s",
+            json.dumps(
+                {"episode": self._eval_episode, "prompt": self._task_description},
+                ensure_ascii=False,
+            ),
+        )
         if self.config.trace_first_close:
-            self._trace_episode += 1
+            self._trace_episode = self._eval_episode
             self._first_close_trace = deque(maxlen=5)
         return self._get_observation()
 

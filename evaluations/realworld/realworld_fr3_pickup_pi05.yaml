@@ -70,6 +70,7 @@ env:
       is_dummy: true
       recorded_observation: null
       task_description: Pick up the cube.
+      prompt_file: null
       enable_camera_player: false
       camera_names:
         dummy-exterior: external

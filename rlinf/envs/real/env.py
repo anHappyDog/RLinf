@@ -274,6 +274,10 @@ class RealWorldEnv(gym.Env):
     ) -> tuple[Observation, EnvInfos]:
         # TODO(agent): Honor reset_state_ids for partial real-environment resets.
         raw_obs, infos = self.env.reset(seed=seed, options=options)
+        # Re-read wrapper prompt so hot-swapped prompt files apply on this episode.
+        self.task_descriptions = list(
+            self.env.call("get_wrapper_attr", "task_description")
+        )
 
         extracted_obs = self._wrap_obs(raw_obs)
         if env_idx is not None:
