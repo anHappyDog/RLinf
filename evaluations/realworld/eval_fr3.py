@@ -701,6 +701,82 @@ def cmd_note(paths: dict[str, Path], target: str, note_text: str) -> None:
     print(day_md)
 
 
+_HOME_SCRIPT = """
+import json
+import sys
+import time
+import yaml
+
+setup_path, open_flag, dry_flag = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
+with open(setup_path, encoding="utf-8") as f:
+    cfg = yaml.safe_load(f)
+
+hw = cfg["cluster"]["node_groups"][0]["hardware"]["configs"][0]
+qpos = [float(x) for x in cfg["env"]["eval"]["override_cfg"]["joint_reset_qpos"]]
+info = {
+    "setup_yaml": setup_path,
+    "robot_ip": str(hw["robot_ip"]),
+    "realtime_config": hw.get("realtime_config"),
+    "gripper_connection": str(hw["gripper_connection"]),
+    "end_effector_config": hw.get("end_effector_config") or {},
+    "joint_reset_qpos": qpos,
+    "open_gripper": open_flag,
+    "dry_run": dry_flag,
+}
+print(json.dumps(info, indent=2, ensure_ascii=False), flush=True)
+if dry_flag:
+    sys.exit(0)
+
+from rlinf.robotics.parts.arms.franky import FrankyArm
+from rlinf.robotics.parts.end_effectors.grippers.robotiq import RobotiqGripper
+
+if open_flag:
+    ee_cfg = info["end_effector_config"]
+    gripper = RobotiqGripper(
+        port=info["gripper_connection"],
+        baudrate=int(ee_cfg.get("baudrate", 115200)),
+        slave_id=int(ee_cfg.get("slave_id", 9)),
+    )
+    print("[eval_fr3] Opening Robotiq gripper...", flush=True)
+    gripper.connect()
+    try:
+        gripper.open()
+        time.sleep(0.8)
+    finally:
+        gripper.disconnect()
+
+print(f"[eval_fr3] Homing FR3 ({info['robot_ip']}) to {qpos}...", flush=True)
+arm = FrankyArm(robot_ip=info["robot_ip"], realtime_config=info["realtime_config"])
+arm.connect()
+try:
+    arm.reset_joint(qpos)
+finally:
+    arm.disconnect()
+print("[eval_fr3] FR3 homed safely.", flush=True)
+""".strip()
+
+
+def cmd_home(paths: dict[str, Path], setup_name: str, no_open: bool, dry_run: bool) -> int:
+    setup_yaml = paths["repo_dir"] / "evaluations/realworld/fr3_setup" / f"{setup_name}.yaml"
+    if not setup_yaml.is_file():
+        raise FileNotFoundError(f"Setup config not found: {setup_yaml}")
+    venv_py = paths["base_dir"] / "runtime/venv/bin/python"
+    py_exe = str(venv_py) if venv_py.is_file() else sys.executable
+    env = build_eval_env(paths, paths["eval_root"])
+    res = subprocess.run(
+        [
+            py_exe,
+            "-c",
+            _HOME_SCRIPT,
+            str(setup_yaml),
+            "0" if no_open else "1",
+            "1" if dry_run else "0",
+        ],
+        env=env,
+    )
+    return res.returncode
+
+
 def cmd_report(paths: dict[str, Path], date_str: str | None, show_all: bool) -> None:
     target = date_str or dt.datetime.now().strftime("%Y-%m-%d")
     day_md, global_md = regenerate_reports(paths["eval_root"], None if show_all else target)
@@ -733,6 +809,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep = sub.add_parser("report", help="Regenerate and print daily or cross-day summary table")
     p_rep.add_argument("--date", default=None, help="Date YYYY-MM-DD (default today)")
     p_rep.add_argument("--all", action="store_true", help="Print cross-day SUMMARY.md")
+
+    p_home = sub.add_parser("home", help="Safely open gripper and reset FR3 arm to home joint pose")
+    p_home.add_argument("--setup", default="right_green_cube", help="Config name under fr3_setup/ (default right_green_cube)")
+    p_home.add_argument("--no-open", action="store_true", help="Skip opening gripper before joint reset")
+    p_home.add_argument("--dry-run", action="store_true", help="Print resolved FR3 target without moving hardware")
     return parser
 
 
@@ -753,6 +834,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "report":
         cmd_report(paths, args.date, args.all)
         return 0
+    if args.command == "home":
+        return cmd_home(paths, args.setup, args.no_open, args.dry_run)
     return 1
 
 
