@@ -1177,7 +1177,7 @@ def cmd_home(paths: dict[str, Path], setup_name: str, no_open: bool, dry_run: bo
     return res.returncode
 
 
-VALID_BENCH_BACKENDS = ("eager", "sdpa", "flash_attention_2")
+VALID_BENCH_BACKENDS = ("eager", "flash_attention_2", "flash_attention_3")
 
 
 def _parse_bench_backends(raw: str) -> list[str]:
@@ -1190,10 +1190,28 @@ def _parse_bench_backends(raw: str) -> list[str]:
     return backends
 
 
+def _parse_compile_modes(raw: str) -> list[bool]:
+    modes: list[bool] = []
+    for item in raw.split(","):
+        tok = item.strip().lower()
+        if not tok:
+            continue
+        if tok in ("false", "0", "no"):
+            modes.append(False)
+        elif tok in ("true", "1", "yes"):
+            modes.append(True)
+        else:
+            raise ValueError(f"Unsupported --compile-modes entry: {item!r} (expected false/true)")
+    if not modes:
+        raise ValueError("--compile-modes must specify at least one mode (false/true)")
+    return modes
+
+
 def _run_offline_backend_bench(
     paths: dict[str, Path],
     effective_model_dir: Path,
     backends: list[str],
+    compile_modes: list[bool],
     cams: int,
     warmup: int,
     iters: int,
@@ -1235,85 +1253,90 @@ def _run_offline_backend_bench(
         "cams": cams,
         "warmup": warmup,
         "iters": iters,
-        "backends": {},
+        "runs": {},
         "parity_vs_first": {},
     }
-    first_backend = backends[0]
+    first_label: str | None = None
     first_action: np.ndarray | None = None
 
     for backend in backends:
-        GlobalHydra.instance().clear()
-        with hydra.initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
-            cfg = hydra.compose(
-                config_name="realworld_fr3_pickup_pi05",
-                overrides=[
-                    f"fr3_setup={fr3_setup}",
-                    f"rollout.model.model_path={effective_model_dir}",
-                    f"rollout.model.openpi.attention_backend={backend}",
-                ],
-            )
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        t_load = time.perf_counter()
-        model = get_model(cfg.rollout.model, torch.bfloat16)
-        model.eval().cuda()
-        torch.cuda.synchronize()
-        load_s = time.perf_counter() - t_load
-
-        def _step() -> np.ndarray:
-            torch.manual_seed(1234)
-            torch.cuda.manual_seed_all(1234)
-            with torch.inference_mode():
-                out, _ = model.predict_action_batch(env_obs=env_obs, mode="eval")
-            return out.copy() if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
-
-        for _ in range(warmup):
-            _ = _step()
-        torch.cuda.synchronize()
-
-        lat_ms: list[float] = []
-        sample_action: np.ndarray | None = None
-        for idx in range(iters):
+        for use_compile in compile_modes:
+            label = f"{backend}_compile={'on' if use_compile else 'off'}"
+            GlobalHydra.instance().clear()
+            with hydra.initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+                cfg = hydra.compose(
+                    config_name="realworld_fr3_pickup_pi05",
+                    overrides=[
+                        f"fr3_setup={fr3_setup}",
+                        f"rollout.model.model_path={effective_model_dir}",
+                        f"rollout.model.openpi.attention_backend={backend}",
+                        f"rollout.model.openpi.torch_compile={'true' if use_compile else 'false'}",
+                    ],
+                )
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            t_load = time.perf_counter()
+            model = get_model(cfg.rollout.model, torch.bfloat16)
+            model.eval().cuda()
             torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            act = _step()
+            load_s = time.perf_counter() - t_load
+
+            def _step() -> np.ndarray:
+                torch.manual_seed(1234)
+                torch.cuda.manual_seed_all(1234)
+                with torch.inference_mode():
+                    out, _ = model.predict_action_batch(env_obs=env_obs, mode="eval")
+                return out.copy() if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
+
+            for _ in range(warmup):
+                _ = _step()
             torch.cuda.synchronize()
-            lat_ms.append((time.perf_counter() - t0) * 1000.0)
-            if idx == 0:
-                sample_action = act
 
-        peak_mib = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-        del model
-        torch.cuda.empty_cache()
+            lat_ms: list[float] = []
+            sample_action: np.ndarray | None = None
+            for idx in range(iters):
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                act = _step()
+                torch.cuda.synchronize()
+                lat_ms.append((time.perf_counter() - t0) * 1000.0)
+                if idx == 0:
+                    sample_action = act
 
-        arr = np.asarray(lat_ms, dtype=np.float64)
-        assert sample_action is not None
-        results["backends"][backend] = {
-            "load_s": round(load_s, 3),
-            "median_ms": round(float(np.median(arr)), 3),
-            "mean_ms": round(float(arr.mean()), 3),
-            "p95_ms": round(float(np.percentile(arr, 95)), 3),
-            "min_ms": round(float(arr.min()), 3),
-            "peak_mem_mib": round(peak_mib, 1),
-            "action_shape": list(sample_action.shape),
-        }
-        if first_action is None:
-            first_action = sample_action
-        else:
-            diff = np.abs(first_action - sample_action)
-            results["parity_vs_first"][f"{first_backend}_vs_{backend}"] = {
-                "max_abs": round(float(diff.max()), 6),
-                "mean_abs": round(float(diff.mean()), 6),
-                "pos_max_mm": round(float(diff[..., :3].max() * 1000.0), 4),
-                "rot_max": round(float(diff[..., 3:9].max()), 6),
-                "grip_max": round(float(diff[..., 9].max()), 6),
+            peak_mib = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            del model
+            torch.cuda.empty_cache()
+
+            arr = np.asarray(lat_ms, dtype=np.float64)
+            assert sample_action is not None
+            results["runs"][label] = {
+                "load_s": round(load_s, 3),
+                "median_ms": round(float(np.median(arr)), 3),
+                "mean_ms": round(float(arr.mean()), 3),
+                "p95_ms": round(float(np.percentile(arr, 95)), 3),
+                "min_ms": round(float(arr.min()), 3),
+                "peak_mem_mib": round(peak_mib, 1),
+                "action_shape": list(sample_action.shape),
             }
+            if first_action is None:
+                first_label = label
+                first_action = sample_action
+            else:
+                diff = np.abs(first_action - sample_action)
+                results["parity_vs_first"][f"{first_label}_vs_{label}"] = {
+                    "max_abs": round(float(diff.max()), 6),
+                    "mean_abs": round(float(diff.mean()), 6),
+                    "pos_max_mm": round(float(diff[..., :3].max() * 1000.0), 4),
+                    "rot_max": round(float(diff[..., 3:9].max()), 6),
+                    "grip_max": round(float(diff[..., 9].max()), 6),
+                }
 
     return results
 
 
 def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
     backends = _parse_bench_backends(args.backends)
+    compile_modes = _parse_compile_modes(args.compile_modes)
     if args.warmup < 0 or args.iters < 1:
         raise ValueError("--warmup must be >= 0 and --iters must be >= 1")
     model_dir = resolve_model(args.model, paths["models_dir"])
@@ -1328,6 +1351,7 @@ def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
                     "effective_model_dir": str(effective_model_dir),
                     "using_nvme": effective_model_dir != model_dir,
                     "backends": backends,
+                    "compile_modes": compile_modes,
                     "cams": args.cams,
                     "warmup": args.warmup,
                     "iters": args.iters,
@@ -1354,6 +1378,8 @@ def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
             model_dir.name,
             "--backends",
             ",".join(backends),
+            "--compile-modes",
+            ",".join("true" if c else "false" for c in compile_modes),
             "--cams",
             str(args.cams),
             "--warmup",
@@ -1370,6 +1396,7 @@ def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
         paths=paths,
         effective_model_dir=effective_model_dir,
         backends=backends,
+        compile_modes=compile_modes,
         cams=args.cams,
         warmup=args.warmup,
         iters=args.iters,
@@ -1437,9 +1464,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_home.add_argument("--no-open", action="store_true", help="Skip opening gripper before joint reset")
     p_home.add_argument("--dry-run", action="store_true", help="Print resolved FR3 target without moving hardware")
 
-    p_bench = sub.add_parser("bench", help="Offline GPU latency & numerical parity benchmark across attention backends (no robot motion)")
+    p_bench = sub.add_parser("bench", help="Offline GPU latency & numerical parity benchmark across attention backends / compile modes (no robot motion)")
     p_bench.add_argument("-m", "--model", required=True, help="Model index, exact name, or short alias")
-    p_bench.add_argument("--backends", default="eager,sdpa", help="Comma-separated attention backends to compare (default: eager,sdpa)")
+    p_bench.add_argument("--backends", default="eager", help="Comma-separated attention backends to compare (subset of eager,flash_attention_2,flash_attention_3)")
+    p_bench.add_argument("--compile-modes", default="false,true", help="Comma-separated torch_compile modes to compare (default: false,true)")
     p_bench.add_argument("--cams", type=int, choices=[2, 3], default=2, help="Number of simulated cameras (2 or 3)")
     p_bench.add_argument("--warmup", type=int, default=5, help="Warmup chunks per backend (default: 5)")
     p_bench.add_argument("--iters", type=int, default=25, help="Timed chunks per backend (default: 25)")

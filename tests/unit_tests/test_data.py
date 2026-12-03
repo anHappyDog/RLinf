@@ -5312,6 +5312,37 @@ def test_video_frame_cache_retries_transient_eio_and_reopens(tmp_path, monkeypat
     finally:
         no_retry.close()
 
+    # Mid-read EIO on an already-cached reader must evict stale handle and reopen.
+    monkeypatch.setattr(av, "open", real_open)
+    mid_cache = VideoFrameCache(max_files=1, max_io_retries=2, io_retry_delay_s=0.0)
+    try:
+        np.testing.assert_array_equal(mid_cache.read(path, 0.4, tolerance_s=0.04), expected)
+
+        class _BrokenReader:
+            def __init__(self, real_reader):
+                self._real = real_reader
+                self.closed = False
+                self.streams = real_reader.streams
+
+            def seek(self, *args, **kwargs):
+                raise OSError(errno.ESTALE, "Stale file handle")
+
+            def close(self):
+                self.closed = True
+                self._real.close()
+
+        broken = _BrokenReader(mid_cache._readers[str(path)])
+        mid_cache._readers[str(path)] = broken
+        np.testing.assert_array_equal(mid_cache.read(path, 0.4, tolerance_s=0.04), expected)
+        assert broken.closed is True
+
+        # Legacy pickle state without retry fields remains backward-compatible.
+        legacy = VideoFrameCache.__new__(VideoFrameCache)
+        legacy.__setstate__({"max_files": 2})
+        assert legacy.max_files == 2 and legacy.max_io_retries == 4
+    finally:
+        mid_cache.close()
+
 
 def test_numeric_sidecar_preserves_columns_and_episode_offsets(tmp_path):
     import hashlib

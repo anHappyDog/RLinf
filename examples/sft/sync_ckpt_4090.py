@@ -302,6 +302,12 @@ def pack_already_verified(out_dir: Path) -> bool:
     return res.returncode == 0
 
 
+def _is_valid_complete_payload(payload: object) -> bool:
+    return isinstance(payload, dict) and (
+        "actor_path" in payload or "global_step" in payload or "completed_at" in payload
+    )
+
+
 def pack_checkpoint(
     dest_name: str,
     ckpt_dir: Path,
@@ -311,10 +317,6 @@ def pack_checkpoint(
     workers: int = 16,
     require_complete: bool = False,
 ) -> None:
-    if pack_already_verified(out_dir):
-        print(f"[pack] Already verified: {out_dir}", flush=True)
-        return
-
     cc_src = ckpt_dir / "CHECKPOINT_COMPLETE.json"
     if require_complete:
         if not cc_src.is_file():
@@ -325,10 +327,12 @@ def pack_checkpoint(
             cc_payload = json.loads(cc_src.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Invalid CHECKPOINT_COMPLETE.json in {ckpt_dir}: {exc}") from exc
-        if not isinstance(cc_payload, dict) or not (
-            "actor_path" in cc_payload or "global_step" in cc_payload or "completed_at" in cc_payload
-        ):
+        if not _is_valid_complete_payload(cc_payload):
             raise ValueError(f"Malformed CHECKPOINT_COMPLETE.json in {ckpt_dir}: {cc_payload!r}")
+
+    if pack_already_verified(out_dir):
+        print(f"[pack] Already verified: {out_dir}", flush=True)
+        return
 
     np, st_torch, torch, zstd, convert_keys, norm_sd, as_state_dict = _import_ml_deps()
     t0 = time.monotonic()
@@ -1215,9 +1219,7 @@ class TransferOrchestrator:
                 payload = json.loads(marker.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 return False
-            return isinstance(payload, dict) and (
-                "actor_path" in payload or "global_step" in payload or "completed_at" in payload
-            )
+            return _is_valid_complete_payload(payload)
         if source == "bjd":
             marker = f"{ckpt_dir.rstrip('/')}/CHECKPOINT_COMPLETE.json"
             weights = f"{ckpt_dir.rstrip('/')}/actor/model_state_dict/full_weights.pt"
@@ -1232,9 +1234,7 @@ class TransferOrchestrator:
                 payload = json.loads(probe)
             except json.JSONDecodeError:
                 return False
-            return isinstance(payload, dict) and (
-                "actor_path" in payload or "global_step" in payload or "completed_at" in payload
-            )
+            return _is_valid_complete_payload(payload)
         raise ValueError(f"Unsupported model source {source!r} (expected 'nxb' or 'bjd')")
 
     def wait_for_checkpoint_complete(self, spec: dict[str, Any]) -> None:
@@ -1246,7 +1246,12 @@ class TransferOrchestrator:
         t0 = time.monotonic()
         logged_wait = False
         while True:
-            if self._check_complete_once(source, ckpt_dir):
+            try:
+                ready = self._check_complete_once(source, ckpt_dir)
+            except (subprocess.SubprocessError, OSError) as exc:
+                logging.warning("[wait] Transient probe error for %s (%s:%s): %s", name, source, ckpt_dir, exc)
+                ready = False
+            if ready:
                 if logged_wait:
                     logging.info(
                         "[wait] CHECKPOINT_COMPLETE.json ready for %s after %.1fs",
@@ -1274,15 +1279,19 @@ class TransferOrchestrator:
     def prepare_pack_on_nxb(self, spec: dict[str, Any], pull_streams: int) -> Path:
         name = str(spec["name"])
         local_dir = self.packs_dir / name
-        if (local_dir / "DELTA_SHA256SUMS").is_file() and (local_dir / "delta_weights.pt").is_file():
-            if pack_already_verified(local_dir):
-                logging.info("[prepare] Local pack already verified: %s", name)
-                return local_dir
-
         wait_complete = bool(getattr(self.args, "wait_complete", False))
         require_complete = wait_complete or bool(getattr(self.args, "require_complete", False))
         if wait_complete:
             self.wait_for_checkpoint_complete(spec)
+        elif require_complete and not self._check_complete_once(str(spec.get("source", "nxb")).lower(), str(spec["ckpt_dir"])):
+            raise FileNotFoundError(
+                f"Missing real CHECKPOINT_COMPLETE.json at {spec.get('source', 'nxb')}:{spec['ckpt_dir']} (--require-complete enforced)"
+            )
+
+        if (local_dir / "DELTA_SHA256SUMS").is_file() and (local_dir / "delta_weights.pt").is_file():
+            if pack_already_verified(local_dir):
+                logging.info("[prepare] Local pack already verified: %s", name)
+                return local_dir
 
         source = str(spec.get("source", "nxb")).lower()
         if source == "nxb":

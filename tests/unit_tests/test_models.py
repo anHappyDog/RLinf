@@ -4286,10 +4286,37 @@ def test_sft_contract_p0_guards_and_canonical_stage2_yaml(tmp_path: Path):
     with pytest.raises(TimeoutError, match="CHECKPOINT_COMPLETE.json"):
         orch.wait_for_checkpoint_complete({"name": "wait_test", "source": "nxb", "ckpt_dir": str(missing_cc_dir)})
 
+    (missing_cc_dir / "CHECKPOINT_COMPLETE.json").write_text("{not valid json")
+    with pytest.raises(ValueError, match="Invalid CHECKPOINT_COMPLETE.json"):
+        sc4090.pack_checkpoint(
+            dest_name="bad_cc_test",
+            ckpt_dir=missing_cc_dir,
+            base_safetensors=tmp_path / "base.safetensors",
+            out_dir=tmp_path / "out_pack",
+            require_complete=True,
+        )
+
     (missing_cc_dir / "CHECKPOINT_COMPLETE.json").write_text(
         json.dumps({"global_step": 100, "completed_at": "2026-12-03T00:00:00Z", "actor_path": str(missing_cc_dir / "actor")})
     )
     orch.wait_for_checkpoint_complete({"name": "wait_test", "source": "nxb", "ckpt_dir": str(missing_cc_dir)})
+
+    # Transient BJD SSH error during --wait-complete must retry rather than abort immediately.
+    probe_calls = {"n": 0}
+    orig_check = orch._check_complete_once
+
+    def _flaky_bjd_probe(src: str, cdir: str) -> bool:
+        probe_calls["n"] += 1
+        if probe_calls["n"] == 1:
+            raise OSError("transient ssh drop")
+        return True
+
+    orch._check_complete_once = _flaky_bjd_probe
+    try:
+        orch.wait_for_checkpoint_complete({"name": "bjd_wait", "source": "bjd", "ckpt_dir": "/remote/ckpt"})
+    finally:
+        orch._check_complete_once = orig_check
+    assert probe_calls["n"] == 2
 
     # 8. P1: eval_fr3.py bench backend validation & dry-run contract
     eval_fr3_dir = Path(__file__).resolve().parents[2] / "evaluations/realworld"
@@ -4297,14 +4324,15 @@ def test_sft_contract_p0_guards_and_canonical_stage2_yaml(tmp_path: Path):
         sys.path.insert(0, str(eval_fr3_dir))
     import eval_fr3 as ef3
 
-    assert ef3._parse_bench_backends("eager,sdpa") == ["eager", "sdpa"]
+    assert ef3._parse_bench_backends("eager,flash_attention_2") == ["eager", "flash_attention_2"]
+    assert ef3._parse_compile_modes("false,true") == [False, True]
     with pytest.raises(ValueError, match="Unsupported attention backend"):
-        ef3._parse_bench_backends("eager,bogus")
+        ef3._parse_bench_backends("eager,sdpa")
     fake_eval_root = tmp_path / "pickup/evaluations"
     fake_model = tmp_path / "pickup/models/20261203_dummy"
     fake_eval_root.mkdir(parents=True)
     fake_model.mkdir(parents=True)
-    rc = ef3.main(["--eval-root", str(fake_eval_root), "bench", "-m", "20261203_dummy", "--backends", "eager,sdpa", "--dry-run"])
+    rc = ef3.main(["--eval-root", str(fake_eval_root), "bench", "-m", "20261203_dummy", "--backends", "eager", "--compile-modes", "false,true", "--dry-run"])
     assert rc == 0
 
 

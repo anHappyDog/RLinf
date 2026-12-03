@@ -118,8 +118,9 @@ class VideoFrameCache:
             try:
                 return self._read_once(path, timestamp, tolerance_s)
             except Exception as exc:
-                if not _is_transient_io_error(exc) or attempt >= self.max_io_retries:
-                    if _is_transient_io_error(exc):
+                is_transient = _is_transient_io_error(exc)
+                if not is_transient or attempt >= self.max_io_retries:
+                    if is_transient:
                         self._drop_reader(path)
                     raise
                 self._drop_reader(path)
