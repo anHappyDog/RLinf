@@ -366,12 +366,17 @@ def _upsert_run_record(jsonl_path: Path, record: dict[str, Any]) -> None:
     _write_runs_jsonl(jsonl_path, records)
 
 
+def _format_cam_label(cams: int, blackout_cameras: list[str] | tuple[str, ...] | None) -> str:
+    blackout = tuple(sorted(str(c) for c in (blackout_cameras or ()) if c))
+    return f"{int(cams)}cam" + (f" (no-{'/'.join(blackout)})" if blackout else "")
+
+
 def _format_summary_markdown(
     title: str,
     records: list[dict[str, Any]],
     include_date_col: bool,
 ) -> str:
-    grouped: dict[tuple[str, int, str], dict[str, Any]] = {}
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
     for rec in records:
         by_prompt = rec.get("by_prompt") or {}
         if not by_prompt and int(rec.get("completed", 0)) == 0:
@@ -396,7 +401,8 @@ def _format_summary_markdown(
             comp = succ_i + fail_tot
             if comp <= 0:
                 continue
-            key = (rec["model_short"], int(rec["cams"]), prompt)
+            cam_label = _format_cam_label(int(rec["cams"]), rec.get("blackout_cameras"))
+            key = (rec["model_short"], cam_label, prompt)
             agg = grouped.setdefault(
                 key,
                 {
@@ -447,14 +453,14 @@ def _format_summary_markdown(
                 kv[0][0],
             ),
         )
-        for (model_short, cams, prompt), agg in sorted_items:
+        for (model_short, cam_label, prompt), agg in sorted_items:
             succ = agg["success"]
             comp = agg["completed"]
             rate = f"{(100.0 * succ / comp):.1f}%"
             fail_str = f"{agg['failure_key_b']}/{agg['timeout']}"
             notes = "; ".join(agg["notes"]) or "-"
             lines.append(
-                f"| `{model_short}` | {cams}cam | {prompt} | {succ} / {comp} | {rate} | "
+                f"| `{model_short}` | {cam_label} | {prompt} | {succ} / {comp} | {rate} | "
                 f"{fail_str} | {agg['first_close']} / {comp} | {agg['runs']} | {agg['latest']} | {notes} |"
             )
 
@@ -482,9 +488,10 @@ def _format_summary_markdown(
             note = str(rec.get("note") or "-").strip() or "-"
             status = str(rec.get("status") or ("done" if rec.get("exit_code") == 0 else "stopped"))
             first_col = rec["date"] if include_date_col else rec["timestamp"][11:19]
+            cam_label = _format_cam_label(int(rec["cams"]), rec.get("blackout_cameras"))
             lines.append(
                 f"| {first_col} | `{rec['run_id']}` | `{rec['model_short']}` | "
-                f"{rec['cams']}cam | {prompt_str} | {res_str} | {fail_b}/{to} | "
+                f"{cam_label} | {prompt_str} | {res_str} | {fail_b}/{to} | "
                 f"{rec.get('first_close', 0)} | {status} | {note} |"
             )
     lines.append("")
@@ -565,6 +572,7 @@ def _make_record(
         "model_name": meta["model_name"],
         "model_short": meta["model_short"],
         "cams": meta["cams"],
+        "blackout_cameras": list(meta.get("blackout_cameras") or []),
         "fr3_setup": meta["fr3_setup"],
         "prompt": meta["initial_prompt"],
         "planned_trials": meta["planned_trials"],
@@ -771,6 +779,11 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
             )
 
     max_steps = align_max_steps(args.max_steps, args.chunk)
+    blackout_cameras = (
+        (["external", "auxiliary"] if args.cams == 3 else ["external"])
+        if args.blackout_external
+        else []
+    )
 
     now = dt.datetime.now()
     date_str = now.strftime("%Y-%m-%d")
@@ -778,7 +791,8 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
     fr3_setup = CAM_SETUP[args.cams]
     slug = slugify_prompt(prompt_text)
     chunk_tag = f"_ch{args.chunk}" if args.chunk != 8 else ""
-    base_id = f"{time_str}_{model_short}_{args.cams}cam{chunk_tag}_{slug}"
+    blackout_tag = "_noext" if blackout_cameras else ""
+    base_id = f"{time_str}_{model_short}_{args.cams}cam{chunk_tag}{blackout_tag}_{slug}"
     day_dir = paths["eval_root"] / date_str
     run_id = base_id
     run_dir = day_dir / run_id
@@ -802,6 +816,8 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
         f"env.eval.override_cfg.prompt_file={paths['prompt_file']}",
         "+env.eval.override_cfg.trace_first_close=true",
     ]
+    if blackout_cameras:
+        cmd.append(f"+env.eval.blackout_cameras=[{','.join(blackout_cameras)}]")
     if args.chunk != 8:
         cmd.extend([
             f"rollout.model.num_action_chunks={args.chunk}",
@@ -819,6 +835,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
             "model_dir": str(model_dir),
             "model_short": model_short,
             "cams": args.cams,
+            "blackout_cameras": blackout_cameras,
             "fr3_setup": fr3_setup,
             "prompt": prompt_text,
             "prompt_file": str(paths["prompt_file"]),
@@ -855,6 +872,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
         "model_short": model_short,
         "model_path": str(model_dir),
         "cams": args.cams,
+        "blackout_cameras": blackout_cameras,
         "fr3_setup": fr3_setup,
         "initial_prompt": prompt_text,
         "prompt_file": str(paths["prompt_file"]),
@@ -873,10 +891,11 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
     }
     _atomic_write(run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
+    blackout_str = f" | BLACKOUT={blackout_cameras}" if blackout_cameras else ""
     print(
         f"[eval_fr3] Starting {run_id}\n"
         f"  model : {model_short} ({model_dir.name})" + (" [NVMe cache HIT]" if using_nvme else " [HDD]") + "\n"
-        f"  cams  : {args.cams}cam ({fr3_setup}) | trials: {args.trials} | max_steps: {max_steps} (chunk={args.chunk})\n"
+        f"  cams  : {args.cams}cam ({fr3_setup}) | trials: {args.trials} | max_steps: {max_steps} (chunk={args.chunk}){blackout_str}\n"
         f"  prompt: {prompt_text}  (hot file: {paths['prompt_file']})\n"
         f"  dir   : {run_dir}",
         flush=True,
@@ -1177,6 +1196,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_MAX_STEPS,
         help=f"Max episode steps per trial (default: {DEFAULT_MAX_STEPS}; aligned down to --chunk multiple)",
+    )
+    p_run.add_argument(
+        "--blackout-external",
+        action="store_true",
+        help="Zero out external camera image(s) before policy input for real-robot view ablation",
     )
     p_run.add_argument("--note", default="", help="Optional test condition note")
     p_run.add_argument("--no-video", action="store_true", help="Disable video recording")

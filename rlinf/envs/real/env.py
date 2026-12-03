@@ -80,6 +80,11 @@ class RealWorldEnv(gym.Env):
         self.num_group = num_envs // cfg.group_size
         self.group_size = cfg.group_size
         self.main_image_key = cfg.main_image_key
+        raw_blackout = cfg.get("blackout_cameras", None)
+        if isinstance(raw_blackout, str):
+            self.blackout_cameras: set[str] = {raw_blackout} if raw_blackout else set()
+        else:
+            self.blackout_cameras = {str(c) for c in (raw_blackout or ())}
         self.manual_episode_control_only = bool(
             self.override_cfg.get("manual_episode_control_only", False)
         )
@@ -295,6 +300,18 @@ class RealWorldEnv(gym.Env):
         obs["states"] = full_states
 
         frames = raw_obs["frames"]
+        if self.blackout_cameras:
+            unknown = self.blackout_cameras - set(frames)
+            if unknown:
+                raise KeyError(
+                    f"blackout_cameras {sorted(unknown)!r} not in {sorted(frames)}"
+                )
+            frames = {
+                name: (
+                    np.zeros_like(frame) if name in self.blackout_cameras else frame
+                )
+                for name, frame in frames.items()
+            }
         if self.main_image_key not in frames:
             raise KeyError(
                 f"main_image_key {self.main_image_key!r} not in {list(frames)}"
