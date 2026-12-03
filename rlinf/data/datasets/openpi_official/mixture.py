@@ -640,7 +640,13 @@ def build_official_mixture_sft_dataloader(
     external_slot_swap_prob = (
         0.0 if eval_dataset else float(settings.get("external_slot_swap_prob", 0.0))
     )
-    wrist_geom_aug = False if eval_dataset else bool(settings.get("wrist_geom_aug", False))
+    wrist_geom_aug = (
+        False if eval_dataset else bool(settings.get("wrist_geom_aug", False))
+    )
+    wrist_geom_aug_scale = (
+        1.0 if eval_dataset else float(settings.get("wrist_geom_aug_scale", 1.0))
+    )
+    image_crop_mode = str(settings.get("image_crop_mode", "default"))
     sim2real_photometric_aug = (
         False if eval_dataset else bool(settings.get("sim2real_photometric_aug", False))
     )
@@ -684,7 +690,9 @@ def build_official_mixture_sft_dataloader(
             target_cue_mode=settings.get("target_cue_mode", "region"),
             target_aux_labels_path=settings.get("target_aux_labels_path"),
             tcp_path_mask_path=settings.get("tcp_path_mask_path"),
-            zero_loss_schemas=None if eval_dataset else settings.get("zero_loss_schemas"),
+            zero_loss_schemas=None
+            if eval_dataset
+            else settings.get("zero_loss_schemas"),
             zero_loss_groups_path=(
                 None if eval_dataset else settings.get("zero_loss_groups_path")
             ),
@@ -696,6 +704,8 @@ def build_official_mixture_sft_dataloader(
             auxiliary_view_seed=int(cfg.actor.seed),
             external_slot_swap_prob=external_slot_swap_prob,
             wrist_geom_aug=wrist_geom_aug,
+            wrist_geom_aug_scale=wrist_geom_aug_scale,
+            image_crop_mode=image_crop_mode,
             sim2real_photometric_aug=sim2real_photometric_aug,
             external_bg_aug=external_bg_aug,
             state_qpos_dropout_prob=state_qpos_dropout_prob,

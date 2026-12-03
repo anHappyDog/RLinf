@@ -40,6 +40,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     init_fn,
 )
 from rlinf.scheduler import Worker
+from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import clear_memory
 
 
@@ -134,6 +135,57 @@ class FSDPStrategy(FSDPStrategyBase):
             return
         self._rebind_sharded_tensor_views(handle)
 
+    @staticmethod
+    def _collect_frozen_submodules(root: nn.Module) -> list[nn.Module]:
+        """Return maximal non-root submodules whose parameters are all frozen."""
+        frozen: list[nn.Module] = []
+
+        def _walk(module: nn.Module, is_root: bool) -> None:
+            params = list(module.parameters(recurse=True))
+            if not params:
+                return
+            if not is_root and all(not p.requires_grad for p in params):
+                frozen.append(module)
+                return
+            for child in module.children():
+                _walk(child, is_root=False)
+
+        _walk(root, is_root=True)
+        return frozen
+
+    @staticmethod
+    def _prepare_ignored_frozen_submodules(
+        root: nn.Module,
+        frozen_modules: list[nn.Module],
+        device: torch.device,
+        param_dtype: torch.dtype | None,
+    ) -> None:
+        """Place ignored frozen submodules on device with selective mixed precision."""
+        fp32_selectors = (
+            "img.stem.weight",
+            "img.stem.bias",
+            "img.pos_embedding",
+            "pre_attention_norms",
+            "pre_ffw_norms",
+            "final_norms",
+        )
+        frozen_param_ids = {id(p) for m in frozen_modules for p in m.parameters()}
+        frozen_buf_ids = {id(b) for m in frozen_modules for b in m.buffers()}
+        for name, param in root.named_parameters():
+            if id(param) not in frozen_param_ids:
+                continue
+            keep_fp32 = (
+                param_dtype is None
+                or not name.startswith(("llm.", "img."))
+                or any(sel in name for sel in fp32_selectors)
+            )
+            target_dtype = param.dtype if keep_fp32 else param_dtype
+            param.data = param.data.to(device=device, dtype=target_dtype)
+        for _, buf in root.named_buffers():
+            if id(buf) not in frozen_buf_ids:
+                continue
+            buf.data = buf.data.to(device=device)
+
     def wrap_model(self, model: nn.Module, device_mesh: DeviceMesh) -> FSDP:
         """
         Wrap the model with FSDP using the specified configuration,
@@ -179,7 +231,33 @@ class FSDPStrategy(FSDPStrategyBase):
 
         cpu_offload = CPUOffload(offload_params=self.cfg.fsdp_config.cpu_offload)
 
-        fsdp_model = FSDP(
+        ignored_modules: list[nn.Module] | None = None
+        if self.cfg.fsdp_config.get("ignore_frozen_submodules", False):
+            frozen_modules = self._collect_frozen_submodules(model)
+            if frozen_modules:
+                local_device = torch.device(
+                    f"{Worker.torch_device_type}:{os.environ['LOCAL_RANK']}"
+                )
+                self._prepare_ignored_frozen_submodules(
+                    model,
+                    frozen_modules,
+                    device=local_device,
+                    param_dtype=mixed_precision.param_dtype,
+                )
+                ignored_modules = frozen_modules
+                n_frozen = sum(
+                    p.numel() for m in frozen_modules for p in m.parameters()
+                )
+                n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                get_logger().info(
+                    "[FSDP] ignore_frozen_submodules=True: excluding %d frozen submodules "
+                    "(%.1fM frozen params kept resident, %.1fM trainable params sharded)",
+                    len(frozen_modules),
+                    n_frozen / 1e6,
+                    n_train / 1e6,
+                )
+
+        fsdp_kwargs = dict(
             module=model,
             param_init_fn=init_fn,
             auto_wrap_policy=auto_wrap_policy,
@@ -194,6 +272,10 @@ class FSDPStrategy(FSDPStrategyBase):
             use_orig_params=self.cfg.fsdp_config.use_orig_params,
             cpu_offload=cpu_offload,
         )
+        if ignored_modules:
+            fsdp_kwargs["ignored_modules"] = ignored_modules
+
+        fsdp_model = FSDP(**fsdp_kwargs)
         apply_buffer_dtype_compatibility(fsdp_model)
         return fsdp_model
 

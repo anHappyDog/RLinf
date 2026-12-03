@@ -1,0 +1,50 @@
+defaults:
+  - franka_pickup_sft_pi05_ee_multiview
+  - _self_
+
+cluster:
+  num_nodes: 3
+  component_placement:
+    actor: 0-23
+
+runner:
+  max_steps: 3300
+  save_interval: 1650
+  logger:
+    experiment_name: pickup_stage1_fulltune
+
+data:
+  num_workers: 12
+  prefetch_factor: 4
+  official:
+    auxiliary_view_keep_prob: 0.6
+    external_slot_swap_prob: 0.5
+    wrist_geom_aug: false
+    sim2real_photometric_aug: true
+    external_bg_aug: true
+    state_qpos_dropout_prob: 0.35
+    state_qpos_noise_std: 0.08
+    image_crop_mode: ext11_wrist43
+
+actor:
+  global_batch_size: 384
+  micro_batch_size: 16
+  model:
+    model_path: ???
+    openpi:
+      torch_compile: true
+      freeze_vision: false
+      vision_lr_scale: 0.1
+      ae_lowrank_every: 0
+  optim:
+    lr: 1.0e-5
+    min_lr: 1.0e-6
+    lr_warmup_steps: 450
+    total_training_steps: 3300
+    fused_adamw: true
+  fsdp_config:
+    sharding_strategy: hybrid_shard
+    hybrid_shard_size: 8
+    forward_prefetch: true
+    gradient_checkpointing: false
+    save_dcp_checkpoint: false

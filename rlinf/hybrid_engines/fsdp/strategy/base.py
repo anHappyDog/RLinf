@@ -191,6 +191,7 @@ class FSDPStrategyBase(ABC):
         save_path: str,
         save_full_model_weights: bool = True,
         checkpoint_format: str = "dcp",
+        save_dcp_checkpoint: bool = True,
     ) -> None:
         """
         Save the training state checkpoint.
@@ -208,46 +209,52 @@ class FSDPStrategyBase(ABC):
             save_path (str): The path to save the checkpoint.
             save_full_model_weights (bool): Whether to save full model weights.
             checkpoint_format (str): "dcp" or "local_shard".
+            save_dcp_checkpoint (bool): Whether to save DCP/sharded training state.
         """
         clear_memory()
         torch.distributed.barrier()
-        opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
-        try:
-            training_state = Checkpoint(
-                model,
-                optimizers,
-                lr_schedulers,
-                opts,
-                fsdp_version=cls.get_fsdp_version(),
-                checkpoint_format=checkpoint_format,
-            )
-            if checkpoint_format == "local_shard":
-                local_shard_save_path = os.path.join(
-                    save_path, "local_shard_checkpoint"
+        if save_dcp_checkpoint:
+            opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
+            try:
+                training_state = Checkpoint(
+                    model,
+                    optimizers,
+                    lr_schedulers,
+                    opts,
+                    fsdp_version=cls.get_fsdp_version(),
+                    checkpoint_format=checkpoint_format,
                 )
-                rank = torch.distributed.get_rank()
-                os.makedirs(local_shard_save_path, exist_ok=True)
-                torch.save(
-                    training_state.state_dict(),
-                    os.path.join(local_shard_save_path, f"checkpoint_rank_{rank}.pt"),
-                )
-            else:
-                from torch.distributed import checkpoint as dcp
+                if checkpoint_format == "local_shard":
+                    local_shard_save_path = os.path.join(
+                        save_path, "local_shard_checkpoint"
+                    )
+                    rank = torch.distributed.get_rank()
+                    os.makedirs(local_shard_save_path, exist_ok=True)
+                    torch.save(
+                        training_state.state_dict(),
+                        os.path.join(
+                            local_shard_save_path, f"checkpoint_rank_{rank}.pt"
+                        ),
+                    )
+                else:
+                    from torch.distributed import checkpoint as dcp
 
-                dcp_save_path = os.path.join(save_path, "dcp_checkpoint")
-                dcp.save(
-                    {"fsdp_checkpoint": training_state},
-                    storage_writer=CheckpointFileSystemWriter(dcp_save_path),
-                )
+                    dcp_save_path = os.path.join(save_path, "dcp_checkpoint")
+                    dcp.save(
+                        {"fsdp_checkpoint": training_state},
+                        storage_writer=CheckpointFileSystemWriter(dcp_save_path),
+                    )
 
-        except BaseException as e:
-            import traceback
+            except BaseException as e:
+                import traceback
 
-            if hasattr(cls, "logger") and cls.logger is not None:
-                cls.logger.error(f"Failed to save checkpoint to {save_path}: {e}")
-            traceback.print_exc()
-            raise e
-        torch.distributed.barrier()
+                if hasattr(cls, "logger") and cls.logger is not None:
+                    cls.logger.error(f"Failed to save checkpoint to {save_path}: {e}")
+                traceback.print_exc()
+                raise e
+            torch.distributed.barrier()
+        elif torch.distributed.get_rank() == 0:
+            os.makedirs(save_path, exist_ok=True)
 
         if save_full_model_weights:
             opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
@@ -262,9 +269,51 @@ class FSDPStrategyBase(ABC):
                     )
 
                 else:
-                    torch.save(
-                        model_state_dict, os.path.join(sd_save_path, "full_weights.pt")
+                    import errno as _errno
+                    import shutil as _shutil
+                    import time as _time
+
+                    dst_fw = os.path.join(sd_save_path, "full_weights.pt")
+                    use_shm = (
+                        dst_fw.startswith("/mnt/public")
+                        and os.path.isdir("/dev/shm")
+                        and _shutil.disk_usage("/dev/shm").free > 20 * 1024**3
                     )
+                    if use_shm:
+                        shm_fw = f"/dev/shm/rlinf_fw_{os.getpid()}_{_time.time_ns()}.pt"
+                        try:
+                            torch.save(model_state_dict, shm_fw)
+                            last_err = None
+                            for attempt in range(16):
+                                tmp_fw = os.path.join(
+                                    sd_save_path,
+                                    f".full_weights.{os.getpid()}.{attempt}.{_time.time_ns()}.pt.tmp",
+                                )
+                                try:
+                                    with (
+                                        open(shm_fw, "rb") as inp,
+                                        open(tmp_fw, "wb") as out,
+                                    ):
+                                        while buf := inp.read(8 * 1024 * 1024):
+                                            out.write(buf)
+                                        out.flush()
+                                    os.replace(tmp_fw, dst_fw)
+                                    last_err = None
+                                    break
+                                except OSError as exc:
+                                    if os.path.exists(tmp_fw):
+                                        os.unlink(tmp_fw)
+                                    if exc.errno != _errno.ENOSPC:
+                                        raise
+                                    last_err = exc
+                                    _time.sleep(0.05 * (attempt + 1))
+                            if last_err is not None:
+                                raise last_err
+                        finally:
+                            if os.path.exists(shm_fw):
+                                os.unlink(shm_fw)
+                    else:
+                        torch.save(model_state_dict, dst_fw)
 
             torch.distributed.barrier()
 

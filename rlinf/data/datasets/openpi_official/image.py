@@ -26,6 +26,7 @@ def augment_sim2real_image(
     slot: str,
     rng: np.random.Generator,
     wrist_geom_aug: bool = False,
+    wrist_geom_aug_scale: float = 1.0,
     photometric_aug: bool = False,
     external_bg_aug: bool = False,
 ) -> np.ndarray:
@@ -57,14 +58,17 @@ def augment_sim2real_image(
             out = np.where(void[..., None], np.clip(bg, 0, 255).astype(np.uint8), out)
 
     if wrist_geom_aug and slot == "left_wrist_0_rgb":
+        s = float(wrist_geom_aug_scale)
+        if s < 0.0:
+            raise ValueError("Expected wrist_geom_aug_scale >= 0")
         pad_y, pad_x = h // 4, w // 4
         padded = np.pad(out, ((pad_y, pad_y), (pad_x, pad_x), (0, 0)), mode="edge")
         ph, pw = padded.shape[:2]
         cx, cy = pw * 0.5, ph * 0.5
-        scale = float(rng.uniform(0.82, 1.15))
-        theta = float(np.deg2rad(rng.uniform(-12.0, 12.0)))
-        dx = float(rng.uniform(-0.20, 0.20) * w)
-        dy = float(rng.uniform(-0.15, 0.15) * h)
+        scale = float(rng.uniform(1.0 - 0.18 * s, 1.0 + 0.15 * s))
+        theta = float(np.deg2rad(rng.uniform(-12.0 * s, 12.0 * s)))
+        dx = float(rng.uniform(-0.20 * s, 0.20 * s) * w)
+        dy = float(rng.uniform(-0.15 * s, 0.15 * s) * h)
         inv_s = 1.0 / scale
         cos_a = inv_s * float(np.cos(theta))
         sin_a = inv_s * float(np.sin(theta))
@@ -99,17 +103,40 @@ def augment_sim2real_image(
     return out
 
 
+VALID_IMAGE_CROP_MODES = ("default", "ext11_wrist43", "all43", "all11")
+
+
+def crop_dimensions_for_slot(
+    slot: str | None, crop_mode: str = "default"
+) -> tuple[int, int]:
+    """Return pre-letterbox center-crop (height, width) for a camera slot."""
+    if crop_mode not in VALID_IMAGE_CROP_MODES:
+        raise ValueError(
+            f"Expected image_crop_mode in {VALID_IMAGE_CROP_MODES}, got {crop_mode!r}"
+        )
+    if crop_mode == "default":
+        return (360, 640)
+    if crop_mode == "ext11_wrist43":
+        return (360, 480) if slot == "left_wrist_0_rgb" else (360, 360)
+    if crop_mode == "all43":
+        return (360, 480)
+    return (360, 360)
+
+
 # Crop primitive from allenai/MolmoBot, commit 33c0ca77bf6062a23d60ffd4a6859334c4a46d30,
 # molmobot_pi0/eval/utils.py. Keep its integer rounding and PIL interpolation.
 def preprocess_molmo_image(
     image: np.ndarray,
     *,
     post_crop_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    slot: str | None = None,
+    crop_mode: str = "default",
 ) -> np.ndarray:
-    """Apply the official 360x640 center crop and 224x224 letterboxing."""
+    """Apply center crop (360x640 default or configured aspect) and 224x224 letterboxing."""
     from openpi_client.image_tools import resize_with_pad
 
-    cropped = _resize_with_crop(image, 360, 640)
+    crop_h, crop_w = crop_dimensions_for_slot(slot, crop_mode)
+    cropped = _resize_with_crop(image, crop_h, crop_w)
     if post_crop_fn is not None:
         cropped = post_crop_fn(cropped)
     return resize_with_pad(cropped, 224, 224)
@@ -134,8 +161,8 @@ def _resize_with_crop_pil(
     if cur_width == width and cur_height == height:
         return image
     scale_factor = max(height / cur_height, width / cur_width)
-    scaled_h = int(cur_height * scale_factor)
-    scaled_w = int(cur_width * scale_factor)
+    scaled_h = max(height, int(cur_height * scale_factor))
+    scaled_w = max(width, int(cur_width * scale_factor))
     resized = image.resize((scaled_w, scaled_h), resample=method)
     left = (scaled_w - width) // 2
     top = (scaled_h - height) // 2

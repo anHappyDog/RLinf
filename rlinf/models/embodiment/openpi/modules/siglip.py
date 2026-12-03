@@ -103,7 +103,7 @@ class Encoder1DBlock(nn.Module):
         # Cast only the LayerNorm input. Keep residual dtype (OpenPI mixed precision).
         norm_dtype = self.norm1.weight.dtype
         y = self.norm1(x.to(norm_dtype))
-        y, _ = self.attn(y, y, y)
+        y, _ = self.attn(y, y, y, need_weights=False)
         y = self.dropout1(y)
         x = x + y
 
@@ -146,7 +146,7 @@ class Encoder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
-            if self.gradient_checkpointing and self.training:
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
                 x = torch.utils.checkpoint.checkpoint(
                     layer, x, use_reentrant=self.gradient_checkpointing_use_reentrant
                 )
@@ -304,7 +304,7 @@ class MAPHead(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B = x.shape[0]
         probe = self.probe.expand(B, -1, -1)
-        x, _ = self.attn(probe, x, x)
+        x, _ = self.attn(probe, x, x, need_weights=False)
         y = self.norm(x)
         x = x + self.mlp(y)
         return x[:, 0]

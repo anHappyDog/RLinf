@@ -17,6 +17,14 @@ from __future__ import annotations
 from typing import Any
 
 from rlinf.config import torch_dtype_from_precision
+from rlinf.models.embodiment.openpi.ae_lowrank import (
+    AELowRankConfig,
+    build_ae_lowrank_config,
+)
+from rlinf.models.embodiment.openpi.car_drop import (
+    CARDropConfig,
+    build_car_drop_config,
+)
 from rlinf.models.embodiment.openpi.checkpoint import (
     FULL_WEIGHTS_CANDIDATES,
     load_base_safetensors,
@@ -29,6 +37,18 @@ from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
+
+_PALIGEMMA_VLM_LR_PATTERNS = (
+    "llm.embedder.",
+    "final_norms.0.",
+    "pre_attention_norms.0.",
+    "pre_ffw_norms.0.",
+    "q_proj.0.",
+    "k_proj.0.",
+    "v_proj.0.",
+    "o_proj.0.",
+    "mlps.0.",
+)
 
 
 def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
@@ -125,6 +145,12 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     task = OmegaConf.select(model_cfg, "task", default="sft")
     task = str(task).lower() if task is not None else "sft"
+    ae_lowrank_cfg = (
+        build_ae_lowrank_config(model_cfg) if task == "sft" else AELowRankConfig()
+    )
+    car_drop_cfg = (
+        build_car_drop_config(model_cfg) if task == "sft" else CARDropConfig()
+    )
 
     from rlinf.models.embodiment.openpi.qtarget import (
         CanonicalQtargetPi0,
@@ -147,6 +173,8 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             pi0_config,
             **runtime,
             rlt_cfg=rlt_cfg,
+            ae_lowrank_cfg=ae_lowrank_cfg,
+            car_drop_cfg=car_drop_cfg,
             qtarget_assets=qtarget_assets,
             use_wrist_image=model_cfg.get("use_wrist_image", True),
             gripper_geometry_path=OmegaConf.select(
@@ -160,6 +188,8 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             action_env_dim=action_env_dim,
             action_chunk=action_chunk,
             rlt_cfg=rlt_cfg,
+            ae_lowrank_cfg=ae_lowrank_cfg,
+            car_drop_cfg=car_drop_cfg,
         )
     elif task == "eval":
         from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
@@ -295,7 +325,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         load_base_safetensors(model, safetensors_path)
 
     _freeze_after_load(model, task)
+    lr_multipliers: dict[str, float] = {}
     freeze_vision = bool(OmegaConf.select(model_cfg, "freeze_vision", default=False))
+    freeze_vision_head = bool(
+        OmegaConf.select(model_cfg, "freeze_vision_head", default=False)
+    )
     if freeze_vision:
         model.img.requires_grad_(False)
         # The checkpoint's vision_tower excludes the multimodal projection.
@@ -309,7 +343,65 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                     f"Expected actor.model.openpi.vision_lr_scale in (0, 1], got {scale}"
                 )
             if scale < 1.0:
-                model.lr_multipliers = {"img.head": 1.0, "img.": scale}
+                lr_multipliers["img.head"] = 1.0
+                lr_multipliers["img."] = scale
+    if freeze_vision_head:
+        model.img.head.requires_grad_(False)
+
+    vlm_freeze_start = OmegaConf.select(
+        model_cfg, "vlm_freeze_layer_start", default=None
+    )
+    vlm_freeze_end = OmegaConf.select(model_cfg, "vlm_freeze_layer_end", default=None)
+    freeze_vlm_embedder = bool(
+        OmegaConf.select(model_cfg, "freeze_vlm_embedder", default=False)
+    )
+    if (
+        vlm_freeze_start is not None
+        or vlm_freeze_end is not None
+        or freeze_vlm_embedder
+    ):
+        num_vlm_layers = len(model.llm.layers)
+        if vlm_freeze_start is None and vlm_freeze_end is None:
+            layer_indices: tuple[int, ...] = ()
+        else:
+            start = 0 if vlm_freeze_start is None else int(vlm_freeze_start)
+            end = (
+                (num_vlm_layers - 1)
+                if vlm_freeze_end is None
+                else int(vlm_freeze_end)
+            )
+            if not (0 <= start <= end < num_vlm_layers):
+                raise ValueError(
+                    "Expected 0 <= vlm_freeze_layer_start <= vlm_freeze_layer_end < "
+                    f"{num_vlm_layers}, got start={start}, end={end}"
+                )
+            layer_indices = tuple(range(start, end + 1))
+        frozen_vlm_tensors = model.freeze_vlm_layers(
+            layer_indices,
+            freeze_embedder=freeze_vlm_embedder,
+            freeze_final_norm=(num_vlm_layers - 1) in layer_indices,
+        )
+        logger.info(
+            "openpi[%s]: froze VLM layers=%s embedder=%s (%d tensors)",
+            task,
+            layer_indices,
+            freeze_vlm_embedder,
+            frozen_vlm_tensors,
+        )
+
+    vlm_lr_scale = OmegaConf.select(model_cfg, "vlm_lr_scale", default=None)
+    if vlm_lr_scale is not None:
+        vlm_scale = float(vlm_lr_scale)
+        if not (0.0 < vlm_scale <= 1.0):
+            raise ValueError(
+                f"Expected actor.model.openpi.vlm_lr_scale in (0, 1], got {vlm_scale}"
+            )
+        if vlm_scale < 1.0:
+            for pattern in _PALIGEMMA_VLM_LR_PATTERNS:
+                lr_multipliers[pattern] = vlm_scale
+
+    if lr_multipliers:
+        model.lr_multipliers = lr_multipliers
 
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path

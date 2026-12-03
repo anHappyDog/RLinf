@@ -297,7 +297,15 @@ class Attention(nn.Module):
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         flash_attention_metadata: FlashAttentionMetadata | None = None,
-    ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
+        return_prefix_attn_len: int | None = None,
+    ) -> (
+        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
+        | tuple[
+            list[torch.Tensor | None],
+            tuple[torch.Tensor, torch.Tensor],
+            torch.Tensor,
+        ]
+    ):
         """Multi-expert attention forward.
 
         Concatenates all expert inputs along the sequence dimension (like JAX),
@@ -309,9 +317,13 @@ class Attention(nn.Module):
             attn_mask: Dense ``(B, 1, T, S)`` visibility mask for eager attention.
             flash_attention_metadata: Packed sequence layout for fused attention.
             kv_cache: optional (k, v) cache tuple
+            return_prefix_attn_len: If set, compute differentiable fp32 softmax
+                probabilities and return ``probs[:, :, :, :return_prefix_attn_len]``
+                as a third tuple element.
 
         Returns:
-            (outputs, new_kv_cache)
+            ``(outputs, new_kv_cache)`` when ``return_prefix_attn_len is None``,
+            otherwise ``(outputs, new_kv_cache, prefix_attn_probs)``.
         """
         dtype = next(x.dtype for x in xs if x is not None)
 
@@ -355,13 +367,32 @@ class Attention(nn.Module):
 
         new_kv_cache = (k, v)
 
-        if flash_attention_metadata is None and attn_mask.dim() == 4:
+        if attn_mask is not None and attn_mask.dim() == 4:
             attn_mask = attn_mask[:, 0:1, :, :]
 
         K = self.num_kv_heads
         G = self.num_heads // K
+        prefix_attn_probs: torch.Tensor | None = None
 
-        if flash_attention_metadata is not None:
+        if return_prefix_attn_len is not None:
+            if attn_mask is None:
+                raise ValueError(
+                    "return_prefix_attn_len requires a dense attn_mask "
+                    "(use force_eager=True when preparing attention)."
+                )
+            q_h = q.transpose(1, 2).float() * (self.head_dim**-0.5)
+            k_h = k.transpose(1, 2).repeat_interleave(G, dim=1).float()
+            v_h = v.transpose(1, 2).repeat_interleave(G, dim=1)
+            logits = torch.matmul(q_h, k_h.transpose(-1, -2))
+            masked_logits = logits.masked_fill(~attn_mask.bool(), -2.3819763e38)
+            probs_fp32 = F.softmax(masked_logits, dim=-1)
+            encoded = (
+                torch.matmul(probs_fp32.to(dtype), v_h.to(dtype))
+                .transpose(1, 2)
+                .contiguous()
+            )
+            prefix_attn_probs = probs_fp32[:, :, :, :return_prefix_attn_len]
+        elif flash_attention_metadata is not None:
             q_s = q * (self.head_dim**-0.5)
             encoded = flash_attention(q_s, k, v, flash_attention_metadata)
         elif self.pytorch_numerics:
@@ -427,6 +458,8 @@ class Attention(nn.Module):
             else:
                 outputs.append(None)
 
+        if prefix_attn_probs is not None:
+            return outputs, new_kv_cache, prefix_attn_probs
         return outputs, new_kv_cache
 
 
@@ -518,7 +551,16 @@ class Block(nn.Module):
         skip_prefix_ffn: bool = False,
         prefix_requires_grad: bool = True,
         flash_attention_metadata: FlashAttentionMetadata | None = None,
-    ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
+        return_prefix_attn_len: int | None = None,
+        skip_all_ffn: bool = False,
+    ) -> (
+        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
+        | tuple[
+            list[torch.Tensor | None],
+            tuple[torch.Tensor, torch.Tensor],
+            torch.Tensor,
+        ]
+    ):
         """Forward pass.
 
         Args:
@@ -529,9 +571,12 @@ class Block(nn.Module):
             adarms_cond: per-expert adaptive RMS norm conditioning (None = regular)
             skip_prefix_ffn: Skip expert-0 outputs after attention.
             prefix_requires_grad: Track gradients through the expert-0 FFN.
+            return_prefix_attn_len: If set, return differentiable prefix attention
+                probabilities as a third tuple element.
+            skip_all_ffn: Skip FFN for all experts after attention.
 
         Returns:
-            (outputs, new_kv_cache)
+            ``(outputs, new_kv_cache)`` or ``(outputs, new_kv_cache, prefix_attn)``.
         """
         # Pre-attention norm
         pre_attn = []
@@ -546,13 +591,30 @@ class Block(nn.Module):
                 gates.append(None)
 
         # Attention
-        post_attn, kv_cache = self.attn(
-            pre_attn,
-            positions,
-            attn_mask,
-            kv_cache,
-            flash_attention_metadata=flash_attention_metadata,
-        )
+        prefix_attn: torch.Tensor | None = None
+        if return_prefix_attn_len is not None:
+            post_attn, kv_cache, prefix_attn = self.attn(
+                pre_attn,
+                positions,
+                attn_mask,
+                kv_cache,
+                flash_attention_metadata=flash_attention_metadata,
+                return_prefix_attn_len=return_prefix_attn_len,
+            )
+        else:
+            post_attn, kv_cache = self.attn(
+                pre_attn,
+                positions,
+                attn_mask,
+                kv_cache,
+                flash_attention_metadata=flash_attention_metadata,
+            )
+
+        if skip_all_ffn:
+            if prefix_attn is not None:
+                return xs, kv_cache, prefix_attn
+            return xs, kv_cache
+
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
         # Gated residual for attention
@@ -589,6 +651,8 @@ class Block(nn.Module):
             for x, y, gate in zip(xs, out, gates, strict=True)
         ]
 
+        if prefix_attn is not None:
+            return xs, kv_cache, prefix_attn
         return xs, kv_cache
 
 
@@ -652,7 +716,16 @@ class Module(nn.Module):
         return_prefix: bool = True,
         prefix_requires_grad: bool = True,
         flash_attention_metadata: FlashAttentionMetadata | None = None,
-    ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
+        return_prefix_attn_layers: set[int] | None = None,
+        return_prefix_attn_only: bool = False,
+    ) -> (
+        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
+        | tuple[
+            list[torch.Tensor | None],
+            tuple[torch.Tensor, torch.Tensor],
+            dict[int, torch.Tensor],
+        ]
+    ):
         """Full transformer forward pass.
 
         Args:
@@ -664,9 +737,16 @@ class Module(nn.Module):
             kv_cache: optional KV cache for inference
             return_prefix: Compute expert-0 outputs through the final FFN and norm.
             prefix_requires_grad: Track gradients through the final prefix outputs.
+            return_prefix_attn_layers: Optional set of layer indices whose
+                differentiable prefix attention probabilities ``(B, H, Q, K_prefix)``
+                are returned as a third tuple element.
+            return_prefix_attn_only: When True alongside ``return_prefix_attn_layers``,
+                stop after the highest requested layer and skip its FFN and final
+                norms so every executed module stays in the backward graph.
 
         Returns:
-            (outputs, new_kv_cache)
+            ``(outputs, new_kv_cache)`` when ``return_prefix_attn_layers is None``,
+            otherwise ``(outputs, new_kv_cache, prefix_attn_maps)``.
         """
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
@@ -696,13 +776,44 @@ class Module(nn.Module):
                 else [kv_cache] * len(self.layers)
             )
 
+        prefix_attn_maps: dict[int, torch.Tensor] | None = (
+            {} if return_prefix_attn_layers is not None else None
+        )
+        max_layer_idx = (
+            max(return_prefix_attn_layers)
+            if (return_prefix_attn_only and return_prefix_attn_layers)
+            else len(self.layers) - 1
+        )
+
         new_layer_kv_caches = []
         for i, layer in enumerate(self.layers):
+            if i > max_layer_idx:
+                break
             layer_kv = layer_kv_caches[i] if i < len(layer_kv_caches) else None
             skip_prefix_ffn = not return_prefix and i == len(self.layers) - 1
             layer_prefix_grad = prefix_requires_grad or i != len(self.layers) - 1
-            if self.gradient_checkpointing and self.training:
-                xs, new_kv = torch.utils.checkpoint.checkpoint(
+            want_attn = (
+                return_prefix_attn_layers is not None
+                and i in return_prefix_attn_layers
+            )
+            attn_prefix_len: int | None = None
+            if want_attn:
+                if layer_kv is not None:
+                    attn_prefix_len = int(layer_kv[0].shape[1])
+                elif xs[0] is not None:
+                    attn_prefix_len = int(xs[0].shape[1])
+                else:
+                    raise ValueError(
+                        f"Cannot determine prefix_len for layer {i} without kv_cache or prefix tokens."
+                    )
+            skip_all_ffn = return_prefix_attn_only and i == max_layer_idx
+
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+            ):
+                layer_out = torch.utils.checkpoint.checkpoint(
                     layer,
                     xs,
                     layer_kv,
@@ -712,10 +823,25 @@ class Module(nn.Module):
                     skip_prefix_ffn,
                     layer_prefix_grad,
                     flash_attention_metadata,
+                    attn_prefix_len,
+                    skip_all_ffn,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
+            elif attn_prefix_len is not None or skip_all_ffn:
+                layer_out = layer(
+                    xs,
+                    layer_kv,
+                    positions,
+                    mask,
+                    adarms_cond,
+                    skip_prefix_ffn,
+                    layer_prefix_grad,
+                    flash_attention_metadata,
+                    attn_prefix_len,
+                    skip_all_ffn,
+                )
             else:
-                xs, new_kv = layer(
+                layer_out = layer(
                     xs,
                     layer_kv,
                     positions,
@@ -725,10 +851,19 @@ class Module(nn.Module):
                     layer_prefix_grad,
                     flash_attention_metadata,
                 )
+            if attn_prefix_len is not None:
+                xs, new_kv, prefix_attn = layer_out
+                assert prefix_attn_maps is not None
+                prefix_attn_maps[i] = prefix_attn
+            else:
+                xs, new_kv = layer_out
             new_layer_kv_caches.append(new_kv)
 
         # Return the list of per-layer KV caches
         kv_cache = tuple(new_layer_kv_caches)
+
+        if return_prefix_attn_only and prefix_attn_maps is not None:
+            return [None] * len(self.configs), kv_cache, prefix_attn_maps
 
         # Final norm
         outputs = []
@@ -742,6 +877,8 @@ class Module(nn.Module):
             else:
                 outputs.append(None)
 
+        if prefix_attn_maps is not None:
+            return outputs, kv_cache, prefix_attn_maps
         return outputs, kv_cache
 
 

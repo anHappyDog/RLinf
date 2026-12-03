@@ -31,6 +31,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.openpi.ae_lowrank import (
+    AELowRankConfig,
+    load_ae_base_weights,
+    project_ae_lowrank_prox_2d,
+)
+from rlinf.models.embodiment.openpi.car_drop import (
+    CARDropConfig,
+    compute_modality_routing_kl,
+)
 from rlinf.models.embodiment.openpi.modules import gemma, model, pointnet, siglip
 from rlinf.models.embodiment.openpi.modules.flash_attention import (
     FlashAttentionMetadata,
@@ -41,6 +50,27 @@ from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
 
 
+def _read_full_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if hasattr(tensor, "full_tensor"):
+        return tensor.full_tensor()
+    return tensor
+
+
+def _write_full_tensor(param: nn.Parameter, new_full: torch.Tensor) -> None:
+    target_dtype = param.dtype
+    if hasattr(param.data, "full_tensor") and hasattr(param.data, "device_mesh"):
+        from torch.distributed.tensor import distribute_tensor
+
+        dt = distribute_tensor(
+            new_full.to(dtype=target_dtype, device=param.device),
+            param.data.device_mesh,
+            param.data.placements,
+        )
+        param.data.to_local().copy_(dt.to_local())
+    else:
+        param.data.copy_(new_full.to(dtype=target_dtype, device=param.device))
+
+
 @dataclass(frozen=True)
 class AttentionInputs:
     """Visibility and positions prepared by the policy for its transformer."""
@@ -48,6 +78,45 @@ class AttentionInputs:
     mask: torch.Tensor | None
     positions: torch.Tensor
     flash_attention_metadata: FlashAttentionMetadata | None = None
+
+
+@dataclass(frozen=True)
+class PrefixTokenLayout:
+    """Exact token slices for each prefix modality emitted by ``embed_prefix``."""
+
+    image_slices: dict[str, slice]
+    wrist_slices: tuple[slice, ...]
+    ext_slices: tuple[slice, ...]
+    lang_slice: slice | None
+    prefix_len: int
+
+    def apply_wrist_drop(
+        self, prefix_mask: torch.Tensor, drop_wrist: torch.Tensor
+    ) -> torch.Tensor:
+        """Mask wrist prefix key columns for samples where ``drop_wrist`` is True."""
+        if not self.wrist_slices:
+            return prefix_mask
+        dropped = prefix_mask.clone()
+        keep_wrist = ~drop_wrist.to(device=prefix_mask.device, dtype=torch.bool)[:, None]
+        for sl in self.wrist_slices:
+            dropped[:, sl] = dropped[:, sl] & keep_wrist
+        return dropped
+
+    def modality_masks(
+        self, prefix_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(ext_mask, wrist_mask, lang_mask)`` intersected with ``prefix_mask``."""
+        mask_bool = prefix_mask.bool()
+        ext_mask = torch.zeros_like(mask_bool)
+        wrist_mask = torch.zeros_like(mask_bool)
+        lang_mask = torch.zeros_like(mask_bool)
+        for sl in self.ext_slices:
+            ext_mask[:, sl] = mask_bool[:, sl]
+        for sl in self.wrist_slices:
+            wrist_mask[:, sl] = mask_bool[:, sl]
+        if self.lang_slice is not None:
+            lang_mask[:, self.lang_slice] = mask_bool[:, self.lang_slice]
+        return ext_mask, wrist_mask, lang_mask
 
 
 def make_attn_mask(
@@ -114,6 +183,8 @@ class Pi0(model.BaseModel):
         config_name: str = "",
         state_indices: Sequence[int] | None = None,
         rlt_cfg: OpenPiPytorchRLTConfig | None = None,
+        ae_lowrank_cfg: AELowRankConfig | None = None,
+        car_drop_cfg: CARDropConfig | None = None,
     ):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.image_keys = model.IMAGE_KEYS
@@ -181,6 +252,8 @@ class Pi0(model.BaseModel):
             config_name=config_name,
             state_indices=state_indices,
             rlt_cfg=rlt_cfg,
+            ae_lowrank_cfg=ae_lowrank_cfg,
+            car_drop_cfg=car_drop_cfg,
         )
         # PI0Pytorch.__init__ sets this globally so fp32 action/value heads
         # use TF32. OpenPI RL keeps this even though it un-compiles sample_actions.
@@ -206,37 +279,107 @@ class Pi0(model.BaseModel):
             nn.init.normal_(self.action_time_mlp_out.weight, std=0.02)
             nn.init.zeros_(self.action_time_mlp_out.bias)
 
-    def embed_prefix(self, obs: model.Observation) -> tuple[torch.Tensor, torch.Tensor]:
-        """Embed the prefix (images + language + optional point cloud).
+    def embed_prefix_with_layout(
+        self, obs: model.Observation
+    ) -> tuple[torch.Tensor, torch.Tensor, PrefixTokenLayout]:
+        """Embed the prefix and return exact per-modality token slices.
 
         Returns:
             tokens: (B, S, emb_dim) embedded tokens
             input_mask: (B, S) mask of valid tokens
+            layout: exact token slices for each image camera and language prompt
         """
         tokens = []
         input_mask = []
+        image_slices: dict[str, slice] = {}
+        offset = 0
 
         # Embed images through SigLIP in IMAGE_KEYS order (not dict iteration
         # order). Official OpenPI preprocess rebuilds cameras this way, then
         # concatenates ``list(observation.images.values())``.
         image_names = [name for name in model.IMAGE_KEYS if name in obs.images]
         image_names.extend(name for name in obs.images if name not in model.IMAGE_KEYS)
-        for name in image_names:
-            image_tokens, _ = self.img(obs.images[name])  # (B, num_patches, width)
-            tokens.append(image_tokens)
-
-            # Image tokens use bidirectional attention
-            input_mask.append(
-                einops.repeat(
-                    obs.image_masks[name], "b -> b s", s=image_tokens.shape[1]
+        if image_names:
+            imgs = [obs.images[name] for name in image_names]
+            first_shape = imgs[0].shape
+            first_dtype = imgs[0].dtype
+            if all(
+                img.shape == first_shape and img.dtype == first_dtype for img in imgs[1:]
+            ):
+                num_views = len(imgs)
+                batch_size = first_shape[0]
+                flat_imgs = torch.stack(imgs, dim=0).reshape(
+                    num_views * batch_size, *first_shape[1:]
                 )
-            )
+                stacked_masks = torch.stack(
+                    [obs.image_masks[name].bool() for name in image_names], dim=0
+                )
+                valid_flat = stacked_masks.reshape(-1)
+                if bool(valid_flat.all()):
+                    all_tokens, _ = self.img(flat_imgs)
+                else:
+                    valid_indices = valid_flat.nonzero(as_tuple=False).squeeze(-1)
+                    if valid_indices.numel() == 0:
+                        # Keep one forward through self.img so FSDP/DDP collectives
+                        # stay aligned across ranks even if a microbatch has no valid views.
+                        dummy_tokens, _ = self.img(flat_imgs[:1])
+                        all_tokens = dummy_tokens.new_zeros(
+                            (
+                                flat_imgs.shape[0],
+                                dummy_tokens.shape[1],
+                                dummy_tokens.shape[2],
+                            )
+                        )
+                        if torch.is_grad_enabled() and dummy_tokens.requires_grad:
+                            all_tokens = all_tokens + dummy_tokens.sum() * 0.0
+                    else:
+                        valid_tokens, _ = self.img(flat_imgs[valid_indices])
+                        all_tokens = valid_tokens.new_zeros(
+                            (
+                                flat_imgs.shape[0],
+                                valid_tokens.shape[1],
+                                valid_tokens.shape[2],
+                            )
+                        ).index_copy(0, valid_indices, valid_tokens)
+                num_patches, emb_dim = all_tokens.shape[1], all_tokens.shape[2]
+                image_tokens = (
+                    all_tokens.view(num_views, batch_size, num_patches, emb_dim)
+                    .permute(1, 0, 2, 3)
+                    .reshape(batch_size, num_views * num_patches, emb_dim)
+                )
+                image_mask = (
+                    stacked_masks.transpose(0, 1)
+                    .unsqueeze(-1)
+                    .expand(batch_size, num_views, num_patches)
+                    .reshape(batch_size, num_views * num_patches)
+                )
+                tokens.append(image_tokens)
+                input_mask.append(image_mask)
+                for name in image_names:
+                    image_slices[name] = slice(offset, offset + num_patches)
+                    offset += num_patches
+            else:
+                for name in image_names:
+                    image_tokens, _ = self.img(obs.images[name])
+                    n_tok = int(image_tokens.shape[1])
+                    tokens.append(image_tokens)
+                    input_mask.append(
+                        einops.repeat(
+                            obs.image_masks[name], "b -> b s", s=n_tok
+                        )
+                    )
+                    image_slices[name] = slice(offset, offset + n_tok)
+                    offset += n_tok
 
         # Add language tokens
+        lang_slice: slice | None = None
         if obs.tokenized_prompt is not None:
             tokenized_inputs = self.llm.embed(obs.tokenized_prompt)
+            n_lang = int(tokenized_inputs.shape[1])
             tokens.append(tokenized_inputs)
             input_mask.append(obs.tokenized_prompt_mask)
+            lang_slice = slice(offset, offset + n_lang)
+            offset += n_lang
 
         # Add point cloud tokens
         if self.pcd and obs.pcd_xyz is not None:
@@ -255,9 +398,33 @@ class Pi0(model.BaseModel):
                     pcd_tokens.shape[:2], dtype=torch.bool, device=pcd_tokens.device
                 )
             )
+            offset += int(pcd_tokens.shape[1])
 
         tokens = torch.cat(tokens, dim=1)
         input_mask = torch.cat(input_mask, dim=1)
+        wrist_slices = tuple(
+            sl for name, sl in image_slices.items() if "wrist" in name.lower()
+        )
+        ext_slices = tuple(
+            sl for name, sl in image_slices.items() if "wrist" not in name.lower()
+        )
+        layout = PrefixTokenLayout(
+            image_slices=image_slices,
+            wrist_slices=wrist_slices,
+            ext_slices=ext_slices,
+            lang_slice=lang_slice,
+            prefix_len=offset,
+        )
+        return tokens, input_mask, layout
+
+    def embed_prefix(self, obs: model.Observation) -> tuple[torch.Tensor, torch.Tensor]:
+        """Embed the prefix (images + language + optional point cloud).
+
+        Returns:
+            tokens: (B, S, emb_dim) embedded tokens
+            input_mask: (B, S) mask of valid tokens
+        """
+        tokens, input_mask, _ = self.embed_prefix_with_layout(obs)
         return tokens, input_mask
 
     def embed_suffix(
@@ -319,6 +486,71 @@ class Pi0(model.BaseModel):
         tokens = torch.cat(tokens, dim=1)
         return tokens, adarms_cond
 
+    def _is_prefix_frozen(self) -> bool:
+        """Return True when every parameter on the prefix path has requires_grad=False."""
+        img_params = list(self.img.parameters())
+        if not img_params or any(p.requires_grad for p in img_params):
+            return False
+        if self.pcd and hasattr(self, "pointnet"):
+            pcd_params = list(self.pointnet.parameters())
+            if not pcd_params or any(p.requires_grad for p in pcd_params):
+                return False
+        emb_params = list(self.llm.embedder.parameters())
+        if not emb_params or any(p.requires_grad for p in emb_params):
+            return False
+        for layer in self.llm.layers:
+            blk = getattr(layer, "module", layer)
+            for sub in (
+                blk.pre_attention_norms[0],
+                blk.pre_ffw_norms[0],
+                blk.mlps[0],
+            ):
+                params = list(sub.parameters())
+                if not params or any(p.requires_grad for p in params):
+                    return False
+            attn = blk.attn
+            for proj_list in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
+                proj = proj_list[0]
+                if proj is not None:
+                    params = list(proj.parameters())
+                    if not params or any(p.requires_grad for p in params):
+                        return False
+        return True
+
+    def _resolve_wrist_drop_mask(
+        self,
+        prefix_mask: torch.Tensor,
+        prefix_layout: PrefixTokenLayout,
+        *,
+        train: bool,
+        rng: torch.Generator | None = None,
+        drop_wrist: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Build AE-only prefix key mask with dropped wrist tokens, or None if inactive."""
+        if not prefix_layout.wrist_slices:
+            return None
+        B = prefix_mask.shape[0]
+        if drop_wrist is not None:
+            drop_mask = torch.as_tensor(
+                drop_wrist, device=prefix_mask.device, dtype=torch.bool
+            )
+            if drop_mask.shape != (B,):
+                raise ValueError(
+                    f"Expected drop_wrist shape ({B},), got {tuple(drop_mask.shape)}"
+                )
+            return prefix_layout.apply_wrist_drop(prefix_mask, drop_mask)
+
+        prob = float(self.car_drop_cfg.wrist_token_drop_prob)
+        if not (self.training and train and prob > 0.0):
+            return None
+        if rng is not None:
+            rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
+                device=prefix_mask.device
+            )
+        else:
+            rand_vals = torch.rand((B,), device=prefix_mask.device)
+        return prefix_layout.apply_wrist_drop(prefix_mask, rand_vals < prob)
+
     def compute_loss(
         self,
         observation: model.Observation,
@@ -328,6 +560,7 @@ class Pi0(model.BaseModel):
         rng: torch.Generator | None = None,
         noise: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
+        drop_wrist: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute flow matching loss.
 
@@ -370,23 +603,64 @@ class Pi0(model.BaseModel):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        # One forward pass for prefix + suffix
-        prefix_tokens, prefix_mask = self.embed_prefix(observation)
-        suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
-        attention = self.prepare_attention(
-            prefix_mask, suffix_len=suffix_tokens.shape[1]
-        )
+        if self._is_prefix_frozen():
+            with torch.no_grad():
+                prefix_tokens, prefix_mask, prefix_layout = (
+                    self.embed_prefix_with_layout(observation)
+                )
+                prefix_attention = self.prepare_attention(prefix_mask)
+                _, kv_cache = self.llm(
+                    [prefix_tokens, None],
+                    positions=prefix_attention.positions,
+                    mask=prefix_attention.mask,
+                    flash_attention_metadata=prefix_attention.flash_attention_metadata,
+                    return_prefix=False,
+                )
+            suffix_prefix_mask = self._resolve_wrist_drop_mask(
+                prefix_mask,
+                prefix_layout,
+                train=train,
+                rng=rng,
+                drop_wrist=drop_wrist,
+            )
+            suffix_out_act = self.run_suffix(
+                observation,
+                x_t,
+                time,
+                kv_cache,
+                prefix_mask,
+                suffix_prefix_mask=suffix_prefix_mask,
+            )
+            v_t = self.velocity_from_suffix(suffix_out_act)
+        else:
+            # One forward pass for prefix + suffix
+            prefix_tokens, prefix_mask, prefix_layout = self.embed_prefix_with_layout(
+                observation
+            )
+            suffix_prefix_mask = self._resolve_wrist_drop_mask(
+                prefix_mask,
+                prefix_layout,
+                train=train,
+                rng=rng,
+                drop_wrist=drop_wrist,
+            )
+            suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
+            attention = self.prepare_attention(
+                prefix_mask,
+                suffix_len=suffix_tokens.shape[1],
+                suffix_prefix_mask=suffix_prefix_mask,
+            )
 
-        prefix_out, suffix_out = self.llm(
-            [prefix_tokens, suffix_tokens],
-            positions=attention.positions,
-            mask=attention.mask,
-            flash_attention_metadata=attention.flash_attention_metadata,
-            adarms_cond=[None, adarms_cond],
-            return_prefix=False,
-        )[0]
+            _, suffix_out = self.llm(
+                [prefix_tokens, suffix_tokens],
+                positions=attention.positions,
+                mask=attention.mask,
+                flash_attention_metadata=attention.flash_attention_metadata,
+                adarms_cond=[None, adarms_cond],
+                return_prefix=False,
+            )[0]
 
-        v_t = self.velocity_from_suffix(suffix_out[:, -self.action_horizon :])
+            v_t = self.velocity_from_suffix(suffix_out[:, -self.action_horizon :])
 
         return torch.square(v_t - u_t)
 
@@ -421,28 +695,50 @@ class Pi0(model.BaseModel):
         *,
         suffix_len: int = 0,
         cached: bool = False,
+        suffix_prefix_mask: torch.Tensor | None = None,
+        force_eager: bool = False,
     ) -> AttentionInputs:
-        """Define prefix/suffix visibility once for eager and fused attention."""
+        """Define prefix/suffix visibility once for eager and fused attention.
+
+        When ``suffix_prefix_mask`` is provided, RoPE ``positions`` and prefix
+        self-attention still use the original ``prefix_mask`` so suffix RoPE
+        indices never shift, while suffix-to-prefix attention only attends to
+        prefix keys where ``suffix_prefix_mask`` is True.
+        """
         suffix_mask = prefix_mask.new_ones((prefix_mask.shape[0], suffix_len))
         valid = torch.cat([prefix_mask, suffix_mask], dim=-1)
+        # Always compute RoPE positions from the original un-dropped prefix_mask.
         positions = valid.int().cumsum(dim=-1) - 1
         mask = None
         metadata = None
-        if self._config.attention_backend != "eager":
+        if self._config.attention_backend != "eager" and not force_eager:
             metadata = prepare_flash_attention(
                 prefix_mask,
                 suffix_len,
                 cached=cached,
                 backend=self._config.attention_backend,
+                suffix_prefix_mask=suffix_prefix_mask,
             )
         else:
             ar_mask = prefix_mask.new_zeros(valid.shape[-1])
             if suffix_len:
                 start = prefix_mask.shape[-1]
                 ar_mask[start : start + (1 if self.pi05 else 2)] = True
-            mask = make_attn_mask(
-                valid, ar_mask, query_start=prefix_mask.shape[-1] if cached else 0
-            )
+            if cached and suffix_prefix_mask is not None:
+                valid_for_mask = torch.cat([suffix_prefix_mask, suffix_mask], dim=-1)
+                mask = make_attn_mask(
+                    valid_for_mask, ar_mask, query_start=prefix_mask.shape[-1]
+                )
+            else:
+                mask = make_attn_mask(
+                    valid, ar_mask, query_start=prefix_mask.shape[-1] if cached else 0
+                )
+                if not cached and suffix_prefix_mask is not None and suffix_len > 0:
+                    prefix_len = prefix_mask.shape[-1]
+                    mask[:, prefix_len:, :prefix_len] = (
+                        mask[:, prefix_len:, :prefix_len]
+                        & suffix_prefix_mask[:, None, :]
+                    )
         if cached:
             positions = positions[:, prefix_mask.shape[-1] :]
         return AttentionInputs(mask, positions, metadata)
@@ -464,17 +760,44 @@ class Pi0(model.BaseModel):
         prefix_mask: torch.Tensor,
         *,
         attention: AttentionInputs | None = None,
-    ) -> torch.Tensor:
+        suffix_prefix_mask: torch.Tensor | None = None,
+        return_prefix_attn_layers: set[int] | None = None,
+        return_prefix_attn_only: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor | None, dict[int, torch.Tensor]]:
         """One suffix forward pass (action expert) given the prefix KV cache.
 
         Returns the action-expert hidden states sliced to the last
-        ``action_horizon`` positions: (B, action_horizon, action_expert_width).
+        ``action_horizon`` positions: (B, action_horizon, action_expert_width),
+        or ``(hidden_states_or_none, prefix_attn_maps)`` when
+        ``return_prefix_attn_layers`` is provided.
         """
         suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, t_tensor)
         if attention is None:
             attention = self.prepare_attention(
-                prefix_mask, suffix_len=suffix_tokens.shape[1], cached=True
+                prefix_mask,
+                suffix_len=suffix_tokens.shape[1],
+                cached=True,
+                suffix_prefix_mask=suffix_prefix_mask,
+                force_eager=return_prefix_attn_layers is not None,
             )
+        if return_prefix_attn_layers is not None:
+            outputs, _, prefix_attn_maps = self.llm(
+                [None, suffix_tokens],
+                positions=attention.positions,
+                mask=attention.mask,
+                flash_attention_metadata=attention.flash_attention_metadata,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
+                return_prefix_attn_layers=return_prefix_attn_layers,
+                return_prefix_attn_only=return_prefix_attn_only,
+            )
+            if return_prefix_attn_only:
+                return None, prefix_attn_maps
+            return (
+                outputs[1][:, -self.action_horizon :].to(dtype=torch.float32),
+                prefix_attn_maps,
+            )
+
         outputs, _ = self.llm(
             [None, suffix_tokens],
             positions=attention.positions,
@@ -589,6 +912,8 @@ class Pi0(model.BaseModel):
         config_name: str,
         state_indices: Sequence[int] | None,
         rlt_cfg: OpenPiPytorchRLTConfig | None,
+        ae_lowrank_cfg: AELowRankConfig | None = None,
+        car_drop_cfg: CARDropConfig | None = None,
     ) -> None:
         """Attach RLinf SFT knobs (num_steps, optional RLT) without a wrapper."""
         self.num_steps = num_steps
@@ -607,6 +932,10 @@ class Pi0(model.BaseModel):
             action_env_dim=self.action_env_dim,
             config_name=config_name,
         )
+        self.ae_lowrank_cfg = ae_lowrank_cfg or AELowRankConfig()
+        self._ae_refs: dict[str, Any] = {}
+        self.car_drop_cfg = car_drop_cfg or CARDropConfig()
+        self._car_cache: dict[str, Any] | None = None
         self.rlt_cfg = rlt_cfg or OpenPiPytorchRLTConfig()
         if self.rlt_cfg.use_rlt:
             from rlinf.models.embodiment.modules.rlt_token_transformer import (
@@ -866,17 +1195,25 @@ class Pi0(model.BaseModel):
 
     def sft_forward(
         self,
-        data: Any,
+        data: Any = None,
         use_action_chunk_loss: bool = False,
         train: bool = True,
         noise: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
         return_loss_statistics: bool = False,
         loss_statistic_slices: tuple[slice, ...] = (slice(None),),
+        car_only: bool = False,
+        car_step: int = 0,
         **kwargs,
-    ) -> torch.Tensor | dict[str, torch.Tensor]:
+    ) -> (
+        torch.Tensor
+        | dict[str, torch.Tensor]
+        | tuple[torch.Tensor, dict[str, float]]
+    ):
         """Flow-matching SFT loss. Shared by SFT, DAgger, and PPO co-train."""
         del kwargs
+        if car_only:
+            return self.compute_car_loss(step=int(car_step), device=self.device)
         observation, actions = self._unpack_sft_batch(data)
         action_loss_mask = (
             data.get("action_loss_mask") if isinstance(data, dict) else None
@@ -999,6 +1336,549 @@ class Pi0(model.BaseModel):
                         p.requires_grad = False
                         frozen += 1
         return frozen
+
+    def freeze_vlm_layers(
+        self,
+        layer_indices: Sequence[int],
+        *,
+        freeze_embedder: bool = False,
+        freeze_final_norm: bool = False,
+    ) -> int:
+        """Freeze selected PaliGemma (expert-0) LLM layers while leaving expert-1 trainable."""
+        llm = self.llm
+        num_layers = len(llm.layers)
+        frozen = 0
+        if freeze_embedder:
+            for p in llm.embedder.parameters():
+                if p.requires_grad:
+                    p.requires_grad = False
+                    frozen += 1
+        seen_layers: set[int] = set()
+        for raw_idx in layer_indices:
+            layer_idx = int(raw_idx)
+            if not (0 <= layer_idx < num_layers):
+                raise ValueError(
+                    f"VLM layer index {layer_idx} out of range [0, {num_layers})."
+                )
+            if layer_idx in seen_layers:
+                continue
+            seen_layers.add(layer_idx)
+            block = llm.layers[layer_idx]
+            for sub in (
+                block.pre_attention_norms[0],
+                block.pre_ffw_norms[0],
+                block.mlps[0],
+            ):
+                for p in sub.parameters():
+                    if p.requires_grad:
+                        p.requires_grad = False
+                        frozen += 1
+            attn = block.attn
+            for proj_list in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
+                proj = proj_list[0]
+                if proj is None:
+                    continue
+                for p in proj.parameters():
+                    if p.requires_grad:
+                        p.requires_grad = False
+                        frozen += 1
+        if freeze_final_norm and llm.final_norms[0] is not None:
+            for p in llm.final_norms[0].parameters():
+                if p.requires_grad:
+                    p.requires_grad = False
+                    frozen += 1
+        return frozen
+
+    def has_ae_lowrank_init(self) -> bool:
+        return self._ae_refs.get("w_init") is not None
+
+    def _get_ae_base_weights(self) -> dict[int, dict[str, torch.Tensor]]:
+        cached = self._ae_refs.get("w_base")
+        if cached is not None:
+            return cached
+        start_layer = int(self.ae_lowrank_cfg.ae_lowrank_start_layer)
+        w_base = load_ae_base_weights(
+            self.ae_lowrank_cfg.ae_lowrank_base_ckpt,
+            len(self.llm.layers),
+            start_layer=start_layer,
+        )
+        self._ae_refs["w_base"] = w_base
+        return w_base
+
+    @staticmethod
+    def _ensure_root_fsdp_initialized(root_fsdp: nn.Module | None) -> None:
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+        if isinstance(root_fsdp, FSDP) and getattr(root_fsdp, "_is_root", None) is None:
+            # Initialize root FSDP before summoning any child FSDP layer so
+            # PyTorch marks child layers `_is_root=False` instead of `True`.
+            with FSDP.summon_full_params(root_fsdp, writeback=False, recurse=False):
+                pass
+
+    @staticmethod
+    def _ae_layer_params(
+        blk: nn.Module, *, mlp_only: bool = False
+    ) -> tuple[tuple[str, nn.Parameter], ...]:
+        if mlp_only:
+            return (
+                ("w_linear", blk.mlps[1].w_linear),
+                ("w_gating", blk.mlps[1].w_gating),
+            )
+        return (
+            ("q_proj", blk.attn.q_proj[1].weight),
+            ("k_proj", blk.attn.k_proj[1].weight),
+            ("v_proj", blk.attn.v_proj[1].weight),
+            ("o_proj", blk.attn.o_proj[1].weight),
+            ("w_linear", blk.mlps[1].w_linear),
+            ("w_gating", blk.mlps[1].w_gating),
+        )
+
+    @torch.no_grad()
+    def snapshot_ae_lowrank_init(
+        self,
+        device: torch.device | None = None,
+        root_fsdp: nn.Module | None = None,
+    ) -> None:
+        """Snapshot initial Action Expert 2D weights onto CPU for proximal contraction."""
+        del device
+        from contextlib import nullcontext
+
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+        self._ensure_root_fsdp_initialized(root_fsdp)
+        start_layer = int(self.ae_lowrank_cfg.ae_lowrank_start_layer)
+        w_base = self._get_ae_base_weights()
+        w_init: dict[int, dict[str, torch.Tensor]] = {}
+        for layer_idx, layer in enumerate(self.llm.layers):
+            if layer_idx < start_layer:
+                continue
+            is_fsdp = isinstance(layer, FSDP)
+            ctx = (
+                FSDP.summon_full_params(layer, writeback=False, recurse=False)
+                if is_fsdp
+                else nullcontext()
+            )
+            with ctx:
+                blk = layer.module if is_fsdp else layer
+                layer_init: dict[str, torch.Tensor] = {}
+                for k, p in self._ae_layer_params(blk):
+                    full_t = _read_full_tensor(p.data).detach().float().clone().cpu()
+                    if full_t.shape != w_base[layer_idx][k].shape:
+                        raise ValueError(
+                            f"Shape mismatch at L{layer_idx}.{k}: "
+                            f"model={tuple(full_t.shape)} vs base={tuple(w_base[layer_idx][k].shape)}"
+                        )
+                    layer_init[k] = full_t
+                w_init[layer_idx] = layer_init
+        self._ae_refs["w_init"] = w_init
+
+    @torch.no_grad()
+    def apply_ae_lowrank(
+        self,
+        device: torch.device | int | str,
+        step: int = 0,
+        root_fsdp: nn.Module | None = None,
+    ) -> dict[str, float]:
+        """Apply proximal contraction + sharded Gram-eigh rank-r projection to AE 2D weights.
+
+        When ``torch.distributed`` is initialized with ``world_size > 1``, projected
+        layers are sharded across ranks ``0..min(world_size, num_proj_layers)-1``,
+        computed in parallel, and globally broadcast so every rank across all FSDP
+        replica groups receives bit-identical weights.
+        """
+        del step
+        import time as _time
+        from contextlib import nullcontext
+
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+        if int(self.ae_lowrank_cfg.ae_lowrank_every) <= 0:
+            return {}
+
+        if isinstance(device, int):
+            dev_type = self.device.type if self.device.type != "cpu" else "cuda"
+            device = torch.device(dev_type, device)
+        else:
+            device = torch.device(device)
+
+        self._ensure_root_fsdp_initialized(root_fsdp)
+        w_base = self._get_ae_base_weights()
+        if self._ae_refs.get("w_init") is None:
+            self.snapshot_ae_lowrank_init(device, root_fsdp=root_fsdp)
+        w_init = self._ae_refs["w_init"]
+
+        rank = int(self.ae_lowrank_cfg.ae_lowrank_rank)
+        shrink = float(self.ae_lowrank_cfg.ae_prox_shrink)
+        start_layer = int(self.ae_lowrank_cfg.ae_lowrank_start_layer)
+        mlp_only = bool(self.ae_lowrank_cfg.ae_lowrank_mlp_only)
+        proj_2d_keys = (
+            ("w_linear",)
+            if mlp_only
+            else ("q_proj", "k_proj", "v_proj", "o_proj", "w_linear")
+        )
+        proj_layer_indices = list(range(start_layer, len(self.llm.layers)))
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t0 = _time.perf_counter()
+
+        if not proj_layer_indices:
+            return {
+                "ae_proj/wall_s": 0.0,
+                "ae_proj/layers": 0.0,
+            }
+
+        is_dist = (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        )
+        dist_rank = torch.distributed.get_rank() if is_dist else 0
+        world_size = torch.distributed.get_world_size() if is_dist else 1
+
+        # Phase 1: gather full tensors for each rank's owned layers.
+        owned_inputs: dict[int, dict[str, torch.Tensor]] = {}
+        for idx, layer_idx in enumerate(proj_layer_indices):
+            owner = idx % world_size
+            layer = self.llm.layers[layer_idx]
+            is_fsdp = isinstance(layer, FSDP)
+            ctx = (
+                FSDP.summon_full_params(layer, writeback=False, recurse=False)
+                if is_fsdp
+                else nullcontext()
+            )
+            with ctx:
+                blk = layer.module if is_fsdp else layer
+                params = self._ae_layer_params(blk, mlp_only=mlp_only)
+                # DTensor full_tensor() is collective; evaluate on all ranks when present.
+                has_dtensor = any(hasattr(p.data, "full_tensor") for _, p in params)
+                if has_dtensor or dist_rank == owner:
+                    layer_tensors: dict[str, torch.Tensor] = {}
+                    for key, param in params:
+                        full_t = _read_full_tensor(param.data)
+                        if dist_rank == owner:
+                            layer_tensors[key] = full_t.to(
+                                device=device, dtype=torch.float32
+                            )
+                    if dist_rank == owner:
+                        owned_inputs[layer_idx] = layer_tensors
+
+        # Phase 2: compute Gram-eigh projections in parallel on owner ranks (zero .item() syncs).
+        owned_outputs: dict[int, dict[str, torch.Tensor]] = {}
+        # [sum_rb_l0_9, cnt_l0_9, sum_rb_l10_17, cnt_l10_17, sum_ri_l10_17, cnt_ri_l10_17]
+        stats = torch.zeros(6, device=device, dtype=torch.float64)
+        for layer_idx, layer_inputs in owned_inputs.items():
+            wb_dict = w_base[layer_idx]
+            wi_dict = w_init[layer_idx]
+            out_dict: dict[str, torch.Tensor] = {}
+            for key in proj_2d_keys:
+                w_cur = layer_inputs[key]
+                wb = wb_dict[key].to(device=device, dtype=torch.float32)
+                wi = wi_dict[key].to(device=device, dtype=torch.float32)
+                w_new = project_ae_lowrank_prox_2d(
+                    w_cur, wb, wi, rank=rank, shrink=shrink
+                )
+                out_dict[key] = w_new
+                rb = (w_new - wb).norm().to(torch.float64) / (
+                    wb.norm().to(torch.float64) + 1e-12
+                )
+                if layer_idx < 10:
+                    stats[0] += rb
+                    stats[1] += 1.0
+                else:
+                    ri = (w_new - wi).norm().to(torch.float64) / (
+                        wi.norm().to(torch.float64) + 1e-12
+                    )
+                    stats[2] += rb
+                    stats[3] += 1.0
+                    stats[4] += ri
+                    stats[5] += 1.0
+
+            w_gate_cur = layer_inputs["w_gating"]
+            wb_gate = wb_dict["w_gating"].to(device=device, dtype=torch.float32)
+            wi_gate = wi_dict["w_gating"].to(device=device, dtype=torch.float32)
+            updated_slices = []
+            for s_idx in range(w_gate_cur.shape[0]):
+                w_new_s = project_ae_lowrank_prox_2d(
+                    w_gate_cur[s_idx],
+                    wb_gate[s_idx],
+                    wi_gate[s_idx],
+                    rank=rank,
+                    shrink=shrink,
+                )
+                updated_slices.append(w_new_s)
+                rb = (w_new_s - wb_gate[s_idx]).norm().to(torch.float64) / (
+                    wb_gate[s_idx].norm().to(torch.float64) + 1e-12
+                )
+                if layer_idx < 10:
+                    stats[0] += rb
+                    stats[1] += 1.0
+                else:
+                    ri = (w_new_s - wi_gate[s_idx]).norm().to(torch.float64) / (
+                        wi_gate[s_idx].norm().to(torch.float64) + 1e-12
+                    )
+                    stats[2] += rb
+                    stats[3] += 1.0
+                    stats[4] += ri
+                    stats[5] += 1.0
+            out_dict["w_gating"] = torch.stack(updated_slices, dim=0)
+            owned_outputs[layer_idx] = out_dict
+
+        # Phase 3: globally broadcast each projected weight in param.dtype and write back.
+        for idx, layer_idx in enumerate(proj_layer_indices):
+            owner = idx % world_size
+            layer = self.llm.layers[layer_idx]
+            is_fsdp = isinstance(layer, FSDP)
+            ctx = (
+                FSDP.summon_full_params(layer, writeback=True, recurse=False)
+                if is_fsdp
+                else nullcontext()
+            )
+            wb_dict = w_base[layer_idx]
+            with ctx:
+                blk = layer.module if is_fsdp else layer
+                for key, param in self._ae_layer_params(blk, mlp_only=mlp_only):
+                    target_dtype = param.dtype
+                    if dist_rank == owner:
+                        buf = (
+                            owned_outputs[layer_idx][key]
+                            .to(device=device, dtype=target_dtype)
+                            .contiguous()
+                        )
+                    else:
+                        buf = torch.empty(
+                            wb_dict[key].shape, device=device, dtype=target_dtype
+                        )
+                    if is_dist:
+                        torch.distributed.broadcast(buf, src=owner)
+                    _write_full_tensor(param, buf)
+
+        # Phase 4: single reduction + host transfer for metrics.
+        if is_dist:
+            torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
+        sum_rb0, cnt0, sum_rb10, cnt10, sum_ri10, cnt_ri10 = stats.cpu().tolist()
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        wall_s = _time.perf_counter() - t0
+        result: dict[str, float] = {
+            "ae_proj/wall_s": float(wall_s),
+            "ae_proj/layers": float(len(proj_layer_indices)),
+        }
+        if cnt0 > 0:
+            result["ae_proj/rel_drift_base_l0_9"] = float(sum_rb0 / cnt0)
+        if cnt10 > 0:
+            result["ae_proj/rel_drift_base_l10_17"] = float(sum_rb10 / cnt10)
+        if cnt_ri10 > 0:
+            result["ae_proj/rel_drift_init_l10_17"] = float(sum_ri10 / cnt_ri10)
+        return result
+
+    def _load_car_anchor_cache(self) -> dict[str, Any]:
+        """Lazily load and validate the offline CAR anchor cache onto CPU once."""
+        if self._car_cache is not None:
+            return self._car_cache
+        cache_path = self.car_drop_cfg.car_anchor_cache_path
+        if not cache_path:
+            raise ValueError("CAR requires openpi.car_anchor_cache_path to be set")
+        raw = torch.load(cache_path, map_location="cpu", weights_only=False)
+        required_keys = (
+            "kv_cache",
+            "prefix_mask",
+            "ext_mask",
+            "wrist_mask",
+            "lang_mask",
+            "x_t",
+            "time",
+            "ref_mod_probs",
+        )
+        missing = [k for k in required_keys if k not in raw]
+        if missing:
+            raise KeyError(f"CAR anchor cache {cache_path} missing keys: {missing}")
+        num_layers = len(self.llm.layers)
+        if len(raw["kv_cache"]) != num_layers:
+            raise ValueError(
+                f"CAR anchor cache has {len(raw['kv_cache'])} layers, expected {num_layers}"
+            )
+        start_layer = int(self.car_drop_cfg.car_start_layer)
+        if not (0 <= start_layer < num_layers):
+            raise ValueError(
+                f"car_start_layer={start_layer} out of range [0, {num_layers})"
+            )
+        ref_mod = {int(k): v.detach().float().cpu() for k, v in raw["ref_mod_probs"].items()}
+        for layer_idx in range(start_layer, num_layers):
+            if layer_idx not in ref_mod:
+                raise KeyError(
+                    f"CAR anchor cache {cache_path} missing ref_mod_probs for layer {layer_idx}"
+                )
+        ref_tok = None
+        if raw.get("ref_tok_probs") is not None:
+            ref_tok = {
+                int(k): v.detach().float().cpu()
+                for k, v in raw["ref_tok_probs"].items()
+            }
+        if self.car_drop_cfg.car_tok_weight > 0.0:
+            if ref_tok is None or any(
+                layer_idx not in ref_tok for layer_idx in range(start_layer, num_layers)
+            ):
+                raise KeyError(
+                    f"car_tok_weight={self.car_drop_cfg.car_tok_weight} requires "
+                    f"ref_tok_probs for layers {start_layer}..{num_layers - 1}"
+                )
+        cache = {
+            "kv_cache": tuple(
+                (k.detach().cpu(), v.detach().cpu()) for k, v in raw["kv_cache"]
+            ),
+            "prefix_mask": raw["prefix_mask"].detach().bool().cpu(),
+            "ext_mask": raw["ext_mask"].detach().bool().cpu(),
+            "wrist_mask": raw["wrist_mask"].detach().bool().cpu(),
+            "lang_mask": raw["lang_mask"].detach().bool().cpu(),
+            "x_t": raw["x_t"].detach().float().cpu(),
+            "time": raw["time"].detach().float().cpu(),
+            "state": (
+                raw["state"].detach().float().cpu()
+                if raw.get("state") is not None
+                else None
+            ),
+            "ref_mod_probs": ref_mod,
+            "ref_tok_probs": ref_tok,
+        }
+        self._car_cache = cache
+        return cache
+
+    def compute_car_loss(
+        self,
+        step: int,
+        device: torch.device | int | str | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Compute differentiable late-layer Cross-Attention Routing (CAR) KL loss.
+
+        Runs an AE-only suffix forward pass on a deterministic minibatch of
+        offline-cached frozen-VLM KV states from unlabeled anchor frames, then
+        penalizes modality routing KL divergence ``D_KL(P_ref || P_cur)`` across
+        layers ``car_start_layer..num_layers - 1``.
+        """
+        if device is None:
+            target_device = self.device
+        elif isinstance(device, int):
+            dev_type = self.device.type if self.device.type != "cpu" else "cuda"
+            target_device = torch.device(dev_type, device)
+        else:
+            target_device = torch.device(device)
+
+        cache = self._load_car_anchor_cache()
+        num_frames = int(cache["prefix_mask"].shape[0])
+        if num_frames <= 0:
+            raise ValueError("CAR anchor cache contains 0 frames")
+
+        batch_size = min(int(self.car_drop_cfg.car_batch_size), num_frames)
+        step_idx = int(step) // max(1, int(self.car_drop_cfg.car_every))
+        rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
+            else 0
+        )
+        start = ((step_idx + rank) * batch_size) % num_frames
+        idx = torch.tensor(
+            [(start + i) % num_frames for i in range(batch_size)], dtype=torch.long
+        )
+
+        kv_cache_mb = tuple(
+            (
+                k[idx].to(device=target_device, dtype=self.embed_dtype),
+                v[idx].to(device=target_device, dtype=self.embed_dtype),
+            )
+            for k, v in cache["kv_cache"]
+        )
+        prefix_mask_mb = cache["prefix_mask"][idx].to(
+            device=target_device, dtype=torch.bool
+        )
+        ext_mask_mb = cache["ext_mask"][idx].to(device=target_device, dtype=torch.bool)
+        wrist_mask_mb = cache["wrist_mask"][idx].to(
+            device=target_device, dtype=torch.bool
+        )
+        lang_mask_mb = cache["lang_mask"][idx].to(
+            device=target_device, dtype=torch.bool
+        )
+        x_t_mb = cache["x_t"][idx].to(device=target_device, dtype=torch.float32)
+        time_mb = cache["time"][idx].to(device=target_device, dtype=torch.float32)
+        if cache["state"] is not None:
+            state_mb = cache["state"][idx].to(device=target_device, dtype=torch.float32)
+        else:
+            state_mb = torch.zeros(
+                (batch_size, self.action_dim),
+                device=target_device,
+                dtype=torch.float32,
+            )
+        stub_obs = model.Observation(images={}, image_masks={}, state=state_mb)
+
+        start_layer = int(self.car_drop_cfg.car_start_layer)
+        target_layers = set(range(start_layer, len(self.llm.layers)))
+        _, prefix_attn_maps = self.run_suffix(
+            stub_obs,
+            x_t_mb,
+            time_mb,
+            kv_cache_mb,
+            prefix_mask_mb,
+            return_prefix_attn_layers=target_layers,
+            return_prefix_attn_only=True,
+        )
+
+        layer_losses: list[torch.Tensor] = []
+        ext_shares: list[torch.Tensor] = []
+        wrist_shares: list[torch.Tensor] = []
+        lang_shares: list[torch.Tensor] = []
+        tok_weight = float(self.car_drop_cfg.car_tok_weight)
+        ref_tok_map = cache["ref_tok_probs"] if tok_weight > 0.0 else None
+
+        for layer_idx in sorted(target_layers):
+            ref_mod_l = cache["ref_mod_probs"][layer_idx][idx].to(
+                device=target_device, dtype=torch.float32
+            )
+            ref_tok_l = (
+                ref_tok_map[layer_idx][idx].to(
+                    device=target_device, dtype=torch.float32
+                )
+                if ref_tok_map is not None
+                else None
+            )
+            layer_kl, layer_metrics = compute_modality_routing_kl(
+                prefix_attn_maps[layer_idx],
+                ext_mask_mb,
+                wrist_mask_mb,
+                lang_mask_mb,
+                ref_mod_l,
+                ref_tok_probs=ref_tok_l,
+                tok_weight=tok_weight,
+            )
+            layer_losses.append(layer_kl)
+            ext_shares.append(layer_metrics["ext_share"])
+            wrist_shares.append(layer_metrics["wrist_share"])
+            lang_shares.append(layer_metrics["lang_share"])
+
+        mean_kl = torch.stack(layer_losses).mean()
+        weighted_loss = float(self.car_drop_cfg.car_weight) * mean_kl
+        stats = (
+            torch.stack(
+                (
+                    mean_kl.detach(),
+                    weighted_loss.detach(),
+                    torch.stack(wrist_shares).mean(),
+                    torch.stack(ext_shares).mean(),
+                    torch.stack(lang_shares).mean(),
+                )
+            )
+            .float()
+            .cpu()
+            .tolist()
+        )
+        car_metrics = {
+            "car_loss": float(stats[0]),
+            "car_weighted_loss": float(stats[1]),
+            "car_wrist_share": float(stats[2]),
+            "car_ext_share": float(stats[3]),
+            "car_lang_share": float(stats[4]),
+        }
+        return weighted_loss, car_metrics
 
     def forward(self, forward_type: ForwardType = ForwardType.SFT, **kwargs):
         if forward_type != ForwardType.SFT:

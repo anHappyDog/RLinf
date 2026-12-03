@@ -305,6 +305,95 @@ def evaluate_group(
     return result
 
 
+def evaluate_checkpoint_fast(
+    checkpoint: Path,
+    output: Path,
+    groups: dict[str, dict],
+    views: dict[str, dict | None],
+    args: argparse.Namespace,
+) -> dict[str, dict]:
+    """Evaluate all incomplete groups of one checkpoint with a single policy load per GPU."""
+    import sys
+
+    molmobot_dir = str(Path(__file__).resolve().parent)
+    if molmobot_dir not in sys.path:
+        sys.path.insert(0, molmobot_dir)
+    from fast_eval import run_molmobot_groups
+
+    results: dict[str, dict] = {}
+    pending_groups: list[dict] = []
+    attempts: dict[str, tuple[Path, dict, Path]] = {}
+
+    for name, cases in groups.items():
+        root = output / name
+        root.mkdir(parents=True, exist_ok=True)
+        receipt = root / "GROUP_COMPLETE.json"
+        if receipt.is_file():
+            results[name] = read_json(receipt)
+            continue
+        reused = None
+        for attempt in sorted(root.glob("attempt_*")):
+            try:
+                reused = summarize_attempt(attempt, cases)
+                break
+            except (OSError, ValueError):
+                continue
+        if reused is not None:
+            write_json(receipt, reused)
+            results[name] = reused
+            continue
+
+        attempt = root / f"attempt_{time.time_ns()}"
+        attempt.mkdir()
+        write_json(
+            attempt / "COMMAND.json",
+            {
+                "backend": "fast",
+                "gpus": args.gpu_ids,
+                "envs_per_gpu": args.envs_per_gpu,
+                "ee_controller": args.ee_controller,
+                "attention_backend": args.attention_backend,
+            },
+        )
+        pending_groups.append(
+            {
+                "name": name,
+                "cases": cases,
+                "wrist_view": views[name],
+                "attempt_dir": attempt,
+            }
+        )
+        attempts[name] = (attempt, cases, receipt)
+
+    if pending_groups:
+        LOG.info(
+            "Evaluating %s via fast backend across %d pending groups (%d cases) on GPUs %s",
+            checkpoint.name,
+            len(pending_groups),
+            sum(len(g["cases"]) for g in pending_groups),
+            args.gpu_ids,
+        )
+        run_molmobot_groups(
+            checkpoint=checkpoint,
+            pending_groups=pending_groups,
+            gpus=args.gpu_ids,
+            envs_per_gpu=args.envs_per_gpu,
+            geometry=args.geometry,
+            ee_controller=args.ee_controller,
+            trace=True,
+            max_steps=NATIVE_STEPS,
+            seed=SEED,
+            idle_memory_mib=args.idle_memory_mib,
+            attention_backend=args.attention_backend,
+        )
+        for name, (attempt, cases, receipt) in attempts.items():
+            result = summarize_attempt(attempt, cases)
+            write_json(receipt, result)
+            results[name] = result
+
+    return results
+
+
 def main() -> None:
     """Run the checkpoint queue with the activated, validated evaluation environment."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -318,6 +407,24 @@ def main() -> None:
     )
     parser.add_argument("--idle-memory-mib", type=int, default=500)
     parser.add_argument("--max-envs-per-gpu", type=int, default=7)
+    parser.add_argument(
+        "--backend",
+        choices=("ray", "fast"),
+        default="ray",
+        help="Execution backend: 'ray' (legacy per-group subprocess) or 'fast' (single-load batched)",
+    )
+    parser.add_argument(
+        "--envs-per-gpu",
+        type=int,
+        default=8,
+        help="Concurrent MuJoCo+EGL environment slots per GPU when --backend fast is used",
+    )
+    parser.add_argument(
+        "--attention-backend",
+        choices=("flash_attention_2", "sdpa", "eager"),
+        default="flash_attention_2",
+        help="Attention backend used when --backend fast is selected",
+    )
     parser.add_argument(
         "--ee-controller", choices=("chunk_ik", "cartesian"), default="chunk_ik"
     )
@@ -420,12 +527,22 @@ def main() -> None:
         for step, checkpoint, output_name in checkpoints:
             marker = wait_checkpoint(checkpoint, step, train_exit)
             output = root / output_name
-            results = {
-                name: evaluate_group(
-                    checkpoint, output / name, cases, args, lock.fileno(), views[name]
+            if args.backend == "fast":
+                results = evaluate_checkpoint_fast(
+                    checkpoint, output, groups, views, args
                 )
-                for name, cases in groups.items()
-            }
+            else:
+                results = {
+                    name: evaluate_group(
+                        checkpoint,
+                        output / name,
+                        cases,
+                        args,
+                        lock.fileno(),
+                        views[name],
+                    )
+                    for name, cases in groups.items()
+                }
             for name, pairs in paired.items():
                 success = {
                     row["case_id"]: row["strict_success"]

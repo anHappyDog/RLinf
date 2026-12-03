@@ -194,6 +194,10 @@ class FSDPSftWorker(FSDPModelManager, Worker):
                 with backward_ctx:
                     self.grad_scaler.scale(loss).backward()
 
+            extra_metrics = self.after_micro_batches()
+            if extra_metrics:
+                append_to_dict(metrics, extra_metrics)
+
             # in one step do the optimizer step
             grad_norm, lr_list = self.optimizer_step()
             self.optimizer.zero_grad(set_to_none=True)
@@ -220,6 +224,10 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             )
 
             return train_metrics
+
+    def after_micro_batches(self) -> dict[str, Any]:
+        """Optional hook run once per optimizer step after all micro-batch backwards."""
+        return {}
 
     @abstractmethod
     def build_dataloader(self):

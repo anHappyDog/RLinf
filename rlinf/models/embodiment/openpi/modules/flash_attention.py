@@ -56,6 +56,7 @@ def prepare_flash_attention(
     *,
     cached: bool = False,
     backend: str = "flash_attention_2",
+    suffix_prefix_mask: torch.Tensor | None = None,
 ) -> FlashAttentionMetadata:
     """Pack Pi0.5 attention directly from token validity and suffix length.
 
@@ -64,12 +65,24 @@ def prepare_flash_attention(
         suffix_length: Number of suffix tokens, all of which are valid.
         cached: Query only the suffix against a previously computed prefix cache.
         backend: Explicit FlashAttention-2 or FlashAttention-3 implementation.
+        suffix_prefix_mask: Optional boolean ``[batch, prefix]`` mask restricting
+            which prefix keys suffix queries may attend to while keeping prefix
+            self-attention intact.
 
     Returns:
         Packing indices and cumulative lengths reused across layers.
     """
     if prefix_mask.dtype != torch.bool or prefix_mask.ndim != 2:
         raise ValueError("FlashAttention expects a boolean [batch, prefix] mask")
+    if suffix_prefix_mask is not None and (
+        suffix_prefix_mask.dtype != torch.bool
+        or suffix_prefix_mask.shape != prefix_mask.shape
+    ):
+        raise ValueError(
+            "suffix_prefix_mask must be a boolean tensor matching prefix_mask shape "
+            f"{tuple(prefix_mask.shape)}, got {suffix_prefix_mask.dtype} "
+            f"{tuple(suffix_prefix_mask.shape)}"
+        )
     batch, prefix_length = prefix_mask.shape
     key_length = prefix_length + suffix_length
     if suffix_length < 0 or key_length == 0 or (cached and suffix_length == 0):
@@ -107,12 +120,18 @@ def prepare_flash_attention(
                 + prefix_length
                 + torch.arange(suffix_length, device=prefix_mask.device)
             ).flatten()
+        if suffix_prefix_mask is None:
+            suffix_valid_keys = valid_keys
+            suffix_prefix_cu_seqlens = prefix_cu_seqlens
+        else:
+            suffix_valid_keys = torch.cat([suffix_prefix_mask, suffix_mask], dim=1)
+            suffix_prefix_cu_seqlens = _cu_seqlens(suffix_prefix_mask)
         blocks.append(
             _Block(
                 query_indices=suffix_indices,
-                key_indices=valid_keys.flatten().nonzero(as_tuple=True)[0],
+                key_indices=suffix_valid_keys.flatten().nonzero(as_tuple=True)[0],
                 query_cu_seqlens=suffix_cu_seqlens,
-                key_cu_seqlens=prefix_cu_seqlens + suffix_cu_seqlens,
+                key_cu_seqlens=suffix_prefix_cu_seqlens + suffix_cu_seqlens,
                 max_query_length=suffix_length,
                 max_key_length=key_length,
             )

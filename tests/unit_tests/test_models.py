@@ -2416,3 +2416,1520 @@ def test_official_known_zero_padding_follows_training_path(physical_dim):
     assert not torch.allclose(
         legacy_result[..., :physical_dim], actual[..., :physical_dim]
     )
+
+
+def test_openpi_ae_lowrank_prox_and_vlm_freeze(tmp_path):
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.openpi.ae_lowrank import build_ae_lowrank_config
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    cfg_off = build_ae_lowrank_config(OmegaConf.create({}))
+    assert cfg_off.ae_lowrank_every == 0
+    assert not cfg_off.enabled
+
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_horizon=4,
+        action_dim=8,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        attention_backend="eager",
+    )
+    base_model = Pi0(pi0_cfg)
+    base_pt = tmp_path / "base_weights.pt"
+    torch.save(base_model.state_dict(), base_pt)
+
+    cfg_on = build_ae_lowrank_config(
+        OmegaConf.create(
+            {
+                "ae_lowrank_every": 25,
+                "ae_lowrank_rank": 4,
+                "ae_prox_shrink": 0.5,
+                "ae_lowrank_base_ckpt": str(base_pt),
+            }
+        )
+    )
+    assert cfg_on.enabled
+    model = Pi0(pi0_cfg, ae_lowrank_cfg=cfg_on)
+
+    # Test partial VLM freeze leaves expert-1 trainable
+    frozen = model.freeze_vlm_layers([0, 1], freeze_embedder=True, freeze_final_norm=False)
+    assert frozen > 0
+    assert not model.llm.embedder.embedding.weight.requires_grad
+    assert not model.llm.layers[0].attn.q_proj[0].weight.requires_grad
+    assert model.llm.layers[2].attn.q_proj[0].weight.requires_grad
+    assert model.llm.layers[0].attn.q_proj[1].weight.requires_grad
+
+    w_base = model._get_ae_base_weights()
+    gen = torch.Generator().manual_seed(7)
+    with torch.no_grad():
+        for i, blk in enumerate(model.llm.layers):
+            for k, p in (
+                ("q_proj", blk.attn.q_proj[1].weight),
+                ("k_proj", blk.attn.k_proj[1].weight),
+                ("v_proj", blk.attn.v_proj[1].weight),
+                ("o_proj", blk.attn.o_proj[1].weight),
+                ("w_gating", blk.mlps[1].w_gating),
+                ("w_linear", blk.mlps[1].w_linear),
+            ):
+                p.data.copy_(w_base[i][k] + 0.05 * torch.randn(p.shape, generator=gen))
+
+    vlm_before = [blk.attn.q_proj[0].weight.detach().clone() for blk in model.llm.layers]
+    m1 = model.apply_ae_lowrank(torch.device("cpu"), step=25)
+    assert m1["ae_proj/layers"] == float(len(model.llm.layers))
+    assert m1["ae_proj/rel_drift_base_l0_9"] > 0.0
+
+    for prev, blk in zip(vlm_before, model.llm.layers):
+        assert torch.equal(prev, blk.attn.q_proj[0].weight)
+
+    for i, blk in enumerate(model.llm.layers):
+        for w_cur, wb in (
+            (blk.attn.q_proj[1].weight, w_base[i]["q_proj"]),
+            (blk.attn.k_proj[1].weight, w_base[i]["k_proj"]),
+            (blk.attn.v_proj[1].weight, w_base[i]["v_proj"]),
+            (blk.attn.o_proj[1].weight, w_base[i]["o_proj"]),
+            (blk.mlps[1].w_linear, w_base[i]["w_linear"]),
+            (blk.mlps[1].w_gating[0], w_base[i]["w_gating"][0]),
+            (blk.mlps[1].w_gating[1], w_base[i]["w_gating"][1]),
+        ):
+            s = torch.linalg.svdvals(w_cur.float() - wb)
+            if len(s) > 4:
+                assert float(s[4]) < 1e-5 * max(float(s[0]), 1e-8)
+
+    # Perturb away from W_init and verify shrink=0.5 contracts toward W_init
+    w_init_q0 = model._ae_refs["w_init"][0]["q_proj"].clone()
+    with torch.no_grad():
+        model.llm.layers[0].attn.q_proj[1].weight.data.copy_(w_init_q0 + 0.1)
+    dist_before = float((model.llm.layers[0].attn.q_proj[1].weight - w_init_q0).norm())
+    model.apply_ae_lowrank(torch.device("cpu"), step=50)
+    dist_after = float((model.llm.layers[0].attn.q_proj[1].weight - w_init_q0).norm())
+    assert dist_after < dist_before
+
+
+def test_ae_lowrank_gram_eigh_matches_svd():
+    from rlinf.models.embodiment.openpi.ae_lowrank import project_ae_lowrank_prox_2d
+
+    def svd_reference(w_cur, w_base, w_init, *, rank, shrink):
+        w_cand = w_init + shrink * (w_cur - w_init)
+        dw = w_cand - w_base
+        k = min(int(rank), min(dw.shape))
+        if k <= 0:
+            return w_base.clone()
+        u, s, vh = torch.linalg.svd(dw, full_matrices=False)
+        return w_base + (u[:, :k] * s[:k].unsqueeze(0)) @ vh[:k, :]
+
+    gen = torch.Generator().manual_seed(1234)
+    cases = [
+        ("wide", (64, 256), 16, 0.99),
+        ("tall", (256, 64), 16, 0.99),
+        ("square", (128, 128), 16, 0.5),
+        ("full_rank", (16, 64), 16, 0.99),
+        ("rank_deficient", (64, 128), 16, 0.99),
+        ("ill_conditioned", (64, 128), 16, 0.99),
+        ("zero", (64, 128), 16, 0.99),
+        ("tiny_scale", (64, 128), 16, 0.99),
+    ]
+    for name, shape, rank, shrink in cases:
+        wb = torch.randn(shape, generator=gen, dtype=torch.float32) * 0.05
+        wi = wb + 0.02 * torch.randn(shape, generator=gen, dtype=torch.float32)
+        if name == "zero":
+            wi = wb.clone()
+            wc = wb.clone()
+        elif name == "rank_deficient":
+            wi = wb.clone()
+            u_low = torch.randn(shape[0], 3, generator=gen)
+            v_low = torch.randn(3, shape[1], generator=gen)
+            wc = wb + 0.02 * (u_low @ v_low)
+        elif name == "ill_conditioned":
+            wi = wb.clone()
+            u_ic, _, vh_ic = torch.linalg.svd(
+                torch.randn(shape, generator=gen), full_matrices=False
+            )
+            s_ic = torch.logspace(0, -5, min(shape)) * 0.1
+            wc = wb + (u_ic * s_ic) @ vh_ic
+        elif name == "tiny_scale":
+            wi = wb.clone()
+            wc = wb + 1e-20 * torch.randn(shape, generator=gen)
+        else:
+            wc = wi + 0.02 * torch.randn(shape, generator=gen, dtype=torch.float32)
+
+        actual = project_ae_lowrank_prox_2d(wc, wb, wi, rank=rank, shrink=shrink)
+        expected = svd_reference(wc, wb, wi, rank=rank, shrink=shrink)
+        max_diff = float((actual - expected).abs().max().item())
+        assert max_diff < 1e-5, f"{name}: max_abs_diff={max_diff:.3e} >= 1e-5"
+        if name != "zero":
+            svals = torch.linalg.svdvals(actual - wb)
+            if len(svals) > rank:
+                assert float(svals[rank]) < 1e-5 * max(float(svals[0]), 1e-8)
+
+
+def _make_dummy_openpi_obs(batch_size: int = 2, seed: int = 11):
+    from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS, Observation
+
+    gen = torch.Generator().manual_seed(seed)
+    images = {
+        key: torch.rand((batch_size, 224, 224, 3), generator=gen, dtype=torch.float32)
+        * 2.0
+        - 1.0
+        for key in IMAGE_KEYS
+    }
+    # Mixed valid/invalid masks across views and batch elements
+    image_masks = {
+        IMAGE_KEYS[0]: torch.ones(batch_size, dtype=torch.bool),
+        IMAGE_KEYS[1]: torch.tensor([True, False][:batch_size], dtype=torch.bool),
+        IMAGE_KEYS[2]: torch.tensor([False, True][:batch_size], dtype=torch.bool),
+    }
+    if batch_size > 2:
+        image_masks[IMAGE_KEYS[1]] = torch.tensor(
+            [i % 2 == 0 for i in range(batch_size)], dtype=torch.bool
+        )
+        image_masks[IMAGE_KEYS[2]] = torch.tensor(
+            [i % 2 == 1 for i in range(batch_size)], dtype=torch.bool
+        )
+    # Zero out masked views just like training data
+    for key, mask in image_masks.items():
+        images[key] = images[key] * mask[:, None, None, None].float()
+
+    prompt = torch.randint(1, 100, (batch_size, 12), generator=gen, dtype=torch.long)
+    prompt_mask = torch.ones((batch_size, 12), dtype=torch.bool)
+    prompt_mask[:, -3:] = False
+    state = torch.randn((batch_size, 8), generator=gen, dtype=torch.float32)
+    actions = torch.randn((batch_size, 4, 8), generator=gen, dtype=torch.float32)
+    noise = torch.randn((batch_size, 4, 8), generator=gen, dtype=torch.float32)
+    time_t = torch.linspace(0.2, 0.8, batch_size, dtype=torch.float32)
+    obs = Observation(
+        images=images,
+        image_masks=image_masks,
+        state=state,
+        tokenized_prompt=prompt,
+        tokenized_prompt_mask=prompt_mask,
+    )
+    return obs, actions, noise, time_t
+
+
+def test_openpi_frozen_prefix_compute_loss_exact_parity(monkeypatch):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    torch.manual_seed(0)
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_horizon=4,
+        action_dim=8,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        attention_backend="eager",
+    )
+    model = Pi0(pi0_cfg)
+    model.train()
+    # Non-zero head weights so vision tokens carry signal into prefix K/V
+    with torch.no_grad():
+        torch.nn.init.normal_(model.img.head.weight, std=0.05)
+        torch.nn.init.normal_(model.img.head.bias, std=0.02)
+
+    assert not model._is_prefix_frozen()
+
+    # Freeze vision (incl. head), embedder, and all VLM layers (Stage-2 config)
+    model.img.requires_grad_(False)
+    assert not model._is_prefix_frozen()
+    model.freeze_vlm_layers(
+        range(len(model.llm.layers)),
+        freeze_embedder=True,
+        freeze_final_norm=True,
+    )
+    assert model._is_prefix_frozen()
+
+    # Unfreezing a single prefix param must immediately disable the fast path
+    model.img.head.weight.requires_grad_(True)
+    assert not model._is_prefix_frozen()
+    model.img.head.weight.requires_grad_(False)
+    assert model._is_prefix_frozen()
+
+    obs, actions, noise, time_t = _make_dummy_openpi_obs(batch_size=2, seed=21)
+
+    # 1) Frozen-prefix torch.no_grad() KV-cache path
+    model.zero_grad(set_to_none=True)
+    loss_fast = model.compute_loss(obs, actions, train=False, noise=noise, time=time_t)
+    loss_fast.mean().backward()
+    grads_fast = {
+        name: p.grad.detach().clone()
+        for name, p in model.named_parameters()
+        if p.requires_grad
+    }
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            assert p.grad is None, f"Frozen param {name} unexpectedly got grad"
+
+    # 2) Full-concat reference path (disable fast path while keeping exact same requires_grad)
+    monkeypatch.setattr(model, "_is_prefix_frozen", lambda: False)
+    model.zero_grad(set_to_none=True)
+    loss_ref = model.compute_loss(obs, actions, train=False, noise=noise, time=time_t)
+    loss_ref.mean().backward()
+    grads_ref = {
+        name: p.grad.detach().clone()
+        for name, p in model.named_parameters()
+        if p.requires_grad
+    }
+
+    loss_diff = float((loss_fast.detach() - loss_ref.detach()).abs().max().item())
+    assert loss_diff < 1e-5, f"Forward loss max_abs_diff={loss_diff:.3e}"
+
+    assert set(grads_fast.keys()) == set(grads_ref.keys())
+    assert len(grads_fast) > 0
+    max_grad_diff = 0.0
+    for name in sorted(grads_fast):
+        assert grads_fast[name] is not None and grads_ref[name] is not None
+        diff = float((grads_fast[name] - grads_ref[name]).abs().max().item())
+        max_grad_diff = max(max_grad_diff, diff)
+        assert diff < 1e-5, f"Grad mismatch on {name}: max_abs_diff={diff:.3e}"
+
+
+def test_openpi_batched_valid_view_embed_prefix_and_siglip_sdpa_parity(monkeypatch):
+    import einops
+
+    from rlinf.models.embodiment.openpi.modules import model as openpi_model
+    from rlinf.models.embodiment.openpi.modules.siglip import Encoder1DBlock
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    torch.manual_seed(3)
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_horizon=4,
+        action_dim=8,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        attention_backend="eager",
+    )
+    model = Pi0(pi0_cfg)
+    model.eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(model.img.head.weight, std=0.05)
+        torch.nn.init.normal_(model.img.head.bias, std=0.02)
+
+    obs, actions, noise, time_t = _make_dummy_openpi_obs(batch_size=2, seed=31)
+    obs_prep = openpi_model.preprocess_observation(
+        obs, train=False, image_keys=model.image_keys
+    )
+
+    # Track self.img call count & batch sizes on the batched valid-view path
+    call_batch_sizes: list[int] = []
+    orig_img_forward = model.img.forward
+
+    def tracked_img_forward(image):
+        call_batch_sizes.append(int(image.shape[0]))
+        return orig_img_forward(image)
+
+    monkeypatch.setattr(model.img, "forward", tracked_img_forward)
+    tokens_batched, mask_batched = model.embed_prefix(obs_prep)
+    # 3 views x B=2 = 6 total, 2 masked out => 1 single call with B=4
+    assert call_batch_sizes == [4], f"Expected single valid-only call [4], got {call_batch_sizes}"
+    monkeypatch.setattr(model.img, "forward", orig_img_forward)
+
+    # Sequential reference with legacy need_weights=True SigLIP attention
+    def legacy_block_forward(self, x):
+        norm_dtype = self.norm1.weight.dtype
+        y = self.norm1(x.to(norm_dtype))
+        y, _ = self.attn(y, y, y, need_weights=True)
+        y = self.dropout1(y)
+        x = x + y
+        y = self.norm2(x.to(norm_dtype))
+        y = self.mlp(y)
+        y = self.dropout2(y)
+        return x + y
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Encoder1DBlock, "forward", legacy_block_forward)
+        seq_tokens = []
+        seq_masks = []
+        image_names = [k for k in openpi_model.IMAGE_KEYS if k in obs_prep.images]
+        for name in image_names:
+            img_tok, _ = model.img(obs_prep.images[name])
+            seq_tokens.append(img_tok)
+            seq_masks.append(
+                einops.repeat(obs_prep.image_masks[name], "b -> b s", s=img_tok.shape[1])
+            )
+        seq_tokens.append(model.llm.embed(obs_prep.tokenized_prompt))
+        seq_masks.append(obs_prep.tokenized_prompt_mask)
+        tokens_seq = torch.cat(seq_tokens, dim=1)
+        mask_seq = torch.cat(seq_masks, dim=1)
+
+    assert torch.equal(mask_batched, mask_seq)
+    valid_diff = float(
+        (tokens_batched[mask_batched] - tokens_seq[mask_seq]).abs().max().item()
+    )
+    assert valid_diff < 1e-5, f"Valid token max_abs_diff={valid_diff:.3e}"
+    # Masked image positions (prefix excluding prompt) must be zeroed
+    num_img_tokens = tokens_batched.shape[1] - obs_prep.tokenized_prompt.shape[1]
+    masked_img = ~mask_batched[:, :num_img_tokens]
+    assert masked_img.any()
+    assert float(tokens_batched[:, :num_img_tokens][masked_img].abs().max().item()) == 0.0
+
+    # End-to-end loss & gradient parity (both SigLIP and AE trainable!) with mixed masks
+    model.train()
+    model.zero_grad(set_to_none=True)
+    loss_batched = model.compute_loss(obs, actions, train=False, noise=noise, time=time_t)
+    loss_batched.mean().backward()
+    grads_batched = {
+        n: p.grad.detach().clone()
+        for n, p in model.named_parameters()
+        if p.grad is not None
+    }
+
+    def legacy_embed_prefix(obs_in):
+        toks, msks = [], []
+        for name in openpi_model.IMAGE_KEYS:
+            if name in obs_in.images:
+                img_tok, _ = model.img(obs_in.images[name])
+                toks.append(img_tok)
+                msks.append(
+                    einops.repeat(obs_in.image_masks[name], "b -> b s", s=img_tok.shape[1])
+                )
+        if obs_in.tokenized_prompt is not None:
+            toks.append(model.llm.embed(obs_in.tokenized_prompt))
+            msks.append(obs_in.tokenized_prompt_mask)
+        return torch.cat(toks, dim=1), torch.cat(msks, dim=1)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Encoder1DBlock, "forward", legacy_block_forward)
+        mp.setattr(model, "embed_prefix", legacy_embed_prefix)
+        model.zero_grad(set_to_none=True)
+        loss_seq = model.compute_loss(obs, actions, train=False, noise=noise, time=time_t)
+        loss_seq.mean().backward()
+        grads_seq = {
+            n: p.grad.detach().clone()
+            for n, p in model.named_parameters()
+            if p.grad is not None
+        }
+
+    loss_diff = float((loss_batched.detach() - loss_seq.detach()).abs().max().item())
+    assert loss_diff < 1e-5, f"End-to-end loss diff={loss_diff:.3e}"
+    assert set(grads_batched.keys()) == set(grads_seq.keys())
+    for n in sorted(grads_batched):
+        gdiff = float((grads_batched[n] - grads_seq[n]).abs().max().item())
+        assert gdiff < 1e-5, f"Grad diff on {n}: {gdiff:.3e}"
+
+    # Degenerate all-masked batch must still run cleanly without error
+    all_masked_obs = openpi_model.Observation(
+        images=obs_prep.images,
+        image_masks={k: torch.zeros_like(v) for k, v in obs_prep.image_masks.items()},
+        state=obs_prep.state,
+        tokenized_prompt=obs_prep.tokenized_prompt,
+        tokenized_prompt_mask=obs_prep.tokenized_prompt_mask,
+    )
+    toks_zero, masks_zero = model.embed_prefix(all_masked_obs)
+    assert not masks_zero[:, :num_img_tokens].any()
+    assert float(toks_zero[:, :num_img_tokens].abs().max().item()) == 0.0
+
+
+def test_ae_lowrank_start_layer10_on_manifold_save_and_fp32_master_guard(
+    tmp_path, monkeypatch
+):
+    import safetensors.torch
+    from omegaconf import OmegaConf
+
+    from rlinf.hybrid_engines.fsdp.optim import FP32MasterAdamW
+    from rlinf.models.embodiment.openpi.ae_lowrank import (
+        build_ae_lowrank_config,
+        load_ae_base_weights,
+    )
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    # Build a 12-layer tiny dummy Pi0 to test real ae_lowrank_start_layer=10 (L10-L11)
+    orig_get_config = gemma.get_config
+
+    def dummy_12_get_config(variant):
+        cfg = orig_get_config(variant)
+        if variant == "dummy":
+            return gemma.Config(
+                width=32,
+                depth=12,
+                mlp_dim=64,
+                num_heads=4,
+                num_kv_heads=1,
+                head_dim=8,
+            )
+        return cfg
+
+    monkeypatch.setattr(gemma, "get_config", dummy_12_get_config)
+
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_horizon=4,
+        action_dim=8,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        attention_backend="eager",
+    )
+    base_model = Pi0(pi0_cfg)
+    base_st = tmp_path / "model.safetensors"
+    safetensors.torch.save_file(
+        {k: v.detach().cpu().contiguous() for k, v in base_model.state_dict().items()},
+        str(base_st),
+    )
+
+    # Selective safetensors loading must only keep layers >= 10
+    loaded_base = load_ae_base_weights(base_st, num_layers=12, start_layer=10)
+    assert sorted(loaded_base.keys()) == [10, 11]
+
+    cfg_on = build_ae_lowrank_config(
+        OmegaConf.create(
+            {
+                "ae_lowrank_every": 20,
+                "ae_lowrank_rank": 4,
+                "ae_prox_shrink": 0.99,
+                "ae_lowrank_start_layer": 10,
+                "ae_lowrank_base_ckpt": str(tmp_path),
+            }
+        )
+    )
+    model = Pi0(pi0_cfg, ae_lowrank_cfg=cfg_on)
+    model.load_state_dict(base_model.state_dict())
+
+    # Perturb ALL 12 AE layers away from base
+    gen = torch.Generator().manual_seed(99)
+    with torch.no_grad():
+        for blk in model.llm.layers:
+            for p in (
+                blk.attn.q_proj[1].weight,
+                blk.attn.k_proj[1].weight,
+                blk.attn.v_proj[1].weight,
+                blk.attn.o_proj[1].weight,
+                blk.mlps[1].w_linear,
+                blk.mlps[1].w_gating,
+            ):
+                p.data.add_(0.05 * torch.randn(p.shape, generator=gen))
+
+    l0_9_before = [
+        blk.attn.q_proj[1].weight.detach().clone() for blk in model.llm.layers[:10]
+    ]
+    metrics = model.apply_ae_lowrank(torch.device("cpu"), step=20)
+    assert metrics["ae_proj/layers"] == 2.0
+    assert "ae_proj/rel_drift_base_l0_9" not in metrics
+    assert metrics["ae_proj/rel_drift_base_l10_17"] > 0.0
+    assert "ae_proj/rel_drift_init_l10_17" in metrics
+
+    # Layers 0..9 must remain bit-exact untouched
+    for prev, blk in zip(l0_9_before, model.llm.layers[:10]):
+        assert torch.equal(prev, blk.attn.q_proj[1].weight)
+    # Layers 10..11 must satisfy rank <= 4 relative to base
+    for layer_idx in (10, 11):
+        blk = model.llm.layers[layer_idx]
+        s = torch.linalg.svdvals(
+            blk.attn.q_proj[1].weight.float() - loaded_base[layer_idx]["q_proj"]
+        )
+        assert float(s[4]) < 1e-5 * max(float(s[0]), 1e-8)
+
+    # Test FSDPVlaSftWorker on-manifold save_checkpoint guarantee + no double projection
+    worker = FSDPVlaSftWorker.__new__(FSDPVlaSftWorker)
+    worker.model = model
+    worker.device = torch.device("cpu")
+    worker._rank = 0
+    worker._world_size = 1
+    worker.optimizer_steps = 10  # Off-manifold (10 % 20 != 0)
+    worker._ae_lowrank_last_projected_step = -1
+    worker.optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    worker.cfg = OmegaConf.create({"data": {"type": "other"}})
+    worker.data_loader = None
+    warnings_logged: list[str] = []
+    infos_logged: list[str] = []
+    worker.log_warning = warnings_logged.append
+    worker.log_info = infos_logged.append
+
+    # Perturb L10 off-manifold again before off-cadence save at step 10
+    with torch.no_grad():
+        model.llm.layers[10].attn.q_proj[1].weight.data.add_(
+            0.05 * torch.randn_like(model.llm.layers[10].attn.q_proj[1].weight)
+        )
+    s_before = torch.linalg.svdvals(
+        model.llm.layers[10].attn.q_proj[1].weight.float() - loaded_base[10]["q_proj"]
+    )
+    assert float(s_before[4]) > 1e-3 * float(s_before[0])
+
+    saved_ranks: list[float] = []
+
+    def fake_super_save(self_w, save_path, step=0):
+        s_now = torch.linalg.svdvals(
+            self_w.model.llm.layers[10].attn.q_proj[1].weight.float()
+            - loaded_base[10]["q_proj"]
+        )
+        saved_ranks.append(float(s_now[4] / max(float(s_now[0]), 1e-8)))
+
+    monkeypatch.setattr(FSDPSftWorker, "save_checkpoint", fake_super_save)
+    worker.save_checkpoint(str(tmp_path / "ckpt_step10"), step=10)
+    assert len(saved_ranks) == 1 and saved_ranks[0] < 1e-5
+    assert worker._ae_lowrank_last_projected_step == 10
+    assert any("off-manifold" in msg for msg in warnings_logged)
+
+    # On a scheduled step (step=20) already projected by _maybe_apply_ae_lowrank,
+    # save_checkpoint must NOT re-project a second time.
+    proj_calls = 0
+    orig_apply = model.apply_ae_lowrank
+
+    def count_apply(*args, **kwargs):
+        nonlocal proj_calls
+        proj_calls += 1
+        return orig_apply(*args, **kwargs)
+
+    monkeypatch.setattr(model, "apply_ae_lowrank", count_apply)
+    worker.optimizer_steps = 20
+    worker._maybe_apply_ae_lowrank({})
+    assert proj_calls == 1
+    worker.save_checkpoint(str(tmp_path / "ckpt_step20"), step=20)
+    assert proj_calls == 1
+
+    # FP32MasterAdamW guard must fail fast with NotImplementedError
+    worker.optimizer = FP32MasterAdamW(model.parameters(), lr=1e-4)
+    worker.optimizer_steps = 40
+    with pytest.raises(NotImplementedError, match="FP32MasterAdamW"):
+        worker._maybe_apply_ae_lowrank({})
+    with pytest.raises(NotImplementedError, match="FP32MasterAdamW"):
+        worker.save_checkpoint(str(tmp_path / "ckpt_step40"), step=40)
+
+
+def _dist_ae_lowrank_worker(rank: int, world_size: int, port: int, base_pt: str, out_dir: str):
+    import torch.distributed as dist
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.openpi.ae_lowrank import build_ae_lowrank_config
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        pi0_cfg = Pi0Config(
+            pi05=True,
+            action_horizon=4,
+            action_dim=8,
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            dtype="float32",
+            attention_backend="eager",
+        )
+        cfg_on = build_ae_lowrank_config(
+            OmegaConf.create(
+                {
+                    "ae_lowrank_every": 20,
+                    "ae_lowrank_rank": 4,
+                    "ae_prox_shrink": 0.99,
+                    "ae_lowrank_start_layer": 2,
+                    "ae_lowrank_base_ckpt": base_pt,
+                }
+            )
+        )
+        model = Pi0(pi0_cfg, ae_lowrank_cfg=cfg_on)
+        sd = torch.load(base_pt, map_location="cpu", weights_only=False)
+        model.load_state_dict(sd)
+        # Deliberately introduce tiny rank-specific perturbation before projection:
+        # sharded broadcast must still produce 0-ULP bit-identical weights on both ranks!
+        gen = torch.Generator().manual_seed(55)
+        with torch.no_grad():
+            for blk in model.llm.layers[2:]:
+                for p in (
+                    blk.attn.q_proj[1].weight,
+                    blk.attn.k_proj[1].weight,
+                    blk.attn.v_proj[1].weight,
+                    blk.attn.o_proj[1].weight,
+                    blk.mlps[1].w_linear,
+                    blk.mlps[1].w_gating,
+                ):
+                    p.data.add_(0.05 * torch.randn(p.shape, generator=gen))
+            if rank == 1:
+                model.llm.layers[2].attn.q_proj[1].weight.data.add_(1e-4)
+        metrics = model.apply_ae_lowrank(torch.device("cpu"), step=20)
+        assert metrics["ae_proj/layers"] == 2.0
+        torch.save(
+            {
+                k: v.detach().cpu()
+                for k, v in model.state_dict().items()
+                if k.startswith(("llm.layers.2.", "llm.layers.3."))
+            },
+            f"{out_dir}/rank_{rank}.pt",
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ae_lowrank_distributed_sharded_broadcast_bit_identical(tmp_path):
+    import socket
+
+    import torch.multiprocessing as mp
+
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_horizon=4,
+        action_dim=8,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        attention_backend="eager",
+    )
+    base_model = Pi0(pi0_cfg)
+    base_pt = tmp_path / "base.pt"
+    torch.save(base_model.state_dict(), base_pt)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    mp.spawn(
+        _dist_ae_lowrank_worker,
+        args=(2, port, str(base_pt), str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    sd0 = torch.load(tmp_path / "rank_0.pt", map_location="cpu", weights_only=False)
+    sd1 = torch.load(tmp_path / "rank_1.pt", map_location="cpu", weights_only=False)
+    assert set(sd0.keys()) == set(sd1.keys())
+    for k in sorted(sd0):
+        assert torch.equal(sd0[k], sd1[k]), f"Rank 0 vs 1 drift on {k}"
+
+
+def test_surgical_reset_ckpt_start_layer10_and_final_norm_guard(tmp_path):
+    import importlib.util
+
+    script_path = (
+        Path(__file__).resolve().parents[2] / "examples/sft/surgical_reset_ckpt.py"
+    )
+    spec = importlib.util.spec_from_file_location("surgical_reset_ckpt", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    gen = torch.Generator().manual_seed(77)
+    num_layers = 12
+    sd_base: dict[str, torch.Tensor] = {
+        "llm.embedder.embedding.weight": torch.randn((16, 16), generator=gen),
+        "llm.final_norms.0.scale": torch.randn((16,), generator=gen),
+        "llm.final_norms.1.ada_modulation.weight": torch.randn((16, 16), generator=gen),
+    }
+    for i in range(num_layers):
+        sd_base[f"llm.layers.{i}.attn.q_proj.0.weight"] = torch.randn((16, 16), generator=gen)
+        sd_base[f"llm.layers.{i}.attn.q_proj.1.weight"] = torch.randn((16, 16), generator=gen)
+        sd_base[f"llm.layers.{i}.attn.k_proj.1.weight"] = torch.randn((16, 16), generator=gen)
+        sd_base[f"llm.layers.{i}.attn.v_proj.1.weight"] = torch.randn((16, 16), generator=gen)
+        sd_base[f"llm.layers.{i}.attn.o_proj.1.weight"] = torch.randn((16, 16), generator=gen)
+        sd_base[f"llm.layers.{i}.mlps.1.w_gating"] = torch.randn((2, 16, 24), generator=gen)
+        sd_base[f"llm.layers.{i}.mlps.1.w_linear"] = torch.randn((24, 16), generator=gen)
+
+    sd_ft = {
+        k: v + 0.1 * torch.randn(v.shape, generator=gen) for k, v in sd_base.items()
+    }
+    base_dir = tmp_path / "base"
+    stage1_dir = tmp_path / "stage1"
+    (base_dir / "actor/model_state_dict").mkdir(parents=True)
+    (stage1_dir / "actor/model_state_dict").mkdir(parents=True)
+    torch.save(sd_base, base_dir / "actor/model_state_dict/full_weights.pt")
+    torch.save(sd_ft, stage1_dir / "actor/model_state_dict/full_weights.pt")
+
+    out_dir = tmp_path / "reset_l10"
+    stats = mod.build_surgical_reset_checkpoint(
+        stage1_ckpt=stage1_dir,
+        base_ckpt=base_dir,
+        output_dir=out_dir,
+        vlm_keep_end=9,
+        ae_svd_rank=4,
+        ae_svd_start_layer=10,
+    )
+    assert stats["max_ae_rank"] <= 4
+    sd_out = torch.load(
+        out_dir / "actor/model_state_dict/full_weights.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    # VLM L0-9 kept from Stage-1; VLM L10-11 + final_norms.0.scale reset to base
+    for i in range(10):
+        assert torch.equal(
+            sd_out[f"llm.layers.{i}.attn.q_proj.0.weight"],
+            sd_ft[f"llm.layers.{i}.attn.q_proj.0.weight"],
+        )
+        # AE L0-9 bit-exact full-rank from Stage-1
+        assert torch.equal(
+            sd_out[f"llm.layers.{i}.attn.q_proj.1.weight"],
+            sd_ft[f"llm.layers.{i}.attn.q_proj.1.weight"],
+        )
+        assert torch.equal(
+            sd_out[f"llm.layers.{i}.mlps.1.w_gating"],
+            sd_ft[f"llm.layers.{i}.mlps.1.w_gating"],
+        )
+    for i in (10, 11):
+        assert torch.equal(
+            sd_out[f"llm.layers.{i}.attn.q_proj.0.weight"],
+            sd_base[f"llm.layers.{i}.attn.q_proj.0.weight"],
+        )
+        s = torch.linalg.svdvals(
+            sd_out[f"llm.layers.{i}.attn.q_proj.1.weight"].float()
+            - sd_base[f"llm.layers.{i}.attn.q_proj.1.weight"].float()
+        )
+        assert float(s[4]) < 1e-5 * max(float(s[0]), 1e-8)
+    assert torch.equal(
+        sd_out["llm.final_norms.0.scale"], sd_base["llm.final_norms.0.scale"]
+    )
+
+    # When vlm_keep_end == num_layers - 1 (11), final_norms.0.scale must NOT be reset
+    out_all_kept = tmp_path / "reset_keep_all_vlm"
+    mod.build_surgical_reset_checkpoint(
+        stage1_ckpt=stage1_dir,
+        base_ckpt=base_dir,
+        output_dir=out_all_kept,
+        vlm_keep_end=11,
+        ae_svd_rank=4,
+        ae_svd_start_layer=10,
+    )
+    sd_kept = torch.load(
+        out_all_kept / "actor/model_state_dict/full_weights.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert torch.equal(
+        sd_kept["llm.final_norms.0.scale"], sd_ft["llm.final_norms.0.scale"]
+    )
+
+
+def test_save_dcp_checkpoint_false_writes_only_full_weights(tmp_path, monkeypatch):
+    from omegaconf import OmegaConf
+
+    from rlinf.hybrid_engines.fsdp import strategy as _strategy_pkg
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy import base as strategy_base
+
+    del _strategy_pkg
+    tiny_model = torch.nn.Linear(4, 3)
+
+    monkeypatch.setattr(strategy_base, "clear_memory", lambda: None)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *a, **kw: 0)
+    monkeypatch.setattr(
+        strategy_base,
+        "get_model_state_dict",
+        lambda model, options=None: {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    )
+
+    def fail_if_dcp_called(*args, **kwargs):
+        raise AssertionError("Checkpoint/DCP must not be invoked when save_dcp_checkpoint=False")
+
+    monkeypatch.setattr(strategy_base, "Checkpoint", fail_if_dcp_called)
+
+    save_dir = tmp_path / "ckpt_no_dcp"
+    strategy_base.FSDPStrategyBase.save_checkpoint(
+        tiny_model,
+        optimizers=[],
+        lr_schedulers=[],
+        save_path=str(save_dir),
+        save_full_model_weights=True,
+        save_dcp_checkpoint=False,
+    )
+    assert not (save_dir / "dcp_checkpoint").exists()
+    fw_path = save_dir / "model_state_dict" / "full_weights.pt"
+    assert fw_path.is_file()
+    loaded = torch.load(fw_path, map_location="cpu", weights_only=False)
+    for k, v in tiny_model.state_dict().items():
+        assert torch.equal(loaded[k], v)
+
+    # Verify FSDPModelManager forwards save_dcp_checkpoint from fsdp_config
+    captured: dict[str, object] = {}
+
+    class _DummyStrategy:
+        def save_checkpoint(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    mgr = FSDPModelManager.__new__(FSDPModelManager)
+    mgr.is_weight_offloaded = False
+    mgr.is_optimizer_offloaded = False
+    mgr.model = tiny_model
+    mgr.optimizer = None
+    mgr.lr_scheduler = None
+    mgr._strategy = _DummyStrategy()
+    mgr._cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "save_full_model_weights": True,
+                "save_dcp_checkpoint": False,
+            }
+        }
+    )
+    mgr.save_checkpoint(str(tmp_path / "mgr_ckpt"), step=1)
+    assert captured["save_dcp_checkpoint"] is False
+    assert captured["save_full_model_weights"] is True
+
+
+class _TinyPatchImgEncoder(torch.nn.Module):
+    """Fast deterministic image encoder emitting 4 patch tokens per view."""
+
+    def __init__(self, embed_dim: int, num_patches: int = 4):
+        super().__init__()
+        self.num_patches = num_patches
+        self.proj = torch.nn.Linear(3, embed_dim)
+
+    def forward(self, images: torch.Tensor) -> tuple[torch.Tensor, None]:
+        # images: (N, H, W, 3) -> pool into num_patches distinct token slices
+        flat = images.reshape(images.shape[0], self.num_patches, -1, 3).mean(dim=2)
+        return self.proj(flat.to(self.proj.weight.dtype)), None
+
+
+def _build_tiny_pi0_for_cardrop(
+    *,
+    car_drop_cfg=None,
+    image_keys: tuple[str, ...] = ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb"),
+    num_patches: int = 4,
+):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    torch.manual_seed(123)
+    pi0_cfg = Pi0Config(
+        pi05=True,
+        action_horizon=4,
+        action_dim=8,
+        max_token_len=6,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        attention_backend="eager",
+    )
+    model = Pi0(pi0_cfg, car_drop_cfg=car_drop_cfg)
+    model.img = _TinyPatchImgEncoder(embed_dim=64, num_patches=num_patches)
+    model.image_keys = image_keys
+    # Pi0.5 initializes adaRMS modulation to zero (gate=0); populate non-zero
+    # gates like a trained checkpoint so attention outputs actively drive v_t.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "ada_modulation" in name:
+                param.normal_(mean=0.0, std=0.2)
+    return model
+
+
+def _make_tiny_obs(
+    batch_size: int = 2,
+    *,
+    image_keys: tuple[str, ...] = ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb"),
+    prompt_len: int = 6,
+    action_dim: int = 8,
+):
+    from rlinf.models.embodiment.openpi.modules.model import Observation
+
+    gen = torch.Generator().manual_seed(42)
+    images = {
+        k: torch.rand((batch_size, 8, 8, 3), generator=gen) * 2.0 - 1.0
+        for k in image_keys
+    }
+    image_masks = {k: torch.ones(batch_size, dtype=torch.bool) for k in image_keys}
+    prompt = torch.randint(1, 50, (batch_size, prompt_len), generator=gen)
+    prompt_mask = torch.ones((batch_size, prompt_len), dtype=torch.bool)
+    prompt_mask[:, -1] = False
+    state = torch.randn((batch_size, action_dim), generator=gen)
+    return Observation(
+        images=images,
+        image_masks=image_masks,
+        state=state,
+        tokenized_prompt=prompt,
+        tokenized_prompt_mask=prompt_mask,
+    )
+
+
+def test_openpi_wrist_token_dropout_zero_leakage_and_rope_parity():
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.openpi.car_drop import (
+        CARDropConfig,
+        build_car_drop_config,
+    )
+    from rlinf.models.embodiment.openpi.modules.flash_attention import (
+        prepare_flash_attention,
+    )
+
+    # Strict config validation checks
+    with pytest.raises(ValueError, match="wrist_token_drop_prob"):
+        build_car_drop_config(OmegaConf.create({"wrist_token_drop_prob": 1.0}))
+    with pytest.raises(ValueError, match="wrist_token_drop_prob"):
+        build_car_drop_config(OmegaConf.create({"wrist_token_drop_prob": -0.1}))
+    with pytest.raises(ValueError, match="car_anchor_cache_path"):
+        build_car_drop_config(OmegaConf.create({"car_weight": 0.5}))
+    with pytest.raises(ValueError, match="car_every"):
+        build_car_drop_config(OmegaConf.create({"car_every": 0}))
+    with pytest.raises(ValueError, match="car_batch_size"):
+        build_car_drop_config(OmegaConf.create({"car_batch_size": 0}))
+
+    image_keys = ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb")
+    model = _build_tiny_pi0_for_cardrop(
+        car_drop_cfg=CARDropConfig(wrist_token_drop_prob=0.35),
+        image_keys=image_keys,
+        num_patches=4,
+    )
+    model.freeze_vlm()
+    model.train()
+
+    obs = _make_tiny_obs(batch_size=2, image_keys=image_keys, prompt_len=6)
+    with torch.no_grad():
+        prefix_tokens, prefix_mask, layout = model.embed_prefix_with_layout(obs)
+        prefix_attn = model.prepare_attention(prefix_mask)
+        _, kv_cache_raw = model.llm(
+            [prefix_tokens, None],
+            positions=prefix_attn.positions,
+            mask=prefix_attn.mask,
+            return_prefix=False,
+        )
+
+    # Dynamic slice discovery (4 patches per view, zero hardcoded 256:512)
+    assert layout.image_slices["base_0_rgb"] == slice(0, 4)
+    assert layout.image_slices["left_wrist_0_rgb"] == slice(4, 8)
+    assert layout.image_slices["base_1_rgb"] == slice(8, 12)
+    assert layout.wrist_slices == (slice(4, 8),)
+    assert layout.lang_slice == slice(12, 18)
+
+    drop_wrist = torch.tensor([True, False], dtype=torch.bool)
+    suffix_prefix_mask = layout.apply_wrist_drop(prefix_mask, drop_wrist)
+
+    # 1. RoPE positions on dropped sample must be IDENTICAL to un-dropped sample.
+    attn_orig = model.prepare_attention(prefix_mask, suffix_len=4, cached=True)
+    attn_drop = model.prepare_attention(
+        prefix_mask,
+        suffix_len=4,
+        cached=True,
+        suffix_prefix_mask=suffix_prefix_mask,
+    )
+    assert torch.equal(attn_drop.positions, attn_orig.positions)
+
+    # Verify FlashAttention packing also drops interior wrist keys only for sample 0.
+    fa_meta = prepare_flash_attention(
+        prefix_mask, 4, cached=True, suffix_prefix_mask=suffix_prefix_mask
+    )
+    key_len = prefix_mask.shape[1] + 4
+    sample0_keys = fa_meta.blocks[0].key_indices[
+        fa_meta.blocks[0].key_indices < key_len
+    ]
+    sample1_keys = (
+        fa_meta.blocks[0].key_indices[fa_meta.blocks[0].key_indices >= key_len]
+        - key_len
+    )
+    for w_idx in range(4, 8):
+        assert w_idx not in sample0_keys.tolist()
+        assert w_idx in sample1_keys.tolist()
+
+    # 2. Zero-leakage & zero-gradient into wrist KV on dropped sample [0],
+    #    and bit-identical output on non-dropped sample [1].
+    x_t = torch.randn(2, 4, 8)
+    t_tensor = torch.tensor([0.5, 0.5])
+
+    def _clone_kv(kv, *, req_grad: bool = False):
+        return tuple(
+            (
+                k.detach().clone().requires_grad_(req_grad),
+                v.detach().clone().requires_grad_(req_grad),
+            )
+            for k, v in kv
+        )
+
+    kv_base = _clone_kv(kv_cache_raw, req_grad=True)
+    v_t_drop = model.velocity_from_suffix(
+        model.run_suffix(
+            obs,
+            x_t,
+            t_tensor,
+            kv_base,
+            prefix_mask,
+            suffix_prefix_mask=suffix_prefix_mask,
+        )
+    )
+    v_t_drop[0].sum().backward()
+    for k_leaf, v_leaf in kv_base:
+        assert k_leaf.grad is not None and v_leaf.grad is not None
+        assert k_leaf.grad[0, 4:8].abs().max().item() == 0.0
+        assert v_leaf.grad[0, 4:8].abs().max().item() == 0.0
+        assert k_leaf.grad[0, 0:4].abs().max().item() > 0.0
+
+    # Perturb wrist KV by +1000.0 -> max_abs_diff == 0.0 on dropped sample [0]
+    kv_wrist_pert = _clone_kv(kv_cache_raw)
+    with torch.no_grad():
+        for k_t, v_t_kv in kv_wrist_pert:
+            k_t[:, 4:8].add_(1000.0)
+            v_t_kv[:, 4:8].add_(1000.0)
+        v_t_drop_ref = model.velocity_from_suffix(
+            model.run_suffix(
+                obs,
+                x_t,
+                t_tensor,
+                _clone_kv(kv_cache_raw),
+                prefix_mask,
+                suffix_prefix_mask=suffix_prefix_mask,
+            )
+        )
+        v_t_wrist_pert = model.velocity_from_suffix(
+            model.run_suffix(
+                obs,
+                x_t,
+                t_tensor,
+                kv_wrist_pert,
+                prefix_mask,
+                suffix_prefix_mask=suffix_prefix_mask,
+            )
+        )
+        v_t_nodrop = model.velocity_from_suffix(
+            model.run_suffix(obs, x_t, t_tensor, _clone_kv(kv_cache_raw), prefix_mask)
+        )
+    assert (v_t_wrist_pert[0] - v_t_drop_ref[0]).abs().max().item() == 0.0
+    assert (v_t_wrist_pert[1] - v_t_drop_ref[1]).abs().max().item() > 1e-4
+    # Non-dropped sample [1] is bit-identical to wrist_token_drop_prob=0.0
+    assert torch.equal(v_t_drop_ref[1], v_t_nodrop[1])
+
+    # Perturb ext KV -> DOES change dropped sample [0]
+    kv_ext_pert = _clone_kv(kv_cache_raw)
+    with torch.no_grad():
+        for k_t, v_t_kv in kv_ext_pert:
+            k_t[:, 0:4].add_(10.0)
+            v_t_kv[:, 0:4].add_(10.0)
+        v_t_ext_pert = model.velocity_from_suffix(
+            model.run_suffix(
+                obs,
+                x_t,
+                t_tensor,
+                kv_ext_pert,
+                prefix_mask,
+                suffix_prefix_mask=suffix_prefix_mask,
+            )
+        )
+    assert (v_t_ext_pert[0] - v_t_drop_ref[0]).abs().max().item() > 1e-4
+
+    # Perturb lang KV -> DOES change dropped sample [0]
+    kv_lang_pert = _clone_kv(kv_cache_raw)
+    with torch.no_grad():
+        for k_t, v_t_kv in kv_lang_pert:
+            k_t[:, 12:17].add_(10.0)
+            v_t_kv[:, 12:17].add_(10.0)
+        v_t_lang_pert = model.velocity_from_suffix(
+            model.run_suffix(
+                obs,
+                x_t,
+                t_tensor,
+                kv_lang_pert,
+                prefix_mask,
+                suffix_prefix_mask=suffix_prefix_mask,
+            )
+        )
+    assert (v_t_lang_pert[0] - v_t_drop_ref[0]).abs().max().item() > 1e-4
+
+    # Eval mode must never apply WristDrop even when wrist_token_drop_prob=1.0
+    model.car_drop_cfg = CARDropConfig(wrist_token_drop_prob=1.0)
+    actions = torch.randn(2, 4, 8)
+    noise = torch.randn(2, 4, 8)
+    model.eval()
+    with torch.no_grad():
+        loss_eval_p1 = model.compute_loss(
+            obs, actions, train=False, noise=noise, time=t_tensor
+        )
+        model.car_drop_cfg = CARDropConfig(wrist_token_drop_prob=0.0)
+        loss_eval_p0 = model.compute_loss(
+            obs, actions, train=False, noise=noise, time=t_tensor
+        )
+    assert torch.equal(loss_eval_p1, loss_eval_p0)
+
+
+def test_openpi_car_loss_routing_kl_and_gradients(tmp_path):
+    from contextlib import nullcontext
+
+    from rlinf.models.embodiment.openpi.car_drop import (
+        CARDropConfig,
+        extract_prefix_routing_distributions,
+    )
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    image_keys = ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb")
+    model = _build_tiny_pi0_for_cardrop(image_keys=image_keys, num_patches=4)
+    model.freeze_vlm()
+    model.eval()
+
+    # Build a synthetic anchor cache from the reference model (layers 2..3 of 4-layer dummy)
+    obs = _make_tiny_obs(batch_size=4, image_keys=image_keys, prompt_len=6)
+    gen = torch.Generator().manual_seed(7)
+    x_t = torch.randn((4, 4, 8), generator=gen)
+    time_vec = torch.ones((4,), dtype=torch.float32)
+    car_start_layer = 2
+    target_layers = {2, 3}
+
+    with torch.no_grad():
+        prefix_tokens, prefix_mask, layout = model.embed_prefix_with_layout(obs)
+        prefix_attn = model.prepare_attention(prefix_mask)
+        _, kv_cache = model.llm(
+            [prefix_tokens, None],
+            positions=prefix_attn.positions,
+            mask=prefix_attn.mask,
+            return_prefix=False,
+        )
+        ext_mask, wrist_mask, lang_mask = layout.modality_masks(prefix_mask)
+        _, ref_attn_maps = model.run_suffix(
+            obs,
+            x_t,
+            time_vec,
+            kv_cache,
+            prefix_mask,
+            return_prefix_attn_layers=target_layers,
+            return_prefix_attn_only=True,
+        )
+        ref_mod_probs = {}
+        ref_tok_probs = {}
+        for layer_idx in sorted(target_layers):
+            mod_p, tok_p = extract_prefix_routing_distributions(
+                ref_attn_maps[layer_idx], ext_mask, wrist_mask, lang_mask
+            )
+            ref_mod_probs[layer_idx] = mod_p.cpu()
+            ref_tok_probs[layer_idx] = tok_p.cpu()
+
+    cache_path = tmp_path / "car_anchor_cache.pt"
+    torch.save(
+        {
+            "kv_cache": tuple((k.detach().cpu(), v.detach().cpu()) for k, v in kv_cache),
+            "prefix_mask": prefix_mask.cpu(),
+            "ext_mask": ext_mask.cpu(),
+            "wrist_mask": wrist_mask.cpu(),
+            "lang_mask": lang_mask.cpu(),
+            "state": obs.state.cpu(),
+            "x_t": x_t.cpu(),
+            "time": time_vec.cpu(),
+            "ref_mod_probs": ref_mod_probs,
+            "ref_tok_probs": ref_tok_probs,
+        },
+        cache_path,
+    )
+
+    model.car_drop_cfg = CARDropConfig(
+        wrist_token_drop_prob=0.35,
+        car_anchor_cache_path=str(cache_path),
+        car_weight=0.5,
+        car_tok_weight=0.1,
+        car_start_layer=car_start_layer,
+        car_every=4,
+        car_batch_size=2,
+    )
+    model.train()
+
+    # 1. Model == reference -> car_loss == 0.0 within <1e-6
+    loss_eq, metrics_eq = model.compute_car_loss(step=0, device=torch.device("cpu"))
+    assert abs(loss_eq.item()) < 1e-6
+    assert abs(metrics_eq["car_loss"]) < 1e-6
+    share_sum = (
+        metrics_eq["car_wrist_share"]
+        + metrics_eq["car_ext_share"]
+        + metrics_eq["car_lang_share"]
+    )
+    assert abs(share_sum - 1.0) < 1e-5
+
+    # 2. Perturb AE L2..3 q_proj -> car_loss > 0 and exact gradient flow
+    with torch.no_grad():
+        for layer_idx in (2, 3):
+            model.llm.layers[layer_idx].attn.q_proj[1].weight.add_(
+                0.25 * torch.randn_like(model.llm.layers[layer_idx].attn.q_proj[1].weight)
+            )
+    model.zero_grad(set_to_none=True)
+    loss_pert, metrics_pert = model.compute_car_loss(step=4, device=torch.device("cpu"))
+    assert loss_pert.item() > 1e-4
+    assert metrics_pert["car_loss"] > 1e-4
+    loss_pert.backward()
+
+    # Nonzero grads flow into AE L2..3 q_proj
+    for layer_idx in (2, 3):
+        q_grad = model.llm.layers[layer_idx].attn.q_proj[1].weight.grad
+        assert q_grad is not None and q_grad.abs().max().item() > 0.0
+
+    # ZERO grads into frozen VLM (img, embedder, expert-0, final_norms.0)
+    for p in model.img.parameters():
+        assert p.grad is None
+    for p in model.llm.embedder.parameters():
+        assert p.grad is None
+    for blk in model.llm.layers:
+        for sub in (
+            blk.pre_attention_norms[0],
+            blk.pre_ffw_norms[0],
+            blk.mlps[0],
+            blk.attn.q_proj[0],
+            blk.attn.k_proj[0],
+            blk.attn.v_proj[0],
+            blk.attn.o_proj[0],
+        ):
+            if sub is not None:
+                for p in sub.parameters():
+                    assert p.grad is None
+    for p in model.llm.final_norms[0].parameters():
+        assert p.grad is None
+
+    # Last layer MLP / V / O + final_norms.1 + action_out_proj get ZERO grad;
+    # and no weight-rank constraint is active (ae_lowrank disabled).
+    last_blk = model.llm.layers[3]
+    for p in last_blk.mlps[1].parameters():
+        assert p.grad is None
+    for p in last_blk.attn.v_proj[1].parameters():
+        assert p.grad is None
+    for p in last_blk.attn.o_proj[1].parameters():
+        assert p.grad is None
+    for p in model.llm.final_norms[1].parameters():
+        assert p.grad is None
+    for p in model.action_out_proj.parameters():
+        assert p.grad is None
+    assert not model.ae_lowrank_cfg.enabled
+
+    # 3. Verify FSDPVlaSftWorker.after_micro_batches scheduling & gradient accumulation
+    class _NoOpScaler:
+        def scale(self, loss):
+            return loss
+
+    worker = FSDPVlaSftWorker.__new__(FSDPVlaSftWorker)
+    worker.model = model
+    worker.amp_context = nullcontext()
+    worker.grad_scaler = _NoOpScaler()
+    worker.optimizer_steps = 1  # not divisible by car_every=4 -> skip
+    assert worker.after_micro_batches() == {}
+
+    model.zero_grad(set_to_none=True)
+    worker.optimizer_steps = 4  # divisible by car_every=4 -> run CAR
+    car_metrics = worker.after_micro_batches()
+    assert set(car_metrics) >= {
+        "car_loss",
+        "car_wrist_share",
+        "car_ext_share",
+        "car_lang_share",
+    }
+    assert car_metrics["car_loss"] > 1e-4
+    assert model.llm.layers[3].attn.q_proj[1].weight.grad is not None
+    assert model.llm.layers[3].attn.q_proj[1].weight.grad.abs().max().item() > 0.0
+
+
+def test_sft_contract_validation_layers_and_cross_checks(tmp_path: Path):
+    """Verify all 3 layers of validate_sft_contract on valid and broken SFT configs."""
+    import hashlib
+    import json
+    import sys
+
+    sft_dir = Path(__file__).resolve().parents[2] / "examples/sft"
+    if str(sft_dir) not in sys.path:
+        sys.path.insert(0, str(sft_dir))
+
+    import validate_sft_contract as vsc
+
+    def _sha(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Build a minimal synthetic upstream + canonical dataset with COLLECTION_CONFIG.json
+    collect_dir = tmp_path / "pick_sim"
+    ep_dir = collect_dir / "episodes/ep0"
+    ep_dir.mkdir(parents=True)
+    source_npz = ep_dir / "steps.npz"
+    source_npz.write_bytes(b"stub")
+    (collect_dir / "COLLECTION_CONFIG.json").write_text(
+        json.dumps(
+            {
+                "randomization": {
+                    "wrist_rpy_deg": [-12.0, 12.0],
+                    "fovy_scale_range": [0.88, 1.12],
+                }
+            }
+        )
+    )
+
+    upstream_dir = tmp_path / "upstream_canonical"
+    upstream_dir.mkdir()
+    up_train = upstream_dir / "train.jsonl"
+    up_train.write_text(json.dumps({"source_npz": str(source_npz)}) + "\n")
+    up_contract = upstream_dir / "contract.json"
+    up_contract.write_text(json.dumps({"files": {"train.jsonl": _sha(up_train)}}))
+
+    ds_dir = tmp_path / "D17-unit-h8-ee-local"
+    ds_dir.mkdir()
+    (ds_dir / "train.jsonl").symlink_to(up_train)
+    sa_file = ds_dir / "statistics_anchors.json"
+    sa_file.write_text(json.dumps({"anchors": [0, 1]}))
+    sa_sha = _sha(sa_file)
+    up_contract_sha = _sha(up_contract)
+
+    norm_payload = {
+        "action_horizon": 8,
+        "action_dim": 10,
+        "model_adapter": {"action_representation": "ee_local_delta_pose6d"},
+        "source_contract_sha256": up_contract_sha,
+        "statistics_anchors_sha256": sa_sha,
+        "schemas": {
+            "molmobot": {
+                "action": {
+                    "mean": [0.0] * 10,
+                    "std": [1.0] * 10,
+                    "q01": [-1.0] * 10,
+                    "q99": [1.0] * 10,
+                }
+            }
+        },
+    }
+    norm_file = ds_dir / "normalization.json"
+    norm_file.write_text(json.dumps(norm_payload))
+    (ds_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    "normalization.json": _sha(norm_file),
+                    "statistics_anchors.json": sa_sha,
+                }
+            }
+        )
+    )
+
+    model_dir = tmp_path / "pi05_base_stub"
+    model_dir.mkdir()
+
+    # Fake CanonicalQtargetDataset returning clean normalized numeric items
+    class _FakeDataset:
+        def __init__(self, *args, **kwargs):
+            self.episodes = list(range(10))
+            self.ends = [10 * (i + 1) for i in range(10)]
+
+        def numeric_item(self, idx: int):
+            st = np.zeros(8, dtype=np.float32)
+            act = np.zeros((8, 10), dtype=np.float32)
+            mask = np.ones((8, 10), dtype=bool)
+            return None, None, st, act, mask
+
+    base_cfg = vsc.load_hydra_cfg(
+        sft_dir / "config/franka_pickup_sft_pi05_ee_stage1.yaml",
+        overrides=[
+            f"data.train_data_paths={ds_dir}",
+            f"actor.model.model_path={model_dir}",
+            "data.samples_per_epoch=1267623",
+            "runner.logger.log_path=/tmp/unit_sft_log",
+        ],
+    )
+
+    orig_cls = vsc.CanonicalQtargetDataset
+    vsc.CanonicalQtargetDataset = _FakeDataset
+    try:
+        # 1. Valid Stage-1 config passes cleanly & auto-discovers COLLECTION_CONFIG.json
+        rep = vsc.validate_resolved_cfg(base_cfg, sample_episodes=10)
+        assert rep.ok
+        assert rep.cross is not None
+        assert rep.cross.dataset_wrist_rpy_deg == 12.0
+        assert abs(rep.cross.dataset_fovy_dev - 0.12) < 1e-6
+        assert rep.cross.wrist_rand_source.endswith("COLLECTION_CONFIG.json")
+
+        # 2. Broken: wrist_geom_aug=true on 3D randomized dataset -> hard reject
+        bad_aug = vsc.load_hydra_cfg(
+            sft_dir / "config/franka_pickup_sft_pi05_ee_stage1.yaml",
+            overrides=[
+                f"data.train_data_paths={ds_dir}",
+                f"actor.model.model_path={model_dir}",
+                "data.samples_per_epoch=1267623",
+                "runner.logger.log_path=/tmp/unit_sft_log",
+                "data.official.wrist_geom_aug=true",
+            ],
+        )
+        with pytest.raises(vsc.SftContractValidationError, match="Double wrist distortion"):
+            vsc.validate_resolved_cfg(bad_aug, sample_episodes=10)
+
+        # 3. Broken: mismatched action_dim & qtarget_manifest_dir
+        bad_dim = vsc.load_hydra_cfg(
+            sft_dir / "config/franka_pickup_sft_pi05_ee_stage1.yaml",
+            overrides=[
+                f"data.train_data_paths={ds_dir}",
+                f"actor.model.model_path={model_dir}",
+                f"actor.model.openpi.qtarget_manifest_dir={tmp_path}",
+                "actor.model.action_dim=8",
+                "data.samples_per_epoch=1267623",
+                "runner.logger.log_path=/tmp/unit_sft_log",
+            ],
+        )
+        rep_dim = vsc.validate_sft_contract(bad_dim, sample_episodes=10)
+        assert not rep_dim.ok
+        assert any("action_dim=8" in e for e in rep_dim.errors)
+        assert any("qtarget_manifest_dir" in e for e in rep_dim.errors)
+
+        # 4. Broken Layer 2: ignore_frozen_submodules=true with no frozen params, bad LR/warmup/batch/divisibility
+        bad_train = vsc.load_hydra_cfg(
+            sft_dir / "config/franka_pickup_sft_pi05_ee_stage1.yaml",
+            overrides=[
+                f"data.train_data_paths={ds_dir}",
+                f"actor.model.model_path={model_dir}",
+                "data.samples_per_epoch=1267623",
+                "runner.logger.log_path=/tmp/unit_sft_log",
+                "+actor.fsdp_config.ignore_frozen_submodules=true",
+                "actor.optim.lr=1.0e-6",
+                "actor.optim.min_lr=5.0e-6",
+                "actor.optim.lr_warmup_steps=3300",
+                "actor.global_batch_size=380",
+                "actor.model.openpi.ae_lowrank_every=20",
+                "runner.save_interval=1650",
+            ],
+        )
+        rep_tr = vsc.validate_sft_contract(bad_train, sample_episodes=10)
+        assert not rep_tr.ok
+        assert any("ignore_frozen_submodules=true" in e for e in rep_tr.errors)
+        assert any("min_lr" in e for e in rep_tr.errors)
+        assert any("lr_warmup_steps" in e for e in rep_tr.errors)
+        assert any("global_batch_size=380" in e for e in rep_tr.errors)
+        assert any("Off-manifold saves" in e for e in rep_tr.errors)
+
+        # 5. Valid Stage-2 with ignore_frozen_submodules=true + matching canonical_qtarget.json
+        s2_ckpt = tmp_path / "stage2_init"
+        (s2_ckpt / "actor/upstream_assets").mkdir(parents=True)
+        (s2_ckpt / "actor/upstream_assets/canonical_qtarget.json").write_text(
+            json.dumps({"normalization": norm_payload})
+        )
+        valid_s2 = vsc.load_hydra_cfg(
+            sft_dir / "config/franka_pickup_sft_pi05_ee_stage2_ae_lowrank.yaml",
+            overrides=[
+                f"data.train_data_paths={ds_dir}",
+                f"actor.model.model_path={s2_ckpt}",
+                "data.samples_per_epoch=1267623",
+                "runner.logger.log_path=/tmp/unit_sft_log",
+                "actor.model.openpi.ae_lowrank_every=0",
+                "actor.model.openpi.ae_lowrank_base_ckpt=null",
+                "+actor.fsdp_config.ignore_frozen_submodules=true",
+                "actor.optim.lr=5.0e-6",
+                "runner.max_steps=1650",
+                "actor.optim.total_training_steps=1650",
+                "runner.save_interval=660",
+                "+runner.save_at_steps=[1650]",
+            ],
+        )
+        assert vsc.validate_resolved_cfg(valid_s2, sample_episodes=10).ok
+
+        # 6. Broken Stage-2: checkpoint canonical_qtarget.json has transplanted D13 anchors SHA
+        bad_norm = dict(norm_payload)
+        bad_norm["statistics_anchors_sha256"] = "deadbeef" * 8
+        (s2_ckpt / "actor/upstream_assets/canonical_qtarget.json").write_text(
+            json.dumps({"normalization": bad_norm})
+        )
+        with pytest.raises(
+            vsc.SftContractValidationError, match="canonical_qtarget.json"
+        ):
+            vsc.validate_resolved_cfg(valid_s2, sample_episodes=10)
+
+        # 7. Broken Layer 1: transplanted normalization.json (D13-style anchors/source mismatch)
+        norm_file.write_text(json.dumps(bad_norm))
+        (ds_dir / "contract.json").write_text(
+            json.dumps(
+                {
+                    "files": {
+                        "normalization.json": _sha(norm_file),
+                        "statistics_anchors.json": sa_sha,
+                    }
+                }
+            )
+        )
+        with pytest.raises(
+            vsc.SftContractValidationError, match="statistics_anchors_sha256"
+        ):
+            vsc.validate_resolved_cfg(base_cfg, sample_episodes=10)
+    finally:
+        vsc.CanonicalQtargetDataset = orig_cls
+

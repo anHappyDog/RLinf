@@ -14,10 +14,18 @@
 
 import json
 import logging
+import sys
+from pathlib import Path
 
 import hydra
 import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
+
+_SFT_DIR = Path(__file__).resolve().parent
+if str(_SFT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SFT_DIR))
+
+from validate_sft_contract import validate_resolved_cfg
 
 from rlinf.config import validate_cfg
 from rlinf.runners.sft_runner import SFTRunner
@@ -32,6 +40,8 @@ mp.set_start_method("spawn", force=True)
     version_base="1.1", config_path="config", config_name="maniskill_ppo_openvlaoft"
 )
 def main(cfg) -> None:
+    contract_report = validate_resolved_cfg(cfg)
+    logging.info("\n%s", contract_report.format_summary())
     cfg = validate_cfg(cfg)
     logging.info(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
 

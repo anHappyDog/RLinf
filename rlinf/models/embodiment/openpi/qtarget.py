@@ -41,8 +41,12 @@ def load_qtarget_assets(model_path: Path, manifest_dir: str | None) -> dict | No
         from rlinf.data.datasets.openpi_official.qtarget import qtarget_assets
 
         requested = qtarget_assets(manifest_dir)
-        if assets is not None and requested != assets:
+        if assets is not None and {
+            k: v for k, v in requested.items() if k != "image_crop_mode"
+        } != {k: v for k, v in assets.items() if k != "image_crop_mode"}:
             raise ValueError("Checkpoint and requested canonical qtarget assets differ")
+        if assets is not None and "image_crop_mode" in assets:
+            requested["image_crop_mode"] = assets["image_crop_mode"]
         assets = requested
     return assets
 
@@ -241,16 +245,25 @@ class CanonicalQtargetPi0(Pi0):
     ) -> list[dict]:
         from rlinf.data.datasets.openpi_official.image import preprocess_molmo_image
 
+        crop_mode = str(self.qtarget_assets.get("image_crop_mode", "default"))
         aux_list = [None] * len(tasks) if auxiliary is None else auxiliary
         observations = []
         for state, exterior, wrist_image, aux_image, task in zip(
             states, primary, wrist, aux_list, tasks, strict=True
         ):
-            images = {"base_0_rgb": preprocess_molmo_image(exterior)}
+            images = {
+                "base_0_rgb": preprocess_molmo_image(
+                    exterior, slot="base_0_rgb", crop_mode=crop_mode
+                )
+            }
             if self.use_wrist_image:
-                images["left_wrist_0_rgb"] = preprocess_molmo_image(wrist_image)
+                images["left_wrist_0_rgb"] = preprocess_molmo_image(
+                    wrist_image, slot="left_wrist_0_rgb", crop_mode=crop_mode
+                )
             if aux_image is not None:
-                images["base_1_rgb"] = preprocess_molmo_image(aux_image)
+                images["base_1_rgb"] = preprocess_molmo_image(
+                    aux_image, slot="base_1_rgb", crop_mode=crop_mode
+                )
             observations.append(
                 {
                     "state": state,

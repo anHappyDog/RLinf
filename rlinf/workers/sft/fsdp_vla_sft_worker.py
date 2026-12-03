@@ -196,6 +196,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         self._data_transform_migrations = []
         self._short_profiler = None
         self._short_profile_steps = 0
+        self._ae_lowrank_last_projected_step = -1
 
     def _dataset_loss_components(self):
         if self.cfg.data.official.get("recipe") == "canonical_qtarget":
@@ -263,10 +264,104 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     metrics[f"{tag}/mask_elements"] = elements
         return metrics
 
+    def _check_ae_lowrank_optimizer_compat(self) -> None:
+        from rlinf.hybrid_engines.fsdp.optim import FP32MasterAdamW
+
+        optimizer = getattr(self, "optimizer", None)
+        if isinstance(optimizer, FP32MasterAdamW):
+            raise NotImplementedError(
+                "ae_lowrank_every > 0 is incompatible with FP32MasterAdamW "
+                "(use_fp32_master_params=true) because apply_ae_lowrank mutates "
+                "model parameters directly without syncing fp32_master_param. "
+                "Set actor.optim.use_fp32_master_params=false (with fp32 params)."
+            )
+
+    def _log_ae_lowrank_metrics(
+        self, step: int, ae_metrics: dict[str, float], *, prefix: str = ""
+    ) -> None:
+        if self._rank != 0 or not ae_metrics:
+            return
+        parts = [
+            f"{prefix}[AE LowRank step={step}]",
+            f"wall={ae_metrics['ae_proj/wall_s']:.3f}s",
+            f"layers={int(ae_metrics['ae_proj/layers'])}",
+        ]
+        for key, label in (
+            ("ae_proj/rel_drift_base_l0_9", "rel_drift_base_l0_9"),
+            ("ae_proj/rel_drift_base_l10_17", "rel_drift_base_l10_17"),
+            ("ae_proj/rel_drift_init_l10_17", "rel_drift_init_l10_17"),
+        ):
+            if key in ae_metrics:
+                parts.append(f"{label}={ae_metrics[key]:.6f}")
+        self.log_info(" ".join(parts))
+
+    def _maybe_snapshot_ae_lowrank_init(self) -> None:
+        base_model = getattr(self.model, "module", self.model)
+        ae_cfg = getattr(base_model, "ae_lowrank_cfg", None)
+        if (
+            ae_cfg is not None
+            and ae_cfg.ae_lowrank_every > 0
+            and hasattr(base_model, "has_ae_lowrank_init")
+            and not base_model.has_ae_lowrank_init()
+        ):
+            self._check_ae_lowrank_optimizer_compat()
+            base_model.snapshot_ae_lowrank_init(self.device, root_fsdp=self.model)
+            if self._rank == 0:
+                self.log_info(
+                    f"[AE LowRank] Snapshotted W_init (rank={ae_cfg.ae_lowrank_rank}, "
+                    f"shrink={ae_cfg.ae_prox_shrink}, every={ae_cfg.ae_lowrank_every}, "
+                    f"start_layer={ae_cfg.ae_lowrank_start_layer}, "
+                    f"base={ae_cfg.ae_lowrank_base_ckpt})"
+                )
+
+    def _maybe_apply_ae_lowrank(
+        self, metrics: dict[str, Any] | None = None, *, force: bool = False
+    ) -> dict[str, float]:
+        base_model = getattr(self.model, "module", self.model)
+        ae_cfg = getattr(base_model, "ae_lowrank_cfg", None)
+        if ae_cfg is None or ae_cfg.ae_lowrank_every <= 0:
+            return {}
+        self._check_ae_lowrank_optimizer_compat()
+        last_projected = getattr(self, "_ae_lowrank_last_projected_step", -1)
+        should_apply = False
+        if force:
+            should_apply = (
+                self.optimizer_steps > 0 and last_projected != self.optimizer_steps
+            )
+        elif (
+            self.optimizer_steps > 0
+            and self.optimizer_steps % ae_cfg.ae_lowrank_every == 0
+        ):
+            should_apply = True
+        if not should_apply:
+            return {}
+        if force and self._rank == 0:
+            self.log_warning(
+                f"[AE LowRank] Checkpoint save at optimizer_steps={self.optimizer_steps} "
+                f"is off-manifold (last_projected={last_projected}, "
+                f"ae_lowrank_every={ae_cfg.ae_lowrank_every}); projecting before save."
+            )
+        ae_metrics = base_model.apply_ae_lowrank(
+            self.device, step=self.optimizer_steps, root_fsdp=self.model
+        )
+        self._ae_lowrank_last_projected_step = self.optimizer_steps
+        if ae_metrics:
+            if metrics is not None:
+                metrics.update(ae_metrics)
+            self._log_ae_lowrank_metrics(
+                self.optimizer_steps,
+                ae_metrics,
+                prefix="(pre-save) " if force else "",
+            )
+        return ae_metrics
+
     def run_training(self):
+        self._maybe_snapshot_ae_lowrank_init()
         official = self.cfg.data.get("type") == "official_mixture"
         if not official:
-            return self._run_training()
+            metrics = self._run_training()
+            self._maybe_apply_ae_lowrank(metrics)
+            return metrics
         schemas = self.data_loader.dataset.schemas
         self._dataset_loss_totals = torch.zeros(
             (len(schemas), len(self._dataset_loss_components()), 3),
@@ -278,6 +373,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             metrics.update(
                 self._reduce_dataset_loss(self._dataset_loss_totals, schemas)
             )
+            self._maybe_apply_ae_lowrank(metrics)
             return metrics
         finally:
             del self._dataset_loss_totals
@@ -499,7 +595,27 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     step_metrics[key] = value
         return loss, step_metrics
 
+    def after_micro_batches(self) -> dict[str, Any]:
+        """Run the periodic CAR anchor forward/backward once per scheduled step."""
+        base_model = getattr(self.model, "module", self.model)
+        car_cfg = getattr(base_model, "car_drop_cfg", None)
+        if (
+            car_cfg is None
+            or not car_cfg.car_enabled
+            or (self.optimizer_steps % car_cfg.car_every != 0)
+        ):
+            return {}
+        with self.amp_context:
+            car_loss, car_metrics = self.model(
+                forward_type=ForwardType.SFT,
+                car_only=True,
+                car_step=self.optimizer_steps,
+            )
+        self.grad_scaler.scale(car_loss).backward()
+        return car_metrics
+
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        self._maybe_apply_ae_lowrank(force=True)
         super().save_checkpoint(save_path, step)
 
         if self.cfg.data.get("type") == "official_mixture":
@@ -548,7 +664,11 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     )
 
                     save_qtarget_assets(
-                        self.data_loader.dataset.root, root / "upstream_assets"
+                        self.data_loader.dataset.root,
+                        root / "upstream_assets",
+                        image_crop_mode=getattr(
+                            self.data_loader.dataset, "image_crop_mode", "default"
+                        ),
                     )
                 if self.cfg.data.official.get("recipe") == "realized_trajectory":
                     from rlinf.models.embodiment.openpi_official.trajectory import (

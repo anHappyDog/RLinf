@@ -70,11 +70,14 @@ def pad_qtarget_actions(actions, loss_mask, model_action_dim, loss_contract=None
     loss_mask = np.pad(loss_mask, ((0, 0), (0, padding)))
     if loss_contract is not None:
         if loss_contract != OFFICIAL_FULL32_LOSS_CONTRACT or model_action_dim != 32:
-            raise ValueError("Expected the official_full32 loss contract and action_dim32")
+            raise ValueError(
+                "Expected the official_full32 loss contract and action_dim32"
+            )
         if padding != 24:
             raise ValueError("Official full32 requires eight physical targets")
         loss_mask[:, -padding:] = time_valid[:, None]
     return actions, loss_mask
+
 
 RECIPE = {
     "name": "canonical_qtarget",
@@ -139,6 +142,8 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         auxiliary_view_seed: int = 0,
         external_slot_swap_prob: float = 0.0,
         wrist_geom_aug: bool = False,
+        wrist_geom_aug_scale: float = 1.0,
+        image_crop_mode: str = "default",
         sim2real_photometric_aug: bool = False,
         external_bg_aug: bool = False,
         state_qpos_dropout_prob: float = 0.0,
@@ -163,10 +168,20 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             raise ValueError("Expected state_qpos_dropout_prob in [0, 1]")
         if state_qpos_noise_std < 0.0:
             raise ValueError("Expected state_qpos_noise_std >= 0")
+        if wrist_geom_aug_scale < 0.0:
+            raise ValueError("Expected wrist_geom_aug_scale >= 0")
+        from .image import VALID_IMAGE_CROP_MODES
+
+        if image_crop_mode not in VALID_IMAGE_CROP_MODES:
+            raise ValueError(
+                f"Expected image_crop_mode in {VALID_IMAGE_CROP_MODES}, got {image_crop_mode!r}"
+            )
         self.auxiliary_view_keep_prob = auxiliary_view_keep_prob
         self.auxiliary_view_seed = auxiliary_view_seed
         self.external_slot_swap_prob = float(external_slot_swap_prob)
         self.wrist_geom_aug = bool(wrist_geom_aug)
+        self.wrist_geom_aug_scale = float(wrist_geom_aug_scale)
+        self.image_crop_mode = str(image_crop_mode)
         self.sim2real_photometric_aug = bool(sim2real_photometric_aug)
         self.external_bg_aug = bool(external_bg_aug)
         self.state_qpos_dropout_prob = float(state_qpos_dropout_prob)
@@ -189,6 +204,10 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                 f":bg={self.external_bg_aug}:drop={self.state_qpos_dropout_prob}"
                 f":noise={self.state_qpos_noise_std}"
             )
+            if self.wrist_geom_aug_scale != 1.0:
+                self.manifest_fingerprint += f":wrist_scale={self.wrist_geom_aug_scale}"
+        if self.image_crop_mode != "default":
+            self.manifest_fingerprint += f":crop={self.image_crop_mode}"
         self.action_width = width
         self.time_grid = self.assets["normalization"].get("time_grid")
         self.camera_index_dir = (
@@ -221,7 +240,9 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         if self.zero_loss_schemas:
             unknown = self.zero_loss_schemas - self.schemas.keys()
             if unknown:
-                raise ValueError(f"Unknown canonical qtarget loss schemas: {sorted(unknown)}")
+                raise ValueError(
+                    f"Unknown canonical qtarget loss schemas: {sorted(unknown)}"
+                )
             self.manifest_fingerprint += ":zero_loss=" + ",".join(
                 sorted(self.zero_loss_schemas)
             )
@@ -363,19 +384,21 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         ):
             return state
         out = state.copy()
-        if self.state_qpos_dropout_prob > 0.0 and rng.random() < self.state_qpos_dropout_prob:
+        if (
+            self.state_qpos_dropout_prob > 0.0
+            and rng.random() < self.state_qpos_dropout_prob
+        ):
             out[:7] = 0.0
         elif self.state_qpos_noise_std > 0.0:
             out[:7] = np.clip(
-                out[:7] + rng.normal(0.0, self.state_qpos_noise_std, size=7).astype(np.float32),
+                out[:7]
+                + rng.normal(0.0, self.state_qpos_noise_std, size=7).astype(np.float32),
                 -1.5,
                 1.5,
             )
         return out
 
-    def __getitem__(
-        self, index: int | tuple[int, int] | tuple[int, None, int]
-    ) -> dict:
+    def __getitem__(self, index: int | tuple[int, int] | tuple[int, None, int]) -> dict:
         from openpi import transforms
         from openpi.training.config import ModelTransformFactory
 
@@ -474,15 +497,16 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             if self._target_aux_labels is None:
                 with np.load(self.target_aux_labels_path) as archive:
                     self._target_aux_labels = dict(archive.items())
-            sample["target_aux_label"] = self._target_aux_labels[row["catalog_id"]][frame]
+            sample["target_aux_label"] = self._target_aux_labels[row["catalog_id"]][
+                frame
+            ]
         if self.tcp_path_mask_path is not None:
             if self._tcp_path_masks is None:
                 with np.load(self.tcp_path_mask_path, allow_pickle=False) as archive:
                     self._tcp_path_masks = dict(archive.items())
-            sample["tcp_path_mask"] = (
-                self._tcp_path_masks[row["catalog_id"]][frame]
-                & loss_mask[:, :7].all(axis=-1)
-            )
+            sample["tcp_path_mask"] = self._tcp_path_masks[row["catalog_id"]][
+                frame
+            ] & loss_mask[:, :7].all(axis=-1)
         return sample
 
     def read_images(
@@ -552,9 +576,7 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         images, features = {}, {}
         heatmap = None
         has_image_aug = self.split == "train" and (
-            self.wrist_geom_aug
-            or self.sim2real_photometric_aug
-            or self.external_bg_aug
+            self.wrist_geom_aug or self.sim2real_photometric_aug or self.external_bg_aug
         )
         effective_aug_rng = aug_rng if aug_rng is not None else np.random.default_rng()
         for slot, video in selected.items():
@@ -590,13 +612,23 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                         slot=_slot,
                         rng=effective_aug_rng,
                         wrist_geom_aug=self.wrist_geom_aug,
+                        wrist_geom_aug_scale=self.wrist_geom_aug_scale,
                         photometric_aug=self.sim2real_photometric_aug,
                         external_bg_aug=self.external_bg_aug,
                     )
 
-                images[slot] = preprocess_molmo_image(pixels, post_crop_fn=apply_aug)
+                images[slot] = preprocess_molmo_image(
+                    pixels,
+                    post_crop_fn=apply_aug,
+                    slot=slot,
+                    crop_mode=self.image_crop_mode,
+                )
             else:
-                images[slot] = preprocess_molmo_image(pixels)
+                images[slot] = preprocess_molmo_image(
+                    pixels,
+                    slot=slot,
+                    crop_mode=self.image_crop_mode,
+                )
             features[slot] = feature
         return images, features, heatmap
 
@@ -635,11 +667,20 @@ def qtarget_assets(manifest_dir: str | Path) -> dict:
         )
     loss_contract = metadata.get("loss_contract")
     if loss_contract is not None:
-        if loss_contract != OFFICIAL_FULL32_LOSS_CONTRACT or representation != "absolute":
-            raise ValueError("Official full32 requires absolute action8 and matching loss contract")
+        if (
+            loss_contract != OFFICIAL_FULL32_LOSS_CONTRACT
+            or representation != "absolute"
+        ):
+            raise ValueError(
+                "Official full32 requires absolute action8 and matching loss contract"
+            )
         adapter = metadata["model_adapter"]
-        if adapter.get("loss_reduction") != "full_action_mean" or adapter.get("common_arm_mask", False):
-            raise ValueError("Official full32 requires full_action_mean without grouped physical masking")
+        if adapter.get("loss_reduction") != "full_action_mean" or adapter.get(
+            "common_arm_mask", False
+        ):
+            raise ValueError(
+                "Official full32 requires full_action_mean without grouped physical masking"
+            )
     sampler_contract = (
         dict(OFFICIAL_FULL32_SAMPLER_CONTRACT)
         if loss_contract is not None
@@ -662,14 +703,18 @@ def qtarget_assets(manifest_dir: str | Path) -> dict:
 
 
 def save_qtarget_assets(
-    manifest_dir: str | Path, output_assets_dir: str | Path
+    manifest_dir: str | Path,
+    output_assets_dir: str | Path,
+    *,
+    image_crop_mode: str = "default",
 ) -> None:
     """Export canonical units, source routes and statistics with the model."""
     root = Path(output_assets_dir)
     root.mkdir(parents=True, exist_ok=True)
-    (root / "canonical_qtarget.json").write_text(
-        json.dumps(qtarget_assets(manifest_dir), indent=2) + "\n"
-    )
+    assets = qtarget_assets(manifest_dir)
+    if image_crop_mode != "default":
+        assets["image_crop_mode"] = image_crop_mode
+    (root / "canonical_qtarget.json").write_text(json.dumps(assets, indent=2) + "\n")
 
 
 class QtargetInputTransform:
