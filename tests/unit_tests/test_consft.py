@@ -284,3 +284,38 @@ def test_openpi_get_model_wires_consft_tau_into_pi0_config(monkeypatch, tmp_path
         openpi_pkg.get_model(cfg)
         assert len(captured) == 1
         assert captured[0].consft_tau == expected_tau
+
+    # Bool consft_tau in YAML must fail loudly rather than coercing to 1.0.
+    bad_cfg = OmegaConf.create(
+        {
+            "model_path": str(tmp_path),
+            "precision": "fp32",
+            "pi05": True,
+            "action_dim": 7,
+            "num_action_chunks": 50,
+            "num_steps": 10,
+            "openpi": {
+                "task": "sft",
+                "model_action_dim": 32,
+                "paligemma_variant": "gemma_2b",
+                "action_expert_variant": "gemma_300m",
+                "action_horizon": 50,
+                "torch_compile": False,
+                "consft_tau": True,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="consft_tau"):
+        openpi_pkg.get_model(bad_cfg)
+
+
+def test_consft_disabled_when_train_false():
+    model = _make_stub_pi0(consft_tau=0.5)
+    per_elem = torch.tensor(
+        [[[0.1, 0.2], [0.3, 0.4]], [[1.0, 2.0], [3.0, 4.0]]],
+        dtype=torch.float32,
+    )
+    eval_loss = model._reduce_sft_loss(per_elem, False, None, train=False)
+    train_loss = model._reduce_sft_loss(per_elem, False, None, train=True)
+    assert torch.equal(eval_loss, per_elem.mean())
+    assert train_loss < eval_loss

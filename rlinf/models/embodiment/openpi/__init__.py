@@ -137,6 +137,8 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     consft_tau = model_cfg.get("consft_tau", 0.0)
     if consft_tau is None:
         consft_tau = 0.0
+    if isinstance(consft_tau, bool):
+        raise ValueError(f"consft_tau must be a finite number >= 0.0, got bool {consft_tau!r}")
     pi0_kwargs["consft_tau"] = float(consft_tau)
 
     pi0_config = Pi0Config(**pi0_kwargs)

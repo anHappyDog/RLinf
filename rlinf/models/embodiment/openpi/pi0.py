@@ -1110,15 +1110,17 @@ class Pi0(model.BaseModel):
         per_element_loss: torch.Tensor,
         use_action_chunk_loss: bool,
         action_loss_mask: torch.Tensor | None = None,
+        *,
+        train: bool = True,
     ) -> torch.Tensor:
         """Reduce flow-matching MSE, giving masked samples equal weight.
 
         ``per_element_loss`` is ``[B, action_horizon, action_dim]``. DAgger
         matches the old OpenPI wrapper by dropping padded action dims and
         unexecuted horizon steps before the mean. An optional mask selects
-        supervised elements within each sample. When ``consft_tau > 0.0``,
-        applies ConSFT (arXiv:2605.08879) sample reweighting
-        ``mean_i(stop_grad(exp(-L_i / tau)) * L_i)``.
+        supervised elements within each sample. When ``train=True`` and
+        ``consft_tau > 0.0``, applies ConSFT (arXiv:2605.08879) sample
+        reweighting ``mean_i(stop_grad(exp(-L_i / tau)) * L_i)``.
         """
         if action_loss_mask is not None:
             action_loss_mask = torch.as_tensor(
@@ -1145,7 +1147,7 @@ class Pi0(model.BaseModel):
             if action_loss_mask is not None:
                 action_loss_mask = action_loss_mask[:, :horizon, :env_dim]
 
-        consft_tau = self._get_consft_tau()
+        consft_tau = self._get_consft_tau() if train else 0.0
         if action_loss_mask is not None:
             valid_counts = action_loss_mask.sum(dim=(1, 2))
             if torch.any(valid_counts == 0):
@@ -1259,7 +1261,10 @@ class Pi0(model.BaseModel):
                 observation, actions, train=train, **sample_kwargs
             )
             loss = self._reduce_sft_loss(
-                per_element_loss, use_action_chunk_loss, action_loss_mask
+                per_element_loss,
+                use_action_chunk_loss,
+                action_loss_mask,
+                train=train,
             )
             if not return_loss_statistics:
                 return loss
@@ -1301,7 +1306,10 @@ class Pi0(model.BaseModel):
             self._sft_forward_with_rlt_prefix(observation, actions, train=train)
         )
         vla_loss = self._reduce_sft_loss(
-            per_element_loss, use_action_chunk_loss, action_loss_mask
+            per_element_loss,
+            use_action_chunk_loss,
+            action_loss_mask,
+            train=train,
         )
         rlt_loss, _ = self._rlt_forward(prefix_output, prefix_mask)
         output = {
