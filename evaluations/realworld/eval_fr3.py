@@ -1208,6 +1208,7 @@ def _run_offline_backend_bench(
     if str(repo_dir) not in sys.path:
         sys.path.insert(0, str(repo_dir))
     os.environ["REPO_PATH"] = str(repo_dir)
+    os.environ["EMBODIED_PATH"] = str(repo_dir / "examples/embodiment")
 
     from rlinf.models.embodiment.openpi import get_model
 
