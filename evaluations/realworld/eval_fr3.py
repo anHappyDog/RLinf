@@ -30,8 +30,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_PROMPT = "Pick up the green cube."
-DEFAULT_MAX_STEPS_PICK = 296
-DEFAULT_MAX_STEPS_MULTISTAGE = 480
+DEFAULT_MAX_STEPS = 296
 NVME_CACHE_ROOT = Path("/var/tmp/fr3_models_nvme")
 CAM_SETUP = {
     2: "right_green_cube",
@@ -46,32 +45,13 @@ _KEY_FAILURE_RE = re.compile(r"Key 'b': failure\.")
 _HOMED_IDLE_RE = re.compile(r"Arms homed and idle\.")
 _EVAL_TABLE_RE = re.compile(r"\bnum_trajectories=\d+\b")
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_MULTISTAGE_PROMPT_RE = re.compile(
-    r"\b(?:into|onto|plate|stack|place|put)\b", re.IGNORECASE
-)
-_MULTISTAGE_MODEL_RE = re.compile(
-    r"(?:^|[_\-/])(?:pnp|stack(?:ing)?)(?:$|[_\-/])", re.IGNORECASE
-)
 
 
-def resolve_max_steps(
-    requested: int | None, prompt: str, model_name: str, chunk: int
-) -> tuple[int, str]:
-    """Resolve episode max_steps aligned to a complete action chunk."""
-    if requested is not None:
-        if requested < chunk:
-            raise ValueError(f"--max-steps ({requested}) must be >= --chunk ({chunk})")
-        aligned = (requested // chunk) * chunk
-        source = "cli" if aligned == requested else f"cli_aligned_from_{requested}"
-        return aligned, source
-
-    is_multistage = bool(
-        _MULTISTAGE_PROMPT_RE.search(prompt) or _MULTISTAGE_MODEL_RE.search(model_name)
-    )
-    base = DEFAULT_MAX_STEPS_MULTISTAGE if is_multistage else DEFAULT_MAX_STEPS_PICK
-    source = "auto_multistage" if is_multistage else "default_pick"
-    aligned = (base // chunk) * chunk
-    return aligned, source
+def align_max_steps(max_steps: int, chunk: int) -> int:
+    """Align max_steps down to a complete action chunk."""
+    if max_steps < chunk:
+        raise ValueError(f"--max-steps ({max_steps}) must be >= --chunk ({chunk})")
+    return (max_steps // chunk) * chunk
 
 
 def resolve_paths(eval_root_override: Path | None = None) -> dict[str, Path]:
@@ -790,9 +770,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
                 else write_live_prompt(paths["prompt_file"], DEFAULT_PROMPT)
             )
 
-    max_steps, max_steps_source = resolve_max_steps(
-        args.max_steps, prompt_text, model_dir.name, args.chunk
-    )
+    max_steps = align_max_steps(args.max_steps, args.chunk)
 
     now = dt.datetime.now()
     date_str = now.strftime("%Y-%m-%d")
@@ -847,7 +825,6 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
             "trials": args.trials,
             "action_chunk": args.chunk,
             "max_steps": max_steps,
-            "max_steps_source": max_steps_source,
             "note": args.note,
             "RLINF_LOG_DIR": env["RLINF_LOG_DIR"],
             "PYTHONPATH": env["PYTHONPATH"],
@@ -884,7 +861,6 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
         "planned_trials": args.trials,
         "action_chunk": args.chunk,
         "max_steps": max_steps,
-        "max_steps_source": max_steps_source,
         "save_video": not args.no_video,
         "note": args.note,
         "git_commit": git_commit,
@@ -900,7 +876,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
     print(
         f"[eval_fr3] Starting {run_id}\n"
         f"  model : {model_short} ({model_dir.name})" + (" [NVMe cache HIT]" if using_nvme else " [HDD]") + "\n"
-        f"  cams  : {args.cams}cam ({fr3_setup}) | trials: {args.trials} | max_steps: {max_steps} ({max_steps_source}, chunk={args.chunk})\n"
+        f"  cams  : {args.cams}cam ({fr3_setup}) | trials: {args.trials} | max_steps: {max_steps} (chunk={args.chunk})\n"
         f"  prompt: {prompt_text}  (hot file: {paths['prompt_file']})\n"
         f"  dir   : {run_dir}",
         flush=True,
@@ -1199,8 +1175,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--max-steps",
         type=int,
-        default=None,
-        help="Max episode steps per trial (default: 480 for PnP/Stacking, 296 for Pick; aligned down to --chunk multiple)",
+        default=DEFAULT_MAX_STEPS,
+        help=f"Max episode steps per trial (default: {DEFAULT_MAX_STEPS}; aligned down to --chunk multiple)",
     )
     p_run.add_argument("--note", default="", help="Optional test condition note")
     p_run.add_argument("--no-video", action="store_true", help="Disable video recording")
