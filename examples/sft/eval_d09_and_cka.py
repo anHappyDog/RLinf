@@ -32,20 +32,34 @@ DEFAULT_FA2_DIR = DEFAULT_BASE_DIR / "experiments/pi05_action_space_20261115/fa2
 DEFAULT_D09_PANEL = DEFAULT_BASE_DIR / "results/pickup_fr3_multiscene_4000_20261125/EVAL_PANEL.json"
 DEFAULT_BASE_CKPT = DEFAULT_BASE_DIR / "models/pi05_base_official_h16"
 DEFAULT_I_EP1_CKPT = (
-    DEFAULT_BASE_DIR
-    / "pickup/runs/d09_ablation_20261126/sft/I_d13_20k_pi05base_sft/"
-    "pickup_d13_20k_I_pi05base_sim2real/checkpoints/global_step_3509"
+    DEFAULT_BASE_DIR / "pickup/exports/pi05_fr3_pickup_I_ep1_20261129/checkpoint"
 )
 DEFAULT_PROBE_JSON = DEFAULT_BASE_DIR / "pickup/evaluations/real_frame_probe_v2/PROBE_V2_FRAMES.json"
-DEFAULT_REF_ASSETS = (
-    DEFAULT_BASE_DIR / "pickup/runs/d14_sharp_align_20k/eval_invfreeze_43774/assets/ref_canonical_qtarget.json"
-)
+DEFAULT_REF_ASSETS = DEFAULT_I_EP1_CKPT / "actor/upstream_assets/canonical_qtarget.json"
 CANDIDATE_RLINF_REPOS = (
     Path(__file__).resolve().parents[2],
     DEFAULT_BASE_DIR / "pickup/rlinf",
-    DEFAULT_BASE_DIR / "pickup/runs/d14_sharp_align_20k/rlinf_gma_v3_1",
 )
 CF_TARGET_GROUPS = ("multi_pink_cube", "cup_and_soda_can", "ep2_foam_overdepth_trap")
+QTARGET_ASSET_SUBDIRS = ("actor/upstream_assets", "assets", "upstream_assets")
+
+
+def build_cf_prompt(group: str, orig_prompt: str) -> str:
+    """Return a guaranteed-different counterfactual prompt for a probe frame."""
+    orig_norm = orig_prompt.strip().lower()
+    if group == "cup_and_soda_can":
+        cf = (
+            "Pick up the cup."
+            if orig_norm == "pick up the soda can."
+            else "Pick up the soda can."
+        )
+    else:
+        cf = "Pick up the green cube."
+    if cf.strip().lower() == orig_norm:
+        raise ValueError(
+            f"Counterfactual prompt matches original prompt for group={group!r}: {orig_prompt!r}"
+        )
+    return cf
 
 
 @dataclass(frozen=True)
@@ -278,9 +292,10 @@ def _resolve_ref_assets_path(explicit: Path | None, ckpts: list[CkptSpec]) -> Pa
     if DEFAULT_REF_ASSETS.is_file():
         return DEFAULT_REF_ASSETS
     for spec in ckpts:
-        cand = spec.path / "actor/upstream_assets/canonical_qtarget.json"
-        if cand.is_file():
-            return cand
+        for subdir in QTARGET_ASSET_SUBDIRS:
+            cand = spec.path / subdir / "canonical_qtarget.json"
+            if cand.is_file():
+                return cand
     raise FileNotFoundError(
         f"Cannot resolve canonical_qtarget.json for pi05_base; pass --ref-assets explicitly (checked {DEFAULT_REF_ASSETS})."
     )
@@ -416,25 +431,47 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         model: Any,
         transformed: list[dict[str, Any]],
         device: torch.device,
-    ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+        retain_indices: list[int] | None = None,
+    ) -> tuple[
+        list[tuple[torch.Tensor, torch.Tensor]],
+        torch.Tensor,
+        tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor] | None,
+    ]:
         k_acc: list[list[torch.Tensor]] = [[] for _ in range(18)]
         v_acc: list[list[torch.Tensor]] = [[] for _ in range(18)]
         masks: list[torch.Tensor] = []
+        raw_k_acc: list[list[torch.Tensor]] | None = [[] for _ in range(18)] if retain_indices is not None else None
+        raw_v_acc: list[list[torch.Tensor]] | None = [[] for _ in range(18)] if retain_indices is not None else None
+        raw_masks: list[torch.Tensor] | None = [] if retain_indices is not None else None
+        retain_pos = {idx: pos for pos, idx in enumerate(retain_indices)} if retain_indices is not None else {}
+
         for start in range(0, len(transformed), args.kv_batch_size):
             end = min(start + args.kv_batch_size, len(transformed))
             batch = tree_map(lambda *vals: torch.as_tensor(np.stack(vals), device=device), *transformed[start:end])
             obs = model._observation_to_device(batch)
             obs_pre = openpi_model.preprocess_observation(obs, train=False, image_keys=model.image_keys)
             _, prefix_mask, kv_cache = model.build_prefix_cache(obs_pre)
-            masks.append(prefix_mask.bool().cpu())
+            mask_cpu = prefix_mask.bool().cpu()
+            masks.append(mask_cpu)
+            local_sel = [i - start for i in range(start, end) if i in retain_pos] if retain_indices is not None else []
+            if raw_masks is not None and local_sel:
+                raw_masks.append(mask_cpu[local_sel])
             for layer_idx in range(18):
                 ck, cv = kv_cache[layer_idx]
                 bsz, seq = ck.shape[0], ck.shape[1]
                 k_acc[layer_idx].append(ck.reshape(bsz, seq, -1).float().cpu())
                 v_acc[layer_idx].append(cv.reshape(bsz, seq, -1).float().cpu())
+                if raw_k_acc is not None and raw_v_acc is not None and local_sel:
+                    raw_k_acc[layer_idx].append(ck[local_sel].detach().cpu())
+                    raw_v_acc[layer_idx].append(cv[local_sel].detach().cpu())
         full_mask = torch.cat(masks, dim=0)
         full_kv = [(torch.cat(k_acc[i], dim=0), torch.cat(v_acc[i], dim=0)) for i in range(18)]
-        return full_kv, full_mask
+        retained_prefix = None
+        if retain_indices is not None and raw_k_acc is not None and raw_v_acc is not None and raw_masks is not None:
+            raw_kv = [(torch.cat(raw_k_acc[i], dim=0), torch.cat(raw_v_acc[i], dim=0)) for i in range(18)]
+            raw_mask = torch.cat(raw_masks, dim=0)
+            retained_prefix = (raw_kv, raw_mask)
+        return full_kv, full_mask, retained_prefix
 
     def _linear_cka(x: torch.Tensor, y: torch.Tensor) -> float:
         """Exact rotation- & isotropic-scale-invariant Linear CKA via D x D Gram trick."""
@@ -495,6 +532,7 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         assets: dict[str, Any],
         transformed: list[dict[str, Any]],
         device: torch.device,
+        precomputed_prefix: tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         action_stats = assets["normalization"]["schemas"]["molmobot"]["action"]
         sampler = assets.get("sampler_contract") or {}
@@ -510,7 +548,15 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
             batch = tree_map(lambda *vals: torch.as_tensor(np.stack(vals), device=device), *transformed[start:end])
             obs = model._observation_to_device(batch)
             obs_pre = openpi_model.preprocess_observation(obs, train=False, image_keys=model.image_keys)
-            _, prefix_mask, kv_cache = model.build_prefix_cache(obs_pre)
+            if precomputed_prefix is not None:
+                pre_kv, pre_mask = precomputed_prefix
+                prefix_mask = pre_mask[start:end].to(device=device)
+                kv_cache = tuple(
+                    (k[start:end].to(device=device), v[start:end].to(device=device))
+                    for k, v in pre_kv
+                )
+            else:
+                _, prefix_mask, kv_cache = model.build_prefix_cache(obs_pre)
             attention = model.prepare_suffix_attention(prefix_mask, model.action_horizon)
 
             sv, sa, sp = [], [], []
@@ -556,17 +602,16 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         raw_frames: list[dict[str, Any]],
         crop_mode: str,
         device: torch.device,
+        orig_transformed_sub: list[dict[str, Any]] | None = None,
+        orig_prefix: tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor] | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         """Return mean 3D shift vector (N_grp, 3) in mm (orig - cf_scene) over paired seeds for each target group."""
         sub = [f for f in raw_frames if f["group"] in CF_TARGET_GROUPS]
         orig_prompts = [f["prompt"] for f in sub]
-        cf_prompts = [
-            ("Pick up the soda can." if f["group"] == "cup_and_soda_can" else "Pick up the green cube.")
-            for f in sub
-        ]
+        cf_prompts = [build_cf_prompt(f["group"], f["prompt"]) for f in sub]
 
-        def _run(prompts: list[str]) -> np.ndarray:
-            trans = [
+        def _transform_prompts(prompts: list[str]) -> list[dict[str, Any]]:
+            return [
                 input_transform(
                     {
                         "state": np.array([0.0] * 7 + [float(f.get("qpos_width_m", 0.084))], dtype=np.float32),
@@ -581,11 +626,16 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
                 )
                 for f, p in zip(sub, prompts, strict=True)
             ]
-            _, _, p_phys = _predict_actions(model, assets, trans, device)
-            return p_phys[:, :, -1, :3] * 1000.0
 
-        p_orig = _run(orig_prompts)
-        p_cf = _run(cf_prompts)
+        trans_orig_sub = orig_transformed_sub if orig_transformed_sub is not None else _transform_prompts(orig_prompts)
+        _, _, p_phys_orig = _predict_actions(
+            model, assets, trans_orig_sub, device, precomputed_prefix=orig_prefix
+        )
+        p_orig = p_phys_orig[:, :, -1, :3] * 1000.0
+
+        trans_cf_sub = _transform_prompts(cf_prompts)
+        _, _, p_phys_cf = _predict_actions(model, assets, trans_cf_sub, device)
+        p_cf = p_phys_cf[:, :, -1, :3] * 1000.0
         diff_seed_mean = (p_orig - p_cf).mean(axis=1)
         diff_norm_mean = np.linalg.norm(p_orig - p_cf, axis=-1).mean(axis=1)
 
@@ -657,7 +707,10 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
 
         crop_mode = str(assets.get("image_crop_mode") or "ext11_wrist43")
         trans_orig = _make_transformed(input_transform, raw_frames, crop_mode)
-        cur_kv, cur_mask = _extract_prefix_kv(model, trans_orig, device)
+        cf_indices = [i for i, f in enumerate(raw_frames) if f["group"] in CF_TARGET_GROUPS]
+        cur_kv, cur_mask, orig_cf_prefix = _extract_prefix_kv(
+            model, trans_orig, device, retain_indices=cf_indices
+        )
         if spec.name == "pi05_base":
             base_kv = cur_kv
             cka = None
@@ -665,7 +718,16 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
             assert base_kv is not None
             cka = _compute_layer_cka(base_kv, cur_kv, cur_mask)
 
-        vecs, norms = _cf_shift_vectors(model, input_transform, assets, raw_frames, crop_mode, device)
+        vecs, norms = _cf_shift_vectors(
+            model,
+            input_transform,
+            assets,
+            raw_frames,
+            crop_mode,
+            device,
+            orig_transformed_sub=[trans_orig[i] for i in cf_indices],
+            orig_prefix=orig_cf_prefix,
+        )
         shift_vecs_by_model[spec.name] = vecs
 
         entry = {
@@ -690,7 +752,7 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
             ),
             flush=True,
         )
-        del model, cur_kv
+        del model, cur_kv, orig_cf_prefix
         gc.collect()
         torch.cuda.empty_cache()
 

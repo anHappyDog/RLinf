@@ -218,7 +218,45 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             if self.global_step > 0 and self.global_step % 1000 == 0:
                 clear_memory()
 
-            train_metrics = {key: np.mean(value) for key, value in metrics.items()}
+            tensor_keys = [
+                key
+                for key, values in metrics.items()
+                if values and all(isinstance(v, torch.Tensor) for v in values)
+            ]
+            train_metrics = {}
+            if tensor_keys:
+                reduced_means = (
+                    torch.stack(
+                        [
+                            torch.stack(
+                                [
+                                    v.detach().to(
+                                        device=self.device, dtype=torch.float32
+                                    )
+                                    for v in metrics[key]
+                                ]
+                            ).mean()
+                            for key in tensor_keys
+                        ]
+                    )
+                    .cpu()
+                    .tolist()
+                )
+                for key, val in zip(tensor_keys, reduced_means):
+                    train_metrics[key] = float(val)
+            for key, values in metrics.items():
+                if key in train_metrics:
+                    continue
+                train_metrics[key] = float(
+                    np.mean(
+                        [
+                            v.detach().float().item()
+                            if isinstance(v, torch.Tensor)
+                            else v
+                            for v in values
+                        ]
+                    )
+                )
             train_metrics = all_reduce_dict(
                 train_metrics, op=torch.distributed.ReduceOp.AVG
             )

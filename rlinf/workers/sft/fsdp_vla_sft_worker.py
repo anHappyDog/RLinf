@@ -573,7 +573,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         else:
             loss = output["loss"]
 
-        step_metrics = {"loss": loss.detach().item()}
+        step_metrics: dict[str, Any] = {"loss": loss.detach()}
         if isinstance(batch, dict) and "sample_schema" in batch:
             for schema, group in zip(
                 batch["sample_schema"], batch["sample_group"], strict=True
@@ -590,7 +590,7 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     continue
                 if torch.is_tensor(value):
                     if value.numel() == 1:
-                        step_metrics[key] = value.detach().item()
+                        step_metrics[key] = value.detach()
                 elif isinstance(value, (float, int)):
                     step_metrics[key] = value
         return loss, step_metrics

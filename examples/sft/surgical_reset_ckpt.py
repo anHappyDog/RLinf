@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 import shutil
 import sys
 import time
@@ -77,8 +79,14 @@ def _is_reset_vlm_key(key: str, vlm_keep_end: int, num_vlm_layers: int = 18) -> 
     return False
 
 
-def _is_reset_ae_key(key: str, ae_reset_start_layer: int) -> bool:
-    if ae_reset_start_layer < 0 or not key.startswith("llm.layers."):
+def _is_reset_ae_key(
+    key: str, ae_reset_start_layer: int, num_layers: int = 18
+) -> bool:
+    if ae_reset_start_layer < 0:
+        return False
+    if key.startswith("llm.final_norms.1."):
+        return ae_reset_start_layer < num_layers
+    if not key.startswith("llm.layers."):
         return False
     layer_idx = int(key.split(".")[2])
     if layer_idx < ae_reset_start_layer:
@@ -117,7 +125,7 @@ def build_surgical_reset_checkpoint(
     base_ckpt: Path,
     output_dir: Path,
     vlm_keep_end: int = 9,
-    ae_svd_rank: int = 16,
+    ae_svd_rank: int = 0,
     ae_svd_start_layer: int = 10,
     ae_reset_start_layer: int = -1,
 ) -> dict[str, int]:
@@ -149,7 +157,9 @@ def build_surgical_reset_checkpoint(
         if _is_reset_vlm_key(k, vlm_keep_end, num_vlm_layers=num_vlm_layers):
             sd_out[k] = sd_base[k].to(ref_raw[k].dtype).clone()
             reset_vlm_keys += 1
-        elif _is_reset_ae_key(k, ae_reset_start_layer):
+        elif _is_reset_ae_key(
+            k, ae_reset_start_layer, num_layers=num_vlm_layers
+        ):
             sd_out[k] = sd_base[k].to(ref_raw[k].dtype).clone()
             reset_ae_keys += 1
         elif ae_svd_rank > 0 and _is_ae_2d_proj_key(k, ae_svd_start_layer):
@@ -192,9 +202,24 @@ def build_surgical_reset_checkpoint(
     msd_dir.mkdir(parents=True, exist_ok=True)
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    complete_json = stage1_ckpt / "CHECKPOINT_COMPLETE.json"
-    if complete_json.is_file():
-        shutil.copy2(complete_json, tmp_dir / "CHECKPOINT_COMPLETE.json")
+    stage1_complete = stage1_ckpt / "CHECKPOINT_COMPLETE.json"
+    stage1_meta = (
+        json.loads(stage1_complete.read_text()) if stage1_complete.is_file() else {}
+    )
+    complete_meta = {
+        "global_step": stage1_meta.get("global_step", 0),
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "actor_path": str((output_dir / "actor").resolve()),
+        "source_stage1_ckpt": str(stage1_ckpt.resolve()),
+        "source_base_ckpt": str(base_ckpt.resolve()),
+        "vlm_keep_end": vlm_keep_end,
+        "ae_svd_rank": ae_svd_rank,
+        "ae_svd_start_layer": ae_svd_start_layer,
+        "ae_reset_start_layer": ae_reset_start_layer,
+    }
+    (tmp_dir / "CHECKPOINT_COMPLETE.json").write_text(
+        json.dumps(complete_meta, indent=2) + "\n"
+    )
     for fname in ("canonical_qtarget.json", "train_config.pkl"):
         src_f = stage1_ckpt / "actor/upstream_assets" / fname
         if src_f.is_file():
@@ -229,7 +254,7 @@ def main() -> None:
     parser.add_argument("--base-ckpt", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--vlm-keep-end", type=int, default=9)
-    parser.add_argument("--ae-svd-rank", type=int, default=16)
+    parser.add_argument("--ae-svd-rank", type=int, default=0)
     parser.add_argument("--ae-svd-start-layer", type=int, default=10)
     parser.add_argument("--ae-reset-start-layer", type=int, default=-1)
     args = parser.parse_args()

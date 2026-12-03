@@ -3933,3 +3933,325 @@ def test_sft_contract_validation_layers_and_cross_checks(tmp_path: Path):
     finally:
         vsc.CanonicalQtargetDataset = orig_cls
 
+
+def test_sft_contract_p0_guards_and_canonical_stage2_yaml(tmp_path: Path):
+    """Verify ListConfig/DictConfig guard, strict Hydra typo rejection, and canonical Stage-2 YAML."""
+    import hashlib
+    import json
+    import sys
+
+    from hydra.errors import ConfigCompositionException
+    from omegaconf import OmegaConf
+
+    sft_dir = Path(__file__).resolve().parents[2] / "examples/sft"
+    if str(sft_dir) not in sys.path:
+        sys.path.insert(0, str(sft_dir))
+
+    import run_sft_queue as rsq
+    import validate_sft_contract as vsc
+
+    # 1. P0: Long multi-dataset ListConfig (>255 chars) and DictConfig must NEVER raise OSError(ENAMETOOLONG)
+    long_list_cfg = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {"actor": "0-7"}},
+            "runner": {"max_steps": 1000, "save_interval": 250},
+            "data": {
+                "type": "lerobot",
+                "train_data_paths": [
+                    {
+                        "dataset_path": f"/very/long/multi/dataset/path/entry_{i}/" + "x" * 60,
+                        "weight": 1.0,
+                    }
+                    for i in range(6)
+                ],
+            },
+            "actor": {
+                "micro_batch_size": 4,
+                "global_batch_size": 32,
+                "optim": {"lr": 1.0e-5, "min_lr": 1.0e-6, "lr_warmup_steps": 10},
+                "fsdp_config": {"strategy": "fsdp", "sharding_strategy": "full_shard"},
+                "model": {"openpi": {}},
+            },
+        }
+    )
+    assert len(str(long_list_cfg.data.train_data_paths)) > 255
+    assert vsc._is_canonical_qtarget_cfg(long_list_cfg) is False
+    rep_list = vsc.validate_resolved_cfg(long_list_cfg, sample_episodes=5)
+    assert rep_list.ok
+
+    dict_cfg = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {"actor": "0-3"}},
+            "runner": {"max_steps": 100, "save_interval": 50},
+            "data": {
+                "type": "official_mixture",
+                "train_data_paths": {
+                    "target": "/path/to/target",
+                    "auxiliary": "/path/to/aux",
+                },
+                "official": {"recipe": "target_exposure"},
+            },
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": 8,
+                "optim": {"lr": 1.0e-5, "min_lr": 1.0e-6, "lr_warmup_steps": 5},
+                "fsdp_config": {"strategy": "fsdp", "sharding_strategy": "full_shard"},
+                "model": {"openpi": {}},
+            },
+        }
+    )
+    assert vsc._is_canonical_qtarget_cfg(dict_cfg) is False
+    assert vsc.validate_resolved_cfg(dict_cfg, sample_episodes=5).ok
+
+    # Canonical qtarget with ListConfig fails cleanly at Layer 1 instead of OSError
+    bad_canonical_list = OmegaConf.merge(
+        long_list_cfg,
+        {"data": {"type": "official_mixture", "official": {"recipe": "canonical_qtarget"}}},
+    )
+    rep_bad_list = vsc.validate_sft_contract(bad_canonical_list, sample_episodes=5)
+    assert not rep_bad_list.ok
+    assert any("must be a single dataset directory path" in e for e in rep_bad_list.errors)
+
+    # 2. P0: Bare override typo must fail loudly with Hydra ConfigCompositionException (no silent ++)
+    stage1_yaml = sft_dir / "config/franka_pickup_sft_pi05_ee_stage1.yaml"
+    with pytest.raises(ConfigCompositionException):
+        vsc.load_hydra_cfg(
+            stage1_yaml,
+            overrides=["data.official.wrist_geom_augg=true"],
+        )
+    with pytest.raises(ConfigCompositionException):
+        vsc.load_hydra_cfg(
+            stage1_yaml,
+            overrides=["actor.optm.lr=5.0e-6"],
+        )
+
+    # Valid explicit +key=val override still succeeds
+    cfg_plus = vsc.load_hydra_cfg(
+        stage1_yaml,
+        overrides=["+runner.save_at_steps=[1650]"],
+    )
+    assert list(cfg_plus.runner.save_at_steps) == [1650]
+
+    # 3. P1: Canonical Stage-2 HardReset_AEFree YAML defaults & full contract validation
+    def _sha(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    ds_dir = tmp_path / "D17-stage2-unit"
+    ds_dir.mkdir()
+    (ds_dir / "train.jsonl").write_text(json.dumps({"source_npz": "/tmp/stub.npz"}) + "\n")
+    sa_file = ds_dir / "statistics_anchors.json"
+    sa_file.write_text(json.dumps({"anchors": [0]}))
+    sa_sha = _sha(sa_file)
+    norm_payload = {
+        "action_horizon": 8,
+        "action_dim": 10,
+        "model_adapter": {"action_representation": "ee_local_delta_pose6d"},
+        "source_contract_sha256": "a" * 64,
+        "statistics_anchors_sha256": sa_sha,
+        "schemas": {
+            "molmobot": {
+                "action": {
+                    "mean": [0.0] * 10,
+                    "std": [1.0] * 10,
+                    "q01": [-1.0] * 10,
+                    "q99": [1.0] * 10,
+                }
+            }
+        },
+    }
+    norm_file = ds_dir / "normalization.json"
+    norm_file.write_text(json.dumps(norm_payload))
+    (ds_dir / "contract.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    "normalization.json": _sha(norm_file),
+                    "statistics_anchors.json": sa_sha,
+                }
+            }
+        )
+    )
+    s2_ckpt = tmp_path / "stage2_init_ckpt"
+    (s2_ckpt / "actor/upstream_assets").mkdir(parents=True)
+    (s2_ckpt / "actor/model_state_dict").mkdir(parents=True)
+    (s2_ckpt / "actor/upstream_assets/canonical_qtarget.json").write_text(
+        json.dumps({"normalization": norm_payload})
+    )
+    torch.save(
+        {f"llm.layers.0.k{i}": torch.zeros(1) for i in range(667)},
+        s2_ckpt / "actor/model_state_dict/full_weights.pt",
+    )
+
+    seen_numeric_cache: list[Any] = []
+
+    class _FakeDataset:
+        def __init__(self, *args, **kwargs):
+            seen_numeric_cache.append(kwargs.get("numeric_cache_dir"))
+            self.episodes = list(range(6))
+            self.ends = [10 * (i + 1) for i in range(6)]
+
+        def numeric_item(self, idx: int):
+            return (
+                None,
+                None,
+                np.zeros(8, dtype=np.float32),
+                np.zeros((8, 10), dtype=np.float32),
+                np.ones((8, 10), dtype=bool),
+            )
+
+    canonical_s2_yaml = (
+        sft_dir / "config/franka_pickup_sft_pi05_ee_stage2_hardreset_aefree.yaml"
+    )
+    num_cache_dir = tmp_path / "num_cache"
+    num_cache_dir.mkdir()
+    s2_cfg = vsc.load_hydra_cfg(
+        canonical_s2_yaml,
+        overrides=[
+            f"data.train_data_paths={ds_dir}",
+            f"actor.model.model_path={s2_ckpt}",
+            f"data.official.numeric_cache_dir={num_cache_dir}",
+            "data.samples_per_epoch=1267623",
+            "runner.logger.log_path=/tmp/unit_s2_log",
+        ],
+    )
+    assert s2_cfg.data.official.wrist_geom_aug is False
+    assert s2_cfg.actor.model.openpi.ae_lowrank_every == 0
+    assert s2_cfg.actor.model.openpi.ae_lowrank_base_ckpt is None
+    assert s2_cfg.actor.optim.lr == pytest.approx(5.0e-6)
+    assert s2_cfg.actor.optim.min_lr == pytest.approx(1.0e-6)
+    assert s2_cfg.actor.optim.lr_warmup_steps == 100
+    assert s2_cfg.runner.max_steps == 1650
+    assert s2_cfg.actor.optim.total_training_steps == 1650
+    assert s2_cfg.runner.save_interval == 660
+    assert list(s2_cfg.runner.save_at_steps) == [1650]
+    assert s2_cfg.actor.optim.fused_adamw is True
+    assert s2_cfg.actor.fsdp_config.forward_prefetch is True
+    assert s2_cfg.actor.fsdp_config.mixed_precision.reduce_dtype == "bf16"
+    assert s2_cfg.actor.fsdp_config.ignore_frozen_submodules is True
+    assert s2_cfg.actor.fsdp_config.save_dcp_checkpoint is False
+
+    orig_cls = vsc.CanonicalQtargetDataset
+    vsc.CanonicalQtargetDataset = _FakeDataset
+    try:
+        rep_s2 = vsc.validate_resolved_cfg(s2_cfg, sample_episodes=4)
+        assert rep_s2.ok
+        assert rep_s2.cross is not None
+        assert rep_s2.cross.tensor_count == 667
+        assert seen_numeric_cache == [num_cache_dir]
+    finally:
+        vsc.CanonicalQtargetDataset = orig_cls
+
+    # 4. P1: run_sft_queue max_steps parity check & failed-job manifest status update
+    manifest_bad_steps = tmp_path / "QUEUE_BAD_STEPS.json"
+    manifest_bad_steps.write_text(
+        json.dumps(
+            {
+                "queue_root": str(tmp_path / "q_bad"),
+                "base_ckpt": str(s2_ckpt),
+                "jobs": [
+                    {
+                        "id": "J1",
+                        "experiment_name": "exp_mismatch",
+                        "config_name": "franka_pickup_sft_pi05_ee_stage2_hardreset_aefree",
+                        "dataset": str(ds_dir),
+                        "model_path": str(s2_ckpt),
+                        "max_steps": 999,
+                        "overrides": [
+                            f"data.train_data_paths={ds_dir}",
+                            "data.samples_per_epoch=1000",
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="manifest max_steps=999 != Hydra-resolved"):
+        rsq.run_queue(manifest_bad_steps, dry_run=True)
+
+    manifest_fail = tmp_path / "QUEUE_FAIL.json"
+    manifest_fail.write_text(
+        json.dumps(
+            {
+                "queue_root": str(tmp_path / "q_fail"),
+                "base_ckpt": str(s2_ckpt),
+                "jobs": [
+                    {
+                        "id": "J_FAIL",
+                        "experiment_name": "exp_fail",
+                        "config_name": "franka_pickup_sft_pi05_ee_stage2_hardreset_aefree",
+                        "dataset": str(ds_dir),
+                        "model_path": str(s2_ckpt),
+                        "max_steps": 1650,
+                        "overrides": [
+                            f"data.train_data_paths={ds_dir}",
+                            "data.samples_per_epoch=1000",
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    orig_preflight = rsq.run_preflight
+
+    def _boom(**kwargs):
+        raise RuntimeError("injected_preflight_failure")
+
+    rsq.run_preflight = _boom
+    try:
+        with pytest.raises(RuntimeError, match="injected_preflight_failure"):
+            rsq.run_queue(manifest_fail, dry_run=False)
+    finally:
+        rsq.run_preflight = orig_preflight
+
+    final_state = json.loads(manifest_fail.read_text())
+    assert final_state["status"] == "failed"
+    assert final_state["jobs"][0]["status"] == "failed"
+    assert "injected_preflight_failure" in final_state["jobs"][0]["note"]
+
+    # 5. P0: run_sft_queue.run_preflight preserves leading '+' overrides
+    captured_cmds: list[list[str]] = []
+
+    def _fake_subproc_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+
+    orig_subproc = rsq.subprocess.run
+    rsq.subprocess.run = _fake_subproc_run
+    try:
+        rsq.run_preflight(
+            python_bin="python",
+            config_name="franka_pickup_sft_pi05_ee_stage2_hardreset_aefree",
+            dataset=ds_dir,
+            model_path=s2_ckpt,
+            base_ckpt=s2_ckpt,
+            stage1_ckpt=None,
+            overrides=["+runner.save_at_steps=[1650]", "actor.optim.lr=5.0e-6"],
+            env={},
+        )
+    finally:
+        rsq.subprocess.run = orig_subproc
+    assert len(captured_cmds) == 1
+    assert "+runner.save_at_steps=[1650]" in captured_cmds[0]
+
+    # 6. P1: sync_ckpt_4090 build-retain missing train_config.pkl guard + alpha idempotency check
+    import sync_ckpt_4090 as sc4090
+
+    bad_ft_dir = tmp_path / "ft_missing_tcfg"
+    (bad_ft_dir / "actor/model_state_dict").mkdir(parents=True)
+    (bad_ft_dir / "actor/upstream_assets").mkdir(parents=True)
+    (bad_ft_dir / "actor/model_state_dict/full_weights.pt").write_bytes(b"stub")
+    (bad_ft_dir / "actor/upstream_assets/canonical_qtarget.json").write_text("{}")
+    with pytest.raises(FileNotFoundError, match="train_config.pkl"):
+        sc4090.build_retain_nvme(
+            dest_name="retain_test",
+            ft_name=None,
+            ft_dir=bad_ft_dir,
+            alpha=0.6,
+            base_safetensors=tmp_path / "base.safetensors",
+            nvme_root=tmp_path / "nvme",
+            home_models_root=tmp_path / "home_models",
+            eval_fr3_script=tmp_path / "eval_fr3.py",
+            skip_eval_fr3_check=True,
+        )
+
+
+

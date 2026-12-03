@@ -585,9 +585,10 @@ class FSDPModelManager:
             base_lr = self._cfg.optim.lr
             grouped: dict[float, list] = {}
             for name, param in zip(actor_params_names, params_actor):
+                clean_name = name.replace("_fsdp_wrapped_module.", "")
                 mult = 1.0
                 for pattern, value in lr_multipliers.items():
-                    if pattern in name:
+                    if pattern in clean_name:
                         mult = float(value)
                         break
                 grouped.setdefault(base_lr * mult, []).append(param)

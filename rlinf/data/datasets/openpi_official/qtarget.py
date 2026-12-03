@@ -93,6 +93,27 @@ RECIPE = {
 }
 
 
+def _apply_model_transform(
+    model_transform: Any, observation: dict, *, discrete_state_input: bool
+) -> dict:
+    """Clip normalized state to [-1, 1] before discrete binning without corrupting continuous state."""
+    if not discrete_state_input or "state" not in observation:
+        return model_transform(observation)
+    continuous_state = np.asarray(observation["state"])
+    clipped = dict(observation)
+    clipped["state"] = np.clip(continuous_state, -1.0, 1.0)
+    transformed = model_transform(clipped)
+    pad_dim = transformed["state"].shape[-1]
+    if continuous_state.shape[-1] < pad_dim:
+        pad_width = [(0, 0)] * (continuous_state.ndim - 1) + [
+            (0, pad_dim - continuous_state.shape[-1])
+        ]
+        transformed["state"] = np.pad(continuous_state, pad_width, constant_values=0.0)
+    else:
+        transformed["state"] = continuous_state
+    return transformed
+
+
 def normalize_qtarget_sample(
     state: np.ndarray,
     state_mask: np.ndarray,
@@ -393,8 +414,8 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             out[:7] = np.clip(
                 out[:7]
                 + rng.normal(0.0, self.state_qpos_noise_std, size=7).astype(np.float32),
-                -1.5,
-                1.5,
+                -1.0,
+                1.0,
             )
         return out
 
@@ -470,10 +491,17 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                 ModelTransformFactory()(model).inputs
             )
             self._model_action_dim = model.action_dim
+            self._discrete_state_input = bool(
+                getattr(model, "discrete_state_input", False)
+            )
         actions, loss_mask = pad_qtarget_actions(
             actions, loss_mask, self._model_action_dim, self.assets.get("loss_contract")
         )
-        observation = self._model_transform(observation)
+        observation = _apply_model_transform(
+            self._model_transform,
+            observation,
+            discrete_state_input=self._discrete_state_input,
+        )
         if heatmap is not None:
             observation["target_heatmap"] = heatmap
         sample = {
@@ -743,6 +771,9 @@ class QtargetInputTransform:
         self.model_transform = transforms.compose(
             ModelTransformFactory()(train_config.model).inputs
         )
+        self.discrete_state_input = bool(
+            getattr(train_config.model, "discrete_state_input", False)
+        )
 
     def __call__(self, observation: dict) -> dict:
         observation = dict(observation)
@@ -775,7 +806,11 @@ class QtargetInputTransform:
             observation["state"] = np.where(
                 mask, normalize(observation["state"], stats["state"]), 0
             ).astype(np.float32)
-        return self.model_transform(observation)
+        return _apply_model_transform(
+            self.model_transform,
+            observation,
+            discrete_state_input=self.discrete_state_input,
+        )
 
 
 class QtargetOutputTransform:

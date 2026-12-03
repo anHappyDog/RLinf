@@ -86,8 +86,16 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 "padding_path": "time_times_initial_noise",
             }:
                 raise ValueError("Unsupported canonical sampler contract")
-        if qtarget_path.is_file() and assets != json.loads(qtarget_path.read_text()):
-            raise ValueError("Checkpoint and requested canonical qtarget assets differ")
+        if qtarget_path.is_file():
+            saved_assets = json.loads(qtarget_path.read_text())
+            if {k: v for k, v in assets.items() if k != "image_crop_mode"} != {
+                k: v for k, v in saved_assets.items() if k != "image_crop_mode"
+            }:
+                raise ValueError(
+                    "Checkpoint and requested canonical qtarget assets differ"
+                )
+            if "image_crop_mode" in saved_assets and "image_crop_mode" not in assets:
+                assets["image_crop_mode"] = saved_assets["image_crop_mode"]
         weight_path = str(Path(cfg.model_path) / "model.safetensors")
         with safe_open(weight_path, framework="pt", device="cpu") as file:
             saved_heatmap = "target_heatmap_proj.weight" in file.keys()

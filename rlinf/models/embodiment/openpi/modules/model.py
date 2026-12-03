@@ -240,47 +240,80 @@ def preprocess_observation(
             image = resize_with_pad_torch(image, *image_resolution)
 
         if train:
-            import torchvision.transforms.functional as TF
+            # Convert from [-1, 1] to [0, 1] and (B, H, W, C) -> (B, C, H, W)
+            orig_dtype = image.dtype
+            device = image.device
+            rng_device = rng.device if rng is not None else device
+            x = (image.float() / 2.0 + 0.5).permute(0, 3, 1, 2).contiguous()
+            B, C, h, w = x.shape
 
-            # Convert from [-1, 1] to [0, 1] for augmentations
-            image = image / 2.0 + 0.5
-            # image is in (B, H, W, C) format
-            # Apply augmentations per image in batch
-            B = image.shape[0]
-            augmented = []
-            for i in range(B):
-                aug_image = image[i]  # (H, W, C)
-                aug_image = aug_image.permute(2, 0, 1)  # (C, H, W) for torchvision
+            if "wrist" not in key:
+                # Batched random crop (95% of size) + resize back + rotation (-5..5 deg)
+                crop_h, crop_w = int(h * 0.95), int(w * 0.95)
+                top = torch.randint(
+                    0, h - crop_h + 1, (B,), generator=rng, device=rng_device
+                ).to(device=device, dtype=torch.float32)
+                left = torch.randint(
+                    0, w - crop_w + 1, (B,), generator=rng, device=rng_device
+                ).to(device=device, dtype=torch.float32)
+                angle_rad = (
+                    torch.rand((B,), generator=rng, device=rng_device).to(
+                        device=device, dtype=torch.float32
+                    )
+                    * 10.0
+                    - 5.0
+                ) * (torch.pi / 180.0)
 
-                if "wrist" not in key:
-                    # Random crop (95% of size) then resize back
-                    h, w = aug_image.shape[1], aug_image.shape[2]
-                    crop_h, crop_w = int(h * 0.95), int(w * 0.95)
-                    # generator=None draws from the global torch RNG
-                    top = torch.randint(0, h - crop_h + 1, (1,), generator=rng).item()
-                    left = torch.randint(0, w - crop_w + 1, (1,), generator=rng).item()
-                    aug_image = TF.crop(aug_image, top, left, crop_h, crop_w)
-                    aug_image = TF.resize(aug_image, [h, w], antialias=True)
+                cos_a = torch.cos(angle_rad)
+                sin_a = torch.sin(angle_rad)
+                sx = crop_w / float(w)
+                sy = crop_h / float(h)
+                tx = (2.0 * left + crop_w - w) / float(w)
+                ty = (2.0 * top + crop_h - h) / float(h)
 
-                    # Random rotation (-5 to 5 degrees)
-                    angle = torch.rand(1, generator=rng).item() * 10 - 5
-                    aug_image = TF.rotate(aug_image, angle, fill=0)
+                theta = torch.empty((B, 2, 3), device=device, dtype=torch.float32)
+                theta[:, 0, 0] = sx * cos_a
+                theta[:, 0, 1] = -sx * sin_a * (h / float(w))
+                theta[:, 0, 2] = tx
+                theta[:, 1, 0] = sy * sin_a * (w / float(h))
+                theta[:, 1, 1] = sy * cos_a
+                theta[:, 1, 2] = ty
 
-                # Color jitter
-                # Simulate augmax ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5)
-                b = (torch.rand(1, generator=rng).item() * 2 - 1) * 0.3
-                c = (torch.rand(1, generator=rng).item() * 2 - 1) * 0.4
-                s = (torch.rand(1, generator=rng).item() * 2 - 1) * 0.5
-                aug_image = TF.adjust_brightness(aug_image, 1.0 + b)
-                aug_image = TF.adjust_contrast(aug_image, 1.0 + c)
-                aug_image = TF.adjust_saturation(aug_image, 1.0 + s)
+                grid = tF.affine_grid(theta, x.size(), align_corners=False)
+                x = tF.grid_sample(
+                    x,
+                    grid,
+                    mode="bilinear",
+                    padding_mode="zeros",
+                    align_corners=False,
+                ).clamp_(0.0, 1.0)
 
-                aug_image = aug_image.permute(1, 2, 0)  # back to (H, W, C)
-                augmented.append(aug_image)
-            image = torch.stack(augmented, dim=0)
+            # Batched ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5)
+            # matching torchvision.transforms.functional.adjust_{brightness,contrast,saturation}
+            jitter = torch.rand((3, B), generator=rng, device=rng_device).to(
+                device=device, dtype=torch.float32
+            )
+            b_factor = (1.0 + (jitter[0] * 2.0 - 1.0) * 0.3).view(B, 1, 1, 1)
+            c_factor = (1.0 + (jitter[1] * 2.0 - 1.0) * 0.4).view(B, 1, 1, 1)
+            s_factor = (1.0 + (jitter[2] * 2.0 - 1.0) * 0.5).view(B, 1, 1, 1)
 
-            # Back to [-1, 1]
-            image = image * 2.0 - 1.0
+            x = (x * b_factor).clamp_(0.0, 1.0)
+            if C == 3:
+                gray = (
+                    0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+                )
+            else:
+                gray = x.mean(dim=1, keepdim=True)
+            c_mean = gray.mean(dim=(-2, -1), keepdim=True)
+            x = (x * c_factor + c_mean * (1.0 - c_factor)).clamp_(0.0, 1.0)
+            if C == 3:
+                gray = (
+                    0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+                )
+                x = (x * s_factor + gray * (1.0 - s_factor)).clamp_(0.0, 1.0)
+
+            # Back to (B, H, W, C) in [-1, 1]
+            image = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
 
         out_images[key] = image
 

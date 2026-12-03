@@ -491,13 +491,13 @@ def assemble_to_nvme(
         print(f"RESULT_JSON:{json.dumps(payload)}", flush=True)
         return payload
 
-    np, st_torch, torch, zstd, convert_keys, norm_sd, _ = _import_ml_deps()
+    np, st_torch, torch, zstd, convert_keys, norm_sd, as_state_dict = _import_ml_deps()
     dtype_map = _dtype_map(torch)
 
     t_load = time.monotonic()
     print(f"[assemble] Loading base={base_safetensors}, ref={ref_vlm_pt}, pack={pack_dir}", flush=True)
     sd_base = load_base_sd(base_safetensors, st_torch, convert_keys, norm_sd)
-    sd_ref = torch.load(str(ref_vlm_pt), map_location="cpu", weights_only=False) if ref_vlm_pt is not None else None
+    sd_ref = load_pt_sd(ref_vlm_pt, torch, as_state_dict) if ref_vlm_pt is not None else None
     delta_sd = torch.load(str(pack_dir / "delta_weights.pt"), map_location="cpu", weights_only=False)
     print(f"[assemble] Loaded inputs in {time.monotonic() - t_load:.2f}s", flush=True)
 
@@ -618,21 +618,31 @@ def assemble_to_nvme(
         }
         (nvme_staging / ".READY").write_text(json.dumps(ready_payload, indent=2) + "\n")
 
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(nvme_staging), check=True)
+        # full_weights.pt was already read back once via file_sha256() above; publish atomically
+        # and verify the /home mirror symlink + small asset digests without 2x redundant 13.4 GB re-hashing.
         atomic_publish_dir(nvme_staging, nvme_dir)
 
+        nvme_pt_final = nvme_dir / "actor/model_state_dict/full_weights.pt"
         home_msd = home_staging / "actor/model_state_dict"
         home_msd.mkdir(parents=True, exist_ok=True)
-        os.symlink(str(nvme_dir / "actor/model_state_dict/full_weights.pt"), str(home_msd / "full_weights.pt"))
+        home_pt_link = home_msd / "full_weights.pt"
+        os.symlink(str(nvme_pt_final), str(home_pt_link))
 
         home_assets = home_staging / "actor/upstream_assets"
         home_assets.mkdir(parents=True, exist_ok=True)
         for fname in ("canonical_qtarget.json", "train_config.pkl"):
             shutil.copy2(nvme_dir / "actor/upstream_assets" / fname, home_assets / fname)
+            got_home_sha = file_sha256(home_assets / fname)
+            exp_asset_sha = manifest["asset_file_sha256"][fname]
+            if got_home_sha != exp_asset_sha:
+                raise AssertionError(f"Home mirror {fname} SHA256 mismatch: got={got_home_sha} exp={exp_asset_sha}")
         shutil.copy2(nvme_dir / "CHECKPOINT_COMPLETE.json", home_staging / "CHECKPOINT_COMPLETE.json")
         shutil.copy2(nvme_dir / "SHA256SUMS", home_staging / "SHA256SUMS")
 
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_staging), check=True)
+        if home_pt_link.resolve() != nvme_pt_final.resolve() or home_pt_link.stat().st_size != pt_size:
+            raise AssertionError(
+                f"Home symlink verification failed for {home_pt_link} -> {nvme_pt_final}"
+            )
         atomic_publish_dir(home_staging, home_dir)
     except Exception:
         shutil.rmtree(nvme_staging, ignore_errors=True)
@@ -669,13 +679,19 @@ def build_retain_nvme(
     home_dst = home_models_root / dest_name
 
     if nvme_dst.exists() and (nvme_dst / ".READY").is_file() and home_dst.exists() and (home_dst / "SHA256SUMS").is_file():
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_dst), check=True)
         payload = json.loads((nvme_dst / ".READY").read_text())
-        if not skip_eval_fr3_check:
-            payload["eval_fr3_line"] = verify_eval_fr3_nvme(dest_name, eval_fr3_script)
-        print(f"[build-retain] Already published & verified on NVMe: {dest_name}", flush=True)
-        print(f"RESULT_JSON:{json.dumps(payload)}", flush=True)
-        return payload
+        existing_alpha = payload.get("alpha")
+        if existing_alpha is not None and abs(float(existing_alpha) - float(alpha)) <= 1e-9:
+            subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_dst), check=True)
+            if not skip_eval_fr3_check:
+                payload["eval_fr3_line"] = verify_eval_fr3_nvme(dest_name, eval_fr3_script)
+            print(f"[build-retain] Already published & verified on NVMe: {dest_name} (alpha={alpha})", flush=True)
+            print(f"RESULT_JSON:{json.dumps(payload)}", flush=True)
+            return payload
+        print(
+            f"[build-retain] Existing {dest_name} has alpha={existing_alpha} != requested alpha={alpha}; rebuilding.",
+            flush=True,
+        )
 
     if ft_dir is not None:
         ft_pt = ft_dir / "actor/model_state_dict/full_weights.pt"
@@ -702,6 +718,8 @@ def build_retain_nvme(
         raise FileNotFoundError(f"Missing fine-tuned weights: {ft_pt}")
     if not (ft_assets_src / "canonical_qtarget.json").is_file():
         raise FileNotFoundError(f"Missing canonical_qtarget.json in {ft_assets_src}")
+    if not (ft_assets_src / "train_config.pkl").is_file():
+        raise FileNotFoundError(f"Missing train_config.pkl in {ft_assets_src}")
 
     _, st_torch, torch, _, convert_keys, norm_sd, as_state_dict = _import_ml_deps()
 
@@ -768,6 +786,7 @@ def build_retain_nvme(
         ]
         (nvme_staging / "SHA256SUMS").write_text("".join(sha_lines))
 
+        built_at = datetime.now(timezone.utc).isoformat()
         ready_payload: dict[str, object] = {
             "model_name": dest_name,
             "size": sz,
@@ -776,17 +795,41 @@ def build_retain_nvme(
             "n_total": 667,
             "assembled_weights_file_sha256": pt_sha,
             "canonical_qtarget_sha256": dst_qtarget_sha,
-            "built_at": datetime.now(timezone.utc).isoformat(),
+            "built_at": built_at,
         }
+        complete_receipt: dict[str, object] = {
+            "completed_at": now_utc(),
+            "built_at": built_at,
+            "actor_path": str(nvme_dst / "actor"),
+            "model_name": dest_name,
+            "retain_group": "lm_only",
+            "retain_alpha": alpha,
+            "retain_ft_source": ft_source_label,
+            "n_mod": n_mod,
+            "verified_all_keys_sha256": "667/667",
+            "assembled_weights_file_sha256": pt_sha,
+            "canonical_qtarget_sha256": dst_qtarget_sha,
+            "weights_bytes": sz,
+        }
+        (nvme_staging / "CHECKPOINT_COMPLETE.json").write_text(json.dumps(complete_receipt, indent=2) + "\n")
         (nvme_staging / ".READY").write_text(json.dumps(ready_payload, indent=2) + "\n")
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(nvme_staging), check=True)
+
+        # full_weights.pt was hashed once on disk via file_sha256() above; avoid 2x redundant 13.4 GB re-reads.
         atomic_publish_dir(nvme_staging, nvme_dst)
 
+        nvme_pt_final = nvme_dst / "actor/model_state_dict/full_weights.pt"
         home_w_dir = home_staging / "actor/model_state_dict"
         home_w_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(ft_assets_src, home_staging / "actor/upstream_assets")
-        (home_w_dir / "full_weights.pt").symlink_to(nvme_dst / "actor/model_state_dict/full_weights.pt")
+        home_assets = home_staging / "actor/upstream_assets"
+        shutil.copytree(ft_assets_src, home_assets)
+        if file_sha256(home_assets / "canonical_qtarget.json") != dst_qtarget_sha:
+            raise AssertionError("Home mirror canonical_qtarget.json SHA256 mismatch")
+        if file_sha256(home_assets / "train_config.pkl") != tcfg_sha:
+            raise AssertionError("Home mirror train_config.pkl SHA256 mismatch")
+        home_pt_link = home_w_dir / "full_weights.pt"
+        home_pt_link.symlink_to(nvme_pt_final)
         (home_staging / "SHA256SUMS").write_text("".join(sha_lines))
+        shutil.copy2(nvme_dst / "CHECKPOINT_COMPLETE.json", home_staging / "CHECKPOINT_COMPLETE.json")
         (home_staging / "RETAIN_META.json").write_text(
             json.dumps(
                 {
@@ -801,7 +844,8 @@ def build_retain_nvme(
             )
             + "\n"
         )
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_staging), check=True)
+        if home_pt_link.resolve() != nvme_pt_final.resolve() or home_pt_link.stat().st_size != sz:
+            raise AssertionError(f"Home symlink verification failed for {home_pt_link} -> {nvme_pt_final}")
         atomic_publish_dir(home_staging, home_dst)
     except Exception:
         shutil.rmtree(nvme_staging, ignore_errors=True)
@@ -952,33 +996,55 @@ class TransferOrchestrator:
         script_sha = hashlib.sha256(script_bytes).hexdigest()
 
         if need_bjd:
-            bjd_cur = self.bjd_ssh(
-                f"test -f {shlex.quote(str(self.bjd_script_path))} && "
-                f"sha256sum {shlex.quote(str(self.bjd_script_path))} | awk '{{print $1}}'",
-                check=False,
+            bjd_q = shlex.quote(str(self.bjd_script_path))
+            bjd_cur = self.bjd_ssh_retry(
+                f"if test -f {bjd_q}; then sha256sum {bjd_q} | awk '{{print $1}}'; else echo MISSING; fi",
             ).stdout.strip()
             if bjd_cur != script_sha:
                 self.bjd_ssh_retry(f"mkdir -p {shlex.quote(str(self.bjd_stage_root))}")
-                subprocess.run(
-                    [
-                        "ssh",
-                        "-T",
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "ConnectTimeout=10",
-                        "-p",
-                        str(self.bjd_ports[0]),
-                        self.bjd_host,
-                        f"cat > {shlex.quote(str(self.bjd_script_path))}.tmp && "
-                        f"chmod +x {shlex.quote(str(self.bjd_script_path))}.tmp && "
-                        f"mv -f {shlex.quote(str(self.bjd_script_path))}.tmp {shlex.quote(str(self.bjd_script_path))}",
-                    ],
-                    input=script_bytes,
-                    check=True,
+                upload_cmd = (
+                    f"cat > {bjd_q}.tmp && chmod +x {bjd_q}.tmp && mv -f {bjd_q}.tmp {bjd_q}"
                 )
+                last_err: Exception | None = None
+                for attempt in range(5):
+                    port = self.bjd_ports[attempt % len(self.bjd_ports)]
+                    try:
+                        subprocess.run(
+                            [
+                                "ssh",
+                                "-T",
+                                "-o",
+                                "BatchMode=yes",
+                                "-o",
+                                "ConnectTimeout=10",
+                                "-o",
+                                "ServerAliveInterval=15",
+                                "-o",
+                                "ServerAliveCountMax=3",
+                                "-p",
+                                str(port),
+                                self.bjd_host,
+                                upload_cmd,
+                            ],
+                            input=script_bytes,
+                            check=True,
+                        )
+                        last_err = None
+                        break
+                    except (subprocess.SubprocessError, OSError) as exc:
+                        last_err = exc
+                        if attempt < 4:
+                            logging.warning(
+                                "BJD sync_self upload retry (%d/5) on port %d: %s",
+                                attempt + 1,
+                                port,
+                                exc,
+                            )
+                            time.sleep(2.0 * (attempt + 1))
+                if last_err is not None:
+                    raise last_err
                 self.bjd_ssh_retry(
-                    f"{shlex.quote(self.bjd_python)} -m py_compile {shlex.quote(str(self.bjd_script_path))}"
+                    f"{shlex.quote(self.bjd_python)} -m py_compile {bjd_q}"
                 )
                 logging.info("Synced sync_ckpt_4090.py to BJD (%s)", script_sha[:12])
 
@@ -1010,14 +1076,46 @@ class TransferOrchestrator:
     def check_4090_nvme_space(self, min_free_gib: float) -> float:
         avail_kb = int(
             self.remote_4090_retry(
-                "sh", "-c", "df -Pk / | awk 'NR==2{print $4}'", capture_output=True, text=True
+                "sh",
+                "-c",
+                'mkdir -p "$1" && df -Pk "$1" | awk \'NR==2{print $4}\'',
+                "sh",
+                self.remote_4090_stage_root,
+                capture_output=True,
+                text=True,
             ).stdout.strip()
         )
         avail_gib = avail_kb / (1024 * 1024)
-        logging.info("4090 NVMe free space: %.2f GiB (min required %.2f GiB)", avail_gib, min_free_gib)
+        logging.info(
+            "4090 NVMe free space (%s): %.2f GiB (min required %.2f GiB)",
+            self.remote_4090_stage_root,
+            avail_gib,
+            min_free_gib,
+        )
         if avail_gib < min_free_gib:
             raise RuntimeError(f"Insufficient 4090 NVMe headroom: {avail_gib:.2f} GiB < {min_free_gib:.2f} GiB")
         return avail_gib
+
+    def check_4090_already_ready(self, name: str) -> dict[str, Any] | None:
+        already = self.remote_4090(
+            "sh",
+            "-c",
+            'test -f "/var/tmp/fr3_models_nvme/$1/.READY" && '
+            'test -f "/home/infini/daibo/pickup/models/$1/SHA256SUMS" && '
+            'cd "/home/infini/daibo/pickup/models/$1" && sha256sum -c SHA256SUMS',
+            "sh",
+            name,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if already.returncode != 0:
+            return None
+        ready_txt = self.remote_4090_retry(
+            "cat", f"/var/tmp/fr3_models_nvme/{name}/.READY", capture_output=True, text=True
+        ).stdout
+        return json.loads(ready_txt)
 
     def pull_slice_bjd(
         self, remote_file: PurePosixPath, part: Path, start: int, end: int, port: int, delay: float
@@ -1045,6 +1143,21 @@ class TransferOrchestrator:
             )
             use_port = port if attempt < 4 else self.bjd_ports[(attempt + 1) % len(self.bjd_ports)]
             proc = self.bjd_popen(dd_cmd, use_port, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stderr_chunks: list[bytes] = []
+
+            def _drain_stderr(stream: Any) -> None:
+                captured = 0
+                try:
+                    while chunk := stream.read(65536):
+                        if captured < 65536:
+                            stderr_chunks.append(chunk[: 65536 - captured])
+                            captured += len(stderr_chunks[-1])
+                finally:
+                    stream.close()
+
+            assert proc.stderr is not None
+            err_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+            err_thread.start()
             try:
                 assert proc.stdout is not None
                 with part.open("ab") as out:
@@ -1056,8 +1169,19 @@ class TransferOrchestrator:
                 if proc.stdout is not None:
                     proc.stdout.close()
             rc = proc.wait()
+            err_thread.join(timeout=5.0)
             if rc == 0 and part.exists() and part.stat().st_size == expected:
                 return
+            stderr_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            if stderr_msg:
+                logging.warning(
+                    "BJD slice %s failed (rc=%d, port=%d, attempt=%d/8): %s",
+                    part.name,
+                    rc,
+                    use_port,
+                    attempt + 1,
+                    stderr_msg[:500],
+                )
             time.sleep(2.0)
         raise RuntimeError(f"Incomplete BJD slice {part}")
 
@@ -1245,25 +1369,10 @@ class TransferOrchestrator:
         name = str(spec["name"])
         t0 = time.monotonic()
 
-        already = self.remote_4090(
-            "sh",
-            "-c",
-            'test -f "/var/tmp/fr3_models_nvme/$1/.READY" && '
-            'test -f "/home/infini/daibo/pickup/models/$1/SHA256SUMS" && '
-            'cd "/home/infini/daibo/pickup/models/$1" && sha256sum -c SHA256SUMS',
-            "sh",
-            name,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        if already.returncode == 0:
+        already_payload = self.check_4090_already_ready(name)
+        if already_payload is not None:
             logging.info("[skip] Already verified on 4090 NVMe: %s", name)
-            ready_txt = self.remote_4090_retry(
-                "cat", f"/var/tmp/fr3_models_nvme/{name}/.READY", capture_output=True, text=True
-            ).stdout
-            return json.loads(ready_txt)
+            return already_payload
 
         dest = self.remote_4090_stage_root / name
         check = self.remote_4090(
@@ -1480,44 +1589,63 @@ def cmd_transfer(args: argparse.Namespace) -> None:
     }
     orch.write_status(state)
 
-    need_bjd = any(str(m.get("source", "nxb")).lower() == "bjd" for m in models)
-    orch.sync_self(need_bjd=need_bjd)
-    if args.min_nvme_free_gib > 0:
-        orch.check_4090_nvme_space(args.min_nvme_free_gib)
-
-    prep_futures: dict[str, Future[Path]] = {}
-    with ThreadPoolExecutor(max_workers=1) as prep_pool:
-        for spec in models:
-            prep_futures[spec["name"]] = prep_pool.submit(orch.prepare_pack_on_nxb, spec, args.pull_streams)
-
+    try:
+        # Check 4090 .READY upfront so already-published models skip BJD/NXB packing & pulling.
+        pending_models: list[dict[str, Any]] = []
         for spec in models:
             name = spec["name"]
-            state["phase"] = f"waiting_prepare:{name}"
-            state["models"][name]["status"] = "preparing"
-            orch.write_status(state)
+            ready_payload = orch.check_4090_already_ready(name)
+            if ready_payload is not None:
+                logging.info("[skip] Already verified on 4090 NVMe (skipping pack/pull): %s", name)
+                state["models"][name] = {"status": "ready", **ready_payload}
+                orch.write_status(state)
+            else:
+                pending_models.append(spec)
 
-            local_dir = prep_futures[name].result()
-            state["phase"] = f"push_and_assemble:{name}"
-            state["models"][name]["status"] = "pushing"
-            orch.write_status(state)
+        need_bjd = any(str(m.get("source", "nxb")).lower() == "bjd" for m in pending_models)
+        if pending_models or retains:
+            orch.sync_self(need_bjd=need_bjd)
+            if args.min_nvme_free_gib > 0:
+                orch.check_4090_nvme_space(args.min_nvme_free_gib)
 
-            res = orch.push_and_assemble(spec, local_dir, lanes=args.push_lanes)
+        prep_futures: dict[str, Future[Path]] = {}
+        with ThreadPoolExecutor(max_workers=1) as prep_pool:
+            for spec in pending_models:
+                prep_futures[spec["name"]] = prep_pool.submit(orch.prepare_pack_on_nxb, spec, args.pull_streams)
+
+            for spec in pending_models:
+                name = spec["name"]
+                state["phase"] = f"waiting_prepare:{name}"
+                state["models"][name]["status"] = "preparing"
+                orch.write_status(state)
+
+                local_dir = prep_futures[name].result()
+                state["phase"] = f"push_and_assemble:{name}"
+                state["models"][name]["status"] = "pushing"
+                orch.write_status(state)
+
+                res = orch.push_and_assemble(spec, local_dir, lanes=args.push_lanes)
+                state["models"][name] = {"status": "ready", **res}
+                orch.write_status(state)
+
+        for rspec in retains:
+            name = rspec["name"]
+            state["phase"] = f"build_retain:{name}"
+            state["models"][name]["status"] = "building_local"
+            orch.write_status(state)
+            res = orch.run_remote_retain(rspec)
             state["models"][name] = {"status": "ready", **res}
             orch.write_status(state)
 
-    for rspec in retains:
-        name = rspec["name"]
-        state["phase"] = f"build_retain:{name}"
-        state["models"][name]["status"] = "building_local"
+        state["phase"] = "done"
         orch.write_status(state)
-        res = orch.run_remote_retain(rspec)
-        state["models"][name] = {"status": "ready", **res}
+        total = len(models) + len(retains)
+        logging.info("ALL_MODELS_READY (%d/%d)", total, total)
+    except Exception as exc:
+        state["phase"] = "failed"
+        state["error"] = str(exc)
         orch.write_status(state)
-
-    state["phase"] = "done"
-    orch.write_status(state)
-    total = len(models) + len(retains)
-    logging.info("ALL_MODELS_READY (%d/%d)", total, total)
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:

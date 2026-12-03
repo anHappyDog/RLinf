@@ -289,6 +289,14 @@ def _is_missing_value(cfg: DictConfig, key: str) -> bool:
         return True
 
 
+def _as_path_or_none(val: Any) -> Path | None:
+    if isinstance(val, Path):
+        return val
+    if isinstance(val, str) and val.strip():
+        return Path(val)
+    return None
+
+
 def _resolve_weights_file(ckpt: Path) -> Path:
     if ckpt.is_file():
         return ckpt
@@ -320,6 +328,47 @@ def _load_converted_sd(ckpt: Path) -> dict[str, torch.Tensor]:
                 torch.load(str(weights_file), map_location="cpu", weights_only=False)
             )
     return _convert_official_openpi_keys(_normalize_state_dict(raw), str(weights_file))
+
+
+def _inspect_converted_key_count(ckpt: Path) -> int:
+    """Count converted tensor keys without materializing full payloads in RAM."""
+    weights_file = _resolve_weights_file(ckpt)
+    if weights_file.suffix == ".safetensors":
+        with safetensors.safe_open(
+            str(weights_file), framework="pt", device="cpu"
+        ) as handle:
+            raw_keys = list(handle.keys())
+        norm_keys = _normalize_state_dict({k: None for k in raw_keys})
+        if not any(k.startswith("paligemma_with_expert.") for k in norm_keys):
+            return len(norm_keys)
+        return len(_load_converted_sd(ckpt))
+
+    try:
+        raw = as_state_dict(
+            torch.load(
+                str(weights_file),
+                map_location="meta",
+                weights_only=True,
+                mmap=True,
+            )
+        )
+    except Exception:
+        try:
+            raw = as_state_dict(
+                torch.load(
+                    str(weights_file),
+                    map_location="cpu",
+                    weights_only=True,
+                    mmap=True,
+                )
+            )
+        except Exception:
+            return len(_load_converted_sd(ckpt))
+
+    norm = _normalize_state_dict(raw)
+    if not any(k.startswith("paligemma_with_expert.") for k in norm):
+        return len(norm)
+    return len(_load_converted_sd(ckpt))
 
 
 def _find_checkpoint_qtarget_json(ckpt: Path) -> Path | None:
@@ -500,16 +549,8 @@ def load_hydra_cfg(
     if not config_path.is_file():
         raise FileNotFoundError(f"Config YAML not found: {config_path}")
 
-    hydra_overrides: list[str] = []
-    for raw_ov in overrides or []:
-        ov = raw_ov.strip()
-        if not ov:
-            continue
-        if ov.startswith(("+", "~")):
-            hydra_overrides.append(ov)
-        else:
-            # Accept bare dotlist keys even for struct-added fields (e.g. from legacy callers)
-            hydra_overrides.append(f"++{ov}")
+    # Pass overrides verbatim so Hydra struct mode rejects misspelled bare keys.
+    hydra_overrides = [ov.strip() for ov in (overrides or []) if ov.strip()]
 
     GlobalHydra.instance().clear()
     with initialize_config_dir(
@@ -532,6 +573,7 @@ def validate_data_contract(
     frames_per_episode: int = DEFAULT_FRAMES_PER_EPISODE,
     max_state_gt3_rate: float = DEFAULT_MAX_STATE_GT3_RATE,
     max_action_gt3_rate: float = DEFAULT_MAX_ACTION_GT3_RATE,
+    numeric_cache_dir: Path | str | None = None,
 ) -> tuple[list[str], DataContractReport, dict[str, Any] | None]:
     """Verify dataset contract hashes, action schema consistency, and real batch stats."""
     errs: list[str] = []
@@ -668,12 +710,14 @@ def validate_data_contract(
 
     # 1e. Real CanonicalQtargetDataset batch outlier & finiteness audit
     try:
-        ds = CanonicalQtargetDataset(
-            dataset_dir,
-            model_path=model_path,
-            split="train",
-            action_horizon=action_horizon,
-        )
+        ds_kwargs: dict[str, Any] = {
+            "model_path": model_path,
+            "split": "train",
+            "action_horizon": action_horizon,
+        }
+        if numeric_cache_dir is not None:
+            ds_kwargs["numeric_cache_dir"] = numeric_cache_dir
+        ds = CanonicalQtargetDataset(dataset_dir, **ds_kwargs)
     except Exception as exc:
         errs.append(
             f"[Layer 1: Data] Failed to initialize CanonicalQtargetDataset({dataset_dir}): {exc}"
@@ -1136,16 +1180,23 @@ def validate_cross_config(
     raw_qtarget_dir = _safe_select(
         cfg, "actor.model.openpi.qtarget_manifest_dir", default=None
     )
-    if raw_train_path is not None:
-        train_path_resolved = Path(str(raw_train_path)).resolve()
+    train_path = _as_path_or_none(raw_train_path)
+    qtarget_path = _as_path_or_none(raw_qtarget_dir)
+    if train_path is not None:
+        train_path_resolved = train_path.resolve()
         if train_path_resolved != dataset_dir.resolve():
             errs.append(
                 f"[Layer 3: Cross] data.train_data_paths ({train_path_resolved}) "
                 f"does not match validated dataset ({dataset_dir.resolve()})."
             )
-    if raw_qtarget_dir is not None and raw_train_path is not None:
-        qt_resolved = Path(str(raw_qtarget_dir)).resolve()
-        tp_resolved = Path(str(raw_train_path)).resolve()
+    elif raw_train_path is not None:
+        errs.append(
+            f"[Layer 3: Cross] data.train_data_paths must be a single path string "
+            f"for canonical_qtarget SFT, got {type(raw_train_path).__name__}."
+        )
+    if qtarget_path is not None and train_path is not None:
+        qt_resolved = qtarget_path.resolve()
+        tp_resolved = train_path.resolve()
         report.qtarget_manifest_matches_train_path = qt_resolved == tp_resolved
         if not report.qtarget_manifest_matches_train_path:
             errs.append(
@@ -1156,6 +1207,12 @@ def validate_cross_config(
         report.qtarget_manifest_matches_train_path = False
         errs.append(
             "[Layer 3: Cross] actor.model.openpi.qtarget_manifest_dir is unset for canonical_qtarget SFT."
+        )
+    elif qtarget_path is None:
+        report.qtarget_manifest_matches_train_path = False
+        errs.append(
+            f"[Layer 3: Cross] actor.model.openpi.qtarget_manifest_dir must be a single path string, "
+            f"got {type(raw_qtarget_dir).__name__}."
         )
 
     # 3c. actor.model.action_dim / num_action_chunks / action_horizon match dataset normalization.json
@@ -1290,110 +1347,122 @@ def validate_cross_config(
     )
 
     if should_audit_tensors:
-        sd_init = _load_converted_sd(model_path)
-        report.tensor_count = len(sd_init)
-        if len(sd_init) != expected_total_tensors:
-            errs.append(
-                f"[Layer 3: Cross] Expected {expected_total_tensors} tensors in {model_path}, "
-                f"found {len(sd_init)}."
-            )
-
-        model_resolved = model_path.resolve()
-        sd_base: dict[str, torch.Tensor] | None = None
-        if effective_base_ckpt is not None:
-            if not effective_base_ckpt.exists():
+        if effective_base_ckpt is None and stage1_ckpt is None:
+            n_keys = _inspect_converted_key_count(model_path)
+            report.tensor_count = n_keys
+            if n_keys != expected_total_tensors:
                 errs.append(
-                    f"[Layer 3: Cross] Base checkpoint does not exist: {effective_base_ckpt}"
+                    f"[Layer 3: Cross] Expected {expected_total_tensors} tensors in {model_path}, "
+                    f"found {n_keys}."
                 )
-            elif effective_base_ckpt.resolve() == model_resolved:
-                sd_base = sd_init
-            else:
-                sd_base = _load_converted_sd(effective_base_ckpt)
-
-        sd_s1: dict[str, torch.Tensor] | None = None
-        if stage1_ckpt is not None:
-            if stage1_ckpt.resolve() == model_resolved:
-                sd_s1 = sd_init
-            elif effective_base_ckpt is not None and stage1_ckpt.resolve() == effective_base_ckpt.resolve():
-                sd_s1 = sd_base
-            else:
-                sd_s1 = _load_converted_sd(stage1_ckpt)
-
-        if sd_base is not None and set(sd_init) != set(sd_base):
-            errs.append(
-                f"[Layer 3: Cross] Tensor key set mismatch between model_path ({len(sd_init)}) "
-                f"and base_ckpt ({len(sd_base)})."
-            )
-        if sd_s1 is not None and set(sd_init) != set(sd_s1):
-            errs.append(
-                f"[Layer 3: Cross] Tensor key set mismatch between model_path ({len(sd_init)}) "
-                f"and stage1_ckpt ({len(sd_s1)})."
-            )
-
-        if sd_base is not None and set(sd_init) == set(sd_base):
-            vlm_l10_17_base = True
-            ae_l10_17_base = True
-            vlm_l0_9_s1 = True if sd_s1 is not None else None
-            ae_l0_9_s1 = True if sd_s1 is not None else None
-            unexplained_keys: list[str] = []
-
-            for k in sorted(sd_init.keys()):
-                t_init = sd_init[k]
-                eq_base = torch.equal(t_init, sd_base[k].to(t_init.dtype))
-                eq_s1 = (
-                    torch.equal(t_init, sd_s1[k].to(t_init.dtype))
-                    if sd_s1 is not None and k in sd_s1
-                    else None
+        else:
+            sd_init = _load_converted_sd(model_path)
+            report.tensor_count = len(sd_init)
+            if len(sd_init) != expected_total_tensors:
+                errs.append(
+                    f"[Layer 3: Cross] Expected {expected_total_tensors} tensors in {model_path}, "
+                    f"found {len(sd_init)}."
                 )
 
-                if k == "llm.final_norms.0.scale":
-                    if not eq_base:
-                        vlm_l10_17_base = False
-                elif k.startswith("llm.layers."):
-                    lidx = int(k.split(".")[2])
-                    if lidx >= 10:
-                        if _is_vlm_layer_key(k, lidx) and not eq_base:
+            model_resolved = model_path.resolve()
+            sd_base: dict[str, torch.Tensor] | None = None
+            if effective_base_ckpt is not None:
+                if not effective_base_ckpt.exists():
+                    errs.append(
+                        f"[Layer 3: Cross] Base checkpoint does not exist: {effective_base_ckpt}"
+                    )
+                elif effective_base_ckpt.resolve() == model_resolved:
+                    sd_base = sd_init
+                else:
+                    sd_base = _load_converted_sd(effective_base_ckpt)
+
+            sd_s1: dict[str, torch.Tensor] | None = None
+            if stage1_ckpt is not None:
+                if stage1_ckpt.resolve() == model_resolved:
+                    sd_s1 = sd_init
+                elif (
+                    effective_base_ckpt is not None
+                    and stage1_ckpt.resolve() == effective_base_ckpt.resolve()
+                ):
+                    sd_s1 = sd_base
+                else:
+                    sd_s1 = _load_converted_sd(stage1_ckpt)
+
+            if sd_base is not None and set(sd_init) != set(sd_base):
+                errs.append(
+                    f"[Layer 3: Cross] Tensor key set mismatch between model_path ({len(sd_init)}) "
+                    f"and base_ckpt ({len(sd_base)})."
+                )
+            if sd_s1 is not None and set(sd_init) != set(sd_s1):
+                errs.append(
+                    f"[Layer 3: Cross] Tensor key set mismatch between model_path ({len(sd_init)}) "
+                    f"and stage1_ckpt ({len(sd_s1)})."
+                )
+
+            if sd_base is not None and set(sd_init) == set(sd_base):
+                vlm_l10_17_base = True
+                ae_l10_17_base = True
+                vlm_l0_9_s1 = True if sd_s1 is not None else None
+                ae_l0_9_s1 = True if sd_s1 is not None else None
+                unexplained_keys: list[str] = []
+
+                for k in sorted(sd_init.keys()):
+                    t_init = sd_init[k]
+                    eq_base = torch.equal(t_init, sd_base[k].to(t_init.dtype))
+                    eq_s1 = (
+                        torch.equal(t_init, sd_s1[k].to(t_init.dtype))
+                        if sd_s1 is not None and k in sd_s1
+                        else None
+                    )
+
+                    if k == "llm.final_norms.0.scale":
+                        if not eq_base:
                             vlm_l10_17_base = False
-                        if _is_ae_layer_key(k, lidx) and not eq_base:
-                            ae_l10_17_base = False
-                    else:
-                        if sd_s1 is not None:
-                            if _is_vlm_layer_key(k, lidx) and not eq_s1:
-                                vlm_l0_9_s1 = False
-                            if _is_ae_layer_key(k, lidx) and not eq_s1:
-                                ae_l0_9_s1 = False
+                    elif k.startswith("llm.layers."):
+                        lidx = int(k.split(".")[2])
+                        if lidx >= 10:
+                            if _is_vlm_layer_key(k, lidx) and not eq_base:
+                                vlm_l10_17_base = False
+                            if _is_ae_layer_key(k, lidx) and not eq_base:
+                                ae_l10_17_base = False
+                        else:
+                            if sd_s1 is not None:
+                                if _is_vlm_layer_key(k, lidx) and not eq_s1:
+                                    vlm_l0_9_s1 = False
+                                if _is_ae_layer_key(k, lidx) and not eq_s1:
+                                    ae_l0_9_s1 = False
 
-                if sd_s1 is not None and not eq_base and not eq_s1:
-                    # Only AE L10-17 2D projection weights may differ from both base and Stage-1 (SVD-projected)
-                    if not _is_ae_2d_proj_key(k, min_layer=10):
-                        unexplained_keys.append(k)
+                    if sd_s1 is not None and not eq_base and not eq_s1:
+                        # Only AE L10-17 2D projection weights may differ from both base and Stage-1 (SVD-projected)
+                        if not _is_ae_2d_proj_key(k, min_layer=10):
+                            unexplained_keys.append(k)
 
-            report.vlm_l10_17_is_base = vlm_l10_17_base
-            report.ae_l10_17_is_base = ae_l10_17_base
-            report.vlm_l0_9_matches_stage1 = vlm_l0_9_s1
-            report.ae_l0_9_matches_stage1 = ae_l0_9_s1
+                report.vlm_l10_17_is_base = vlm_l10_17_base
+                report.ae_l10_17_is_base = ae_l10_17_base
+                report.vlm_l0_9_matches_stage1 = vlm_l0_9_s1
+                report.ae_l0_9_matches_stage1 = ae_l0_9_s1
 
-            if sd_s1 is not None and ae_l0_9_s1 is False:
-                errs.append(
-                    "[Layer 3: Cross] AE L0-9 tensors in model_path do NOT match stage1_ckpt!"
-                )
-            if sd_s1 is not None and unexplained_keys:
-                errs.append(
-                    f"[Layer 3: Cross] {len(unexplained_keys)}/667 non-AE-proj tensor(s) in "
-                    f"model_path match neither base_ckpt nor stage1_ckpt: "
-                    f"{unexplained_keys[:5]}"
-                )
-            if (
-                vlm_l10_17_base
-                and ae_every > 0
-                and ae_shrink < 1.0
-                and not ae_l10_17_base
-            ):
-                errs.append(
-                    "[Layer 3: Cross] Anchor mismatch (non-bypassable): VLM L10-17 is reset "
-                    f"to base, but AE L10-17 != base while ae_lowrank_every={ae_every} and "
-                    f"ae_prox_shrink={ae_shrink} would pull AE L10-17 toward drifted Stage-1!"
-                )
+                if sd_s1 is not None and ae_l0_9_s1 is False:
+                    errs.append(
+                        "[Layer 3: Cross] AE L0-9 tensors in model_path do NOT match stage1_ckpt!"
+                    )
+                if sd_s1 is not None and unexplained_keys:
+                    errs.append(
+                        f"[Layer 3: Cross] {len(unexplained_keys)}/667 non-AE-proj tensor(s) in "
+                        f"model_path match neither base_ckpt nor stage1_ckpt: "
+                        f"{unexplained_keys[:5]}"
+                    )
+                if (
+                    vlm_l10_17_base
+                    and ae_every > 0
+                    and ae_shrink < 1.0
+                    and not ae_l10_17_base
+                ):
+                    errs.append(
+                        "[Layer 3: Cross] Anchor mismatch (non-bypassable): VLM L10-17 is reset "
+                        f"to base, but AE L10-17 != base while ae_lowrank_every={ae_every} and "
+                        f"ae_prox_shrink={ae_shrink} would pull AE L10-17 toward drifted Stage-1!"
+                    )
 
     return errs, report
 
@@ -1409,12 +1478,15 @@ def _is_canonical_qtarget_cfg(cfg: DictConfig) -> bool:
     if data_type == "official_mixture" and recipe == "canonical_qtarget":
         return True
     raw_ds = _safe_select(cfg, "data.train_data_paths", default=None)
-    if raw_ds is not None:
-        ds_dir = Path(str(raw_ds))
-        if (ds_dir / "normalization.json").is_file() and (
-            ds_dir / "contract.json"
-        ).is_file():
-            return True
+    ds_dir = _as_path_or_none(raw_ds)
+    if ds_dir is not None:
+        try:
+            if (ds_dir / "normalization.json").is_file() and (
+                ds_dir / "contract.json"
+            ).is_file():
+                return True
+        except OSError:
+            return False
     return False
 
 
@@ -1441,8 +1513,8 @@ def validate_sft_contract(
     # Resolve dataset_dir & model_path for Layers 1 & 3
     cfg_dataset = _safe_select(cfg, "data.train_data_paths", default=None)
     cfg_model = _safe_select(cfg, "actor.model.model_path", default=None)
-    eff_dataset = dataset_dir or (Path(str(cfg_dataset)) if cfg_dataset else None)
-    eff_model = model_path or (Path(str(cfg_model)) if cfg_model else None)
+    eff_dataset = dataset_dir or _as_path_or_none(cfg_dataset)
+    eff_model = model_path or _as_path_or_none(cfg_model)
     report.model_path = eff_model
 
     run_data_and_cross = (
@@ -1450,9 +1522,15 @@ def validate_sft_contract(
     )
     if run_data_and_cross:
         if eff_dataset is None:
-            report.errors.append(
-                "[Layer 1: Data] data.train_data_paths is missing for canonical_qtarget SFT."
-            )
+            if cfg_dataset is not None:
+                report.errors.append(
+                    f"[Layer 1: Data] data.train_data_paths must be a single dataset "
+                    f"directory path for canonical_qtarget SFT, got {type(cfg_dataset).__name__}."
+                )
+            else:
+                report.errors.append(
+                    "[Layer 1: Data] data.train_data_paths is missing for canonical_qtarget SFT."
+                )
             return report
         if eff_model is None:
             report.errors.append(
@@ -1460,11 +1538,15 @@ def validate_sft_contract(
             )
             return report
 
+        numeric_cache_dir = _as_path_or_none(
+            _safe_select(cfg, "data.official.numeric_cache_dir", default=None)
+        )
         data_errs, data_report, dataset_norm = validate_data_contract(
             eff_dataset,
             eff_model,
             sample_episodes=sample_episodes,
             frames_per_episode=frames_per_episode,
+            numeric_cache_dir=numeric_cache_dir,
         )
         report.data = data_report
         report.errors.extend(data_errs)

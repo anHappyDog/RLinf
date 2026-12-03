@@ -19,6 +19,8 @@ from collections.abc import Callable
 import numpy as np
 from PIL import Image, ImageFilter
 
+_UINT8_UNIT = np.arange(256, dtype=np.float32)[:, None] / 255.0
+
 
 def augment_sim2real_image(
     image: np.ndarray,
@@ -85,15 +87,26 @@ def augment_sim2real_image(
         out = np.asarray(warped)[pad_y : pad_y + h, pad_x : pad_x + w]
 
     if photometric_aug:
-        arr = out.astype(np.float32) / 255.0
         gains = rng.uniform(0.82, 1.18, size=(1, 1, 3)).astype(np.float32)
-        arr = np.clip(arr * gains, 0.0, 1.0)
         gamma = float(rng.uniform(0.75, 1.30))
-        arr = np.power(arr, gamma) * 255.0 + float(rng.uniform(-15.0, 15.0))
+        offset = float(rng.uniform(-15.0, 15.0))
+        lut_f = (
+            np.power(np.clip(_UINT8_UNIT * gains.reshape(1, 3), 0.0, 1.0), gamma)
+            * 255.0
+            + offset
+        )
         if rng.random() < 0.5:
             sigma = float(rng.uniform(2.0, 8.0))
-            arr = arr + rng.normal(0.0, sigma, size=arr.shape).astype(np.float32)
-        out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+            arr = np.empty(out.shape, dtype=np.float32)
+            for ch in range(3):
+                np.take(lut_f[:, ch], out[..., ch], out=arr[..., ch])
+            arr += rng.normal(0.0, sigma, size=out.shape).astype(np.float32)
+            out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+        else:
+            lut_u8 = np.clip(lut_f, 0.0, 255.0).astype(np.uint8)
+            out = np.asarray(
+                Image.fromarray(out).point(lut_u8.T.ravel().tolist())
+            )
         if rng.random() < 0.25:
             radius = float(rng.uniform(0.4, 1.1))
             out = np.asarray(

@@ -46,6 +46,7 @@ if str(_SFT_DIR) not in sys.path:
     sys.path.insert(0, str(_SFT_DIR))
 
 from surgical_reset_ckpt import (  # noqa: E402
+    _is_ae_2d_proj_key,
     _is_reset_ae_key,
     _is_reset_vlm_key,
     _load_converted_sd,
@@ -194,6 +195,7 @@ def audit_surgical_reset_ckpt(
     vlm_keep_end: int,
     ae_svd_rank: int,
     ae_reset_start_layer: int,
+    ae_svd_start_layer: int = 10,
     expected_total_tensors: int = 667,
 ) -> dict[str, Any]:
     """Verify full tensor parity and native canonical_qtarget.json SHA256."""
@@ -215,6 +217,7 @@ def audit_surgical_reset_ckpt(
 
     reset_vlm = 0
     reset_ae = 0
+    ae_svd_proj = 0
     kept_s1 = 0
     for k in sorted(sd_out.keys()):
         if _is_reset_vlm_key(k, vlm_keep_end, num_vlm_layers=num_vlm_layers):
@@ -225,11 +228,11 @@ def audit_surgical_reset_ckpt(
             if not torch.equal(sd_out[k], sd_base[k].to(sd_out[k].dtype)):
                 raise AssertionError(f"Reset AE tensor mismatch vs base: {k}")
             reset_ae += 1
-        elif ae_svd_rank == 0:
+        elif ae_svd_rank > 0 and _is_ae_2d_proj_key(k, ae_svd_start_layer):
+            ae_svd_proj += 1
+        else:
             if not torch.equal(sd_out[k], sd_s1[k].to(sd_out[k].dtype)):
                 raise AssertionError(f"Retained Stage-1 tensor mismatch: {k}")
-            kept_s1 += 1
-        else:
             kept_s1 += 1
 
     out_qt = out_ckpt / "actor/upstream_assets/canonical_qtarget.json"
@@ -269,14 +272,15 @@ def audit_surgical_reset_ckpt(
         "total_tensors": len(sd_out),
         "reset_vlm_tensors": reset_vlm,
         "reset_ae_tensors": reset_ae,
+        "ae_svd_proj_tensors": ae_svd_proj,
         "kept_stage1_tensors": kept_s1,
         "canonical_qtarget_sha256": out_sha,
         "statistics_anchors_sha256": qt_norm.get("statistics_anchors_sha256"),
     }
     _log(
         f"SURGICAL RESET AUDIT PASSED ({len(sd_out)}/{expected_total_tensors} tensors): "
-        f"reset_vlm={reset_vlm}, reset_ae={reset_ae}, kept_stage1={kept_s1}, "
-        f"canonical_qtarget_sha256={out_sha[:16]}"
+        f"reset_vlm={reset_vlm}, reset_ae={reset_ae}, ae_svd_proj={ae_svd_proj}, "
+        f"kept_stage1={kept_s1}, canonical_qtarget_sha256={out_sha[:16]}"
     )
     return summary
 
@@ -308,7 +312,7 @@ def run_preflight(
     if stage1_ckpt is not None:
         cmd.extend(["--stage1-ckpt", str(stage1_ckpt)])
     for ov in overrides:
-        cmd.extend(["--override", ov.lstrip("+")])
+        cmd.extend(["--override", ov])
     subprocess.run(cmd, env=env, check=True)
 
 
@@ -335,6 +339,13 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
         job_dir = queue_root / "runs" / f"{job['id']}_{job['experiment_name']}"
         overrides = _job_overrides(manifest, job, job_dir)
         resolved = validate_hydra_compose(job["config_name"], overrides)
+        manifest_max_steps = int(job["max_steps"])
+        resolved_max_steps = resolved.get("max_steps")
+        if resolved_max_steps is None or int(resolved_max_steps) != manifest_max_steps:
+            raise ValueError(
+                f"Job [{job['id']} {job['experiment_name']}] manifest max_steps="
+                f"{manifest_max_steps} != Hydra-resolved runner.max_steps={resolved_max_steps}"
+            )
         _log(f"  Hydra compose OK [{job['id']} {job['experiment_name']}]: {resolved}")
 
     if dry_run:
@@ -371,9 +382,11 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
         f"(PID={os.getpid()}, RAY_ADDRESS={env['RAY_ADDRESS']})"
     )
 
+    active_job_id: str | None = None
     try:
         for job in manifest["jobs"]:
             job_id = job["id"]
+            active_job_id = job_id
             exp_name = job["experiment_name"]
             max_steps = int(job["max_steps"])
             dataset_path = Path(job["dataset"])
@@ -397,6 +410,7 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
                     job_state="skipped",
                     note="already_completed",
                 )
+                active_job_id = None
                 continue
 
             # Optional surgical reset build + 667/667 tensor & canonical_qtarget audit
@@ -404,6 +418,7 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
             if reset_spec is not None:
                 src_ckpt = Path(reset_spec["stage1_ckpt"])
                 out_ckpt = Path(reset_spec["output"])
+                ae_svd_start_layer = int(reset_spec.get("ae_svd_start_layer", 10))
                 if not (src_ckpt / "CHECKPOINT_COMPLETE.json").is_file():
                     raise FileNotFoundError(
                         f"Missing Stage-1 CHECKPOINT_COMPLETE.json at {src_ckpt}"
@@ -412,26 +427,30 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
                     _log(
                         f"Building surgical reset init for {job_id} from {src_ckpt} -> {out_ckpt}"
                     )
-                    subprocess.run(
-                        [
-                            python_bin,
-                            str(_SFT_DIR / "surgical_reset_ckpt.py"),
-                            "--stage1-ckpt",
-                            str(src_ckpt),
-                            "--base-ckpt",
-                            str(base_ckpt),
-                            "--output",
-                            str(out_ckpt),
-                            "--vlm-keep-end",
-                            str(reset_spec.get("vlm_keep_end", 9)),
-                            "--ae-svd-rank",
-                            str(reset_spec.get("ae_svd_rank", 0)),
-                            "--ae-reset-start-layer",
-                            str(reset_spec.get("ae_reset_start_layer", -1)),
-                        ],
-                        env=env,
-                        check=True,
-                    )
+                    reset_cmd = [
+                        python_bin,
+                        str(_SFT_DIR / "surgical_reset_ckpt.py"),
+                        "--stage1-ckpt",
+                        str(src_ckpt),
+                        "--base-ckpt",
+                        str(base_ckpt),
+                        "--output",
+                        str(out_ckpt),
+                        "--vlm-keep-end",
+                        str(reset_spec.get("vlm_keep_end", 9)),
+                        "--ae-svd-rank",
+                        str(reset_spec.get("ae_svd_rank", 0)),
+                        "--ae-reset-start-layer",
+                        str(reset_spec.get("ae_reset_start_layer", -1)),
+                    ]
+                    if (
+                        "ae_svd_start_layer" in reset_spec
+                        and reset_spec["ae_svd_start_layer"] is not None
+                    ):
+                        reset_cmd.extend(
+                            ["--ae-svd-start-layer", str(ae_svd_start_layer)]
+                        )
+                    subprocess.run(reset_cmd, env=env, check=True)
                 audit_surgical_reset_ckpt(
                     out_ckpt=out_ckpt,
                     stage1_ckpt=src_ckpt,
@@ -440,6 +459,7 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
                     vlm_keep_end=int(reset_spec.get("vlm_keep_end", 9)),
                     ae_svd_rank=int(reset_spec.get("ae_svd_rank", 0)),
                     ae_reset_start_layer=int(reset_spec.get("ae_reset_start_layer", -1)),
+                    ae_svd_start_layer=ae_svd_start_layer,
                     expected_total_tensors=int(
                         reset_spec.get("expected_total_tensors", 667)
                     ),
@@ -490,11 +510,20 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
                 job_state="completed",
                 note=f"verified_{final_marker}",
             )
+            active_job_id = None
 
         _update_manifest(manifest_path, "queue_done")
         _log("ALL QUEUE JOBS COMPLETED CLEANLY!")
     except Exception as exc:
         _log(f"ERROR: queue aborted: {exc}")
+        if active_job_id is not None:
+            _update_manifest(
+                manifest_path,
+                "job_update",
+                job_id=active_job_id,
+                job_state="failed",
+                note=str(exc),
+            )
         _update_manifest(manifest_path, "queue_failed", note=str(exc))
         raise
 

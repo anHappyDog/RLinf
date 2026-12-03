@@ -620,12 +620,19 @@ def build_official_mixture_sft_dataloader(
         settings.get("recipe") == "canonical_qtarget"
         and cfg.actor.model.model_type == "openpi"
     ):
-        input_model = replace(
-            input_model,
-            action_horizon=int(
-                cfg.actor.model.openpi.get("action_horizon", input_model.action_horizon)
+        openpi_cfg = cfg.actor.model.openpi
+        overrides: dict[str, Any] = {
+            "action_horizon": int(
+                openpi_cfg.get("action_horizon", input_model.action_horizon)
             ),
-        )
+        }
+        discrete_state_input = openpi_cfg.get("discrete_state_input")
+        if discrete_state_input is not None:
+            overrides["discrete_state_input"] = bool(discrete_state_input)
+        max_token_len = openpi_cfg.get("max_token_len")
+        if max_token_len is not None:
+            overrides["max_token_len"] = int(max_token_len)
+        input_model = replace(input_model, **overrides)
     dataset_kwargs = {
         "model_path": model_path,
         "action_horizon": input_model.action_horizon,
