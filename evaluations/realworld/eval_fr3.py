@@ -1128,23 +1128,31 @@ print(json.dumps(info, indent=2, ensure_ascii=False))
 if dry_flag:
     sys.exit(0)
 
-from rlinf.robotics.robots.franka.franky import FrankyArm
+from rlinf.robotics.parts.arms.franky import FrankyArm
+from rlinf.robotics.parts.end_effectors.grippers.robotiq import RobotiqGripper
+
+if open_flag and info["gripper_connection"]:
+    gripper = RobotiqGripper(
+        port=info["gripper_connection"],
+        **info["end_effector_config"],
+    )
+    try:
+        gripper.connect()
+        gripper.open()
+        time.sleep(0.3)
+    finally:
+        gripper.disconnect()
 
 arm = FrankyArm(
     robot_ip=info["robot_ip"],
     realtime_config=info["realtime_config"],
-    gripper_connection=info["gripper_connection"],
-    end_effector_config=info["end_effector_config"],
 )
 try:
     arm.connect()
-    if open_flag and getattr(arm, "_gripper", None) is not None:
-        arm._gripper.open()
-        time.sleep(0.3)
-    arm.move_to_joint_pose(qpos)
+    arm.reset_joint(qpos)
     print("FR3 homed successfully.")
 finally:
-    arm.close()
+    arm.disconnect()
 """
 
 
