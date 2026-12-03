@@ -67,6 +67,11 @@ class CkptSpec:
     name: str
     path: Path
     lm_merge_alpha: float | None = None
+    merge_mode: str | None = None
+
+    @property
+    def has_inline_merge(self) -> bool:
+        return self.lm_merge_alpha is not None or self.merge_mode is not None
 
 
 def now_utc() -> str:
@@ -80,22 +85,104 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
+def compute_vlm_merge_alpha(pname: str, merge_mode: str, num_layers: int = 18) -> float | None:
+    """Return interpolation alpha in [0, 1] (0=base, 1=ft) for a parameter, or None if untouched.
+
+    Supported merge_mode strings:
+      - 'lm_alpha:<float>': RETAIN LM-only merge (146 VLM LM keys; SigLIP & AE untouched)
+      - 'hardreset_l10_17': Inverted-polarity reset (VLM L10..17 + final_norms.0 = base; SigLIP + L0..9 + AE untouched)
+      - 'forward_l0_9': Forward-polarity reset (SigLIP + embedder + VLM L0..9 = base; L10..17 + AE untouched)
+      - 'siglip_only_base': Revert only SigLIP img.* to base (331 keys)
+      - 'lines_ramp:<a0>:<a1>' (or 'lines_ramp' defaulting to 0.1:0.9): SigLIP=base, embedder=a0,
+        VLM L0..L17 linearly ramped a0 -> a1, final_norms.0=a1; AE untouched
+    """
+    if merge_mode.startswith("lm_alpha:"):
+        alpha = float(merge_mode.split(":", 1)[1])
+        if not (0.0 <= alpha <= 1.0):
+            raise ValueError(f"lm_alpha must be in [0, 1], got {alpha}")
+        if is_vlm_key(pname) and not pname.startswith("img."):
+            return alpha
+        return None
+
+    if merge_mode == "siglip_only_base":
+        return 0.0 if pname.startswith("img.") else None
+
+    layer_idx: int | None = None
+    is_vlm_layer = False
+    if pname.startswith("llm.layers."):
+        parts = pname.split(".", 3)
+        if len(parts) == 4 and parts[2].isdigit():
+            layer_idx = int(parts[2])
+            rest = parts[3]
+            is_vlm_layer = (
+                (".0." in ("." + rest))
+                or rest.endswith(".0.scale")
+                or rest.endswith(".0.weight")
+                or rest.startswith("mlps.0.")
+            )
+
+    if merge_mode == "hardreset_l10_17":
+        if pname == "llm.final_norms.0.scale":
+            return 0.0
+        if is_vlm_layer and layer_idx is not None and layer_idx >= 10:
+            return 0.0
+        return None
+
+    if merge_mode == "forward_l0_9":
+        if pname.startswith("img.") or pname == "llm.embedder.embedding.weight":
+            return 0.0
+        if is_vlm_layer and layer_idx is not None and layer_idx <= 9:
+            return 0.0
+        return None
+
+    if merge_mode == "lines_ramp" or merge_mode.startswith("lines_ramp:"):
+        if merge_mode == "lines_ramp":
+            a0, a1 = 0.1, 0.9
+        else:
+            parts = merge_mode.split(":")
+            if len(parts) != 3:
+                raise ValueError(f"Invalid lines_ramp spec (expected lines_ramp:<a0>:<a1>): {merge_mode!r}")
+            a0, a1 = float(parts[1]), float(parts[2])
+        if not (0.0 <= a0 <= 1.0 and 0.0 <= a1 <= 1.0):
+            raise ValueError(f"lines_ramp bounds must be in [0, 1], got ({a0}, {a1})")
+        if pname.startswith("img."):
+            return 0.0
+        if pname == "llm.embedder.embedding.weight":
+            return a0
+        if pname == "llm.final_norms.0.scale":
+            return a1
+        if is_vlm_layer and layer_idx is not None:
+            denom = max(num_layers - 1, 1)
+            return a0 + (a1 - a0) * (layer_idx / denom)
+        return None
+
+    raise ValueError(f"Unknown @merge mode: {merge_mode!r}")
+
+
 def parse_ckpt_spec(raw: str) -> CkptSpec:
-    """Parse 'name=path' or 'name=path@lm_alpha=0.6'."""
+    """Parse 'name=path', 'name=path@lm_alpha=0.6', or 'name=path@merge=<mode>'."""
     if "=" not in raw:
-        raise ValueError(f"Invalid --ckpts entry (expected name=path[@lm_alpha=<float>]): {raw!r}")
+        raise ValueError(f"Invalid --ckpts entry (expected name=path[@lm_alpha=<float>|@merge=<mode>]): {raw!r}")
     name, rest = raw.split("=", 1)
     lm_alpha: float | None = None
+    merge_mode: str | None = None
     if "@lm_alpha=" in rest:
         path_str, alpha_str = rest.split("@lm_alpha=", 1)
         lm_alpha = float(alpha_str)
+        merge_mode = f"lm_alpha:{lm_alpha}"
+        compute_vlm_merge_alpha("llm.embedder.embedding.weight", merge_mode)
+    elif "@merge=" in rest:
+        path_str, mode_str = rest.split("@merge=", 1)
+        merge_mode = mode_str.strip()
+        # Validate merge mode syntax upfront
+        compute_vlm_merge_alpha("llm.embedder.embedding.weight", merge_mode)
     else:
         path_str = rest
     name = name.strip()
     path = Path(path_str.strip())
     if not name:
         raise ValueError(f"Empty checkpoint name in {raw!r}")
-    return CkptSpec(name=name, path=path, lm_merge_alpha=lm_alpha)
+    return CkptSpec(name=name, path=path, lm_merge_alpha=lm_alpha, merge_mode=merge_mode)
 
 
 def parse_gpu_list(raw: str) -> list[str]:
@@ -215,11 +302,11 @@ def run_d09_parallel(
         raise FileNotFoundError(f"D09 eval panel not found: {args.panel}")
 
     # Filter out in-place merged specs (D09 fast_eval requires a materialized checkpoint directory)
-    d09_specs = [s for s in specs if s.lm_merge_alpha is None]
-    skipped_inline = [s.name for s in specs if s.lm_merge_alpha is not None]
+    d09_specs = [s for s in specs if not s.has_inline_merge]
+    skipped_inline = [s.name for s in specs if s.has_inline_merge]
     if skipped_inline:
         print(
-            f"[{now_utc()}] [d09] Skipping in-place @lm_alpha specs for D09 (materialize first): {skipped_inline}",
+            f"[{now_utc()}] [d09] Skipping in-place @lm_alpha/@merge specs for D09 (materialize first): {skipped_inline}",
             flush=True,
         )
 
@@ -647,16 +734,86 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
             out_norms[g] = round(float(diff_norm_mean[idx].mean()), 3)
         return out_vecs, out_norms
 
-    def _apply_lm_merge_inplace(model: Any, base_sd: dict[str, torch.Tensor], alpha: float) -> int:
+    def _apply_merge_inplace(model: Any, base_sd: dict[str, torch.Tensor], merge_mode: str) -> int:
         n_mod = 0
         with torch.no_grad():
             for pname, param in model.named_parameters():
-                if is_vlm_key(pname) and not pname.startswith("img."):
+                alpha = compute_vlm_merge_alpha(pname, merge_mode)
+                if alpha is not None:
                     vb = base_sd[pname].to(device=param.device, dtype=torch.float32)
                     vf = param.data.float()
                     param.data.copy_(((1.0 - alpha) * vb + alpha * vf).to(param.dtype))
                     n_mod += 1
         return n_mod
+
+    def _modality_cf_sensitivity(
+        model: Any,
+        input_transform: Any,
+        assets: dict[str, Any],
+        raw_frames: list[dict[str, Any]],
+        crop_mode: str,
+        device: torch.device,
+        orig_transformed_all: list[dict[str, Any]],
+        orig_all_prefix: tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor],
+    ) -> dict[str, Any]:
+        """Measure causal action sensitivity (mm & gripper delta) to ext0 blackout, wrist blackout, and arm state shift."""
+        _, _, p_phys_orig = _predict_actions(
+            model, assets, orig_transformed_all, device, precomputed_prefix=orig_all_prefix
+        )
+        p_orig = p_phys_orig[:, :, -1, :3] * 1000.0
+        g_orig = p_phys_orig[:, :, -1, 9]
+
+        def _build_mod_transformed(kind: str) -> list[dict[str, Any]]:
+            out = []
+            for f in raw_frames:
+                imgs = {}
+                for s, rgb in f["raw_images"].items():
+                    if (kind == "ext0_blackout" and s == "base_0_rgb") or (
+                        kind == "wrist_blackout" and s == "left_wrist_0_rgb"
+                    ):
+                        rgb_use = np.zeros_like(rgb)
+                    else:
+                        rgb_use = rgb
+                    imgs[s] = preprocess_molmo_image(rgb_use, slot=s, crop_mode=crop_mode)
+                width = float(f.get("qpos_width_m", 0.084))
+                if kind == "state_shift":
+                    st = np.array([0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, width], dtype=np.float32)
+                    sm = np.array([True] * 8, dtype=bool)
+                else:
+                    st = np.array([0.0] * 7 + [width], dtype=np.float32)
+                    sm = np.array([False] * 7 + [True], dtype=bool)
+                out.append(
+                    input_transform(
+                        {
+                            "state": st,
+                            "state_mask": sm,
+                            "image": imgs,
+                            "prompt": f["prompt"],
+                            "source_schema": "molmobot",
+                        }
+                    )
+                )
+            return out
+
+        groups = sorted({f["group"] for f in raw_frames})
+        out_metrics: dict[str, Any] = {"overall": {}, "per_group": {g: {} for g in groups}}
+        for kind in ("ext0_blackout", "wrist_blackout", "state_shift"):
+            trans_mod = _build_mod_transformed(kind)
+            _, _, p_phys_mod = _predict_actions(model, assets, trans_mod, device)
+            p_mod = p_phys_mod[:, :, -1, :3] * 1000.0
+            g_mod = p_phys_mod[:, :, -1, 9]
+            pos_mm = np.linalg.norm(p_orig - p_mod, axis=-1).mean(axis=1)
+            grip_d = np.abs(g_orig - g_mod).mean(axis=1)
+            out_metrics["overall"][f"{kind}_mm"] = round(float(pos_mm.mean()), 3)
+            out_metrics["overall"][f"{kind}_grip"] = round(float(grip_d.mean()), 4)
+            for g in groups:
+                idx = [i for i, f in enumerate(raw_frames) if f["group"] == g]
+                out_metrics["per_group"][g][f"{kind}_mm"] = round(float(pos_mm[idx].mean()), 3)
+                out_metrics["per_group"][g][f"{kind}_grip"] = round(float(grip_d[idx].mean()), 4)
+        ext_mm = out_metrics["overall"]["ext0_blackout_mm"]
+        wr_mm = out_metrics["overall"]["wrist_blackout_mm"]
+        out_metrics["overall"]["ext_to_wrist_ratio"] = round(ext_mm / max(wr_mm, 1e-6), 4)
+        return out_metrics
 
     # Build ordered evaluation list: pi05_base first, then optional dir-ref ckpts, then user --ckpts (deduplicated)
     eval_specs: list[CkptSpec] = []
@@ -683,7 +840,7 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
 
     device = torch.device("cuda:0")
     raw_frames = _load_real_raw_frames(args.probe_json)
-    need_base_sd = any(s.lm_merge_alpha is not None for s in eval_specs)
+    need_base_sd = any(s.has_inline_merge for s in eval_specs)
     base_sd_cpu = _load_normalized_sd(args.base_ckpt) if need_base_sd else None
 
     base_kv = None
@@ -694,22 +851,24 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         "probe_json": str(args.probe_json),
         "num_seeds": args.num_seeds,
         "num_steps": args.num_steps,
+        "run_modality_cf": bool(args.run_modality_cf),
         "models": {},
     }
 
     for spec in eval_specs:
         t0 = time.monotonic()
         model, input_transform, assets, _ = _load_model_once(spec.path, device=device)
-        if spec.lm_merge_alpha is not None:
+        if spec.merge_mode is not None:
             assert base_sd_cpu is not None
-            n_mod = _apply_lm_merge_inplace(model, base_sd_cpu, spec.lm_merge_alpha)
-            print(f"[cka] Applied in-place LM merge alpha={spec.lm_merge_alpha} ({n_mod} params) on {spec.name}", flush=True)
+            n_mod = _apply_merge_inplace(model, base_sd_cpu, spec.merge_mode)
+            print(f"[cka] Applied in-place merge {spec.merge_mode} ({n_mod} params) on {spec.name}", flush=True)
 
         crop_mode = str(assets.get("image_crop_mode") or "ext11_wrist43")
         trans_orig = _make_transformed(input_transform, raw_frames, crop_mode)
         cf_indices = [i for i, f in enumerate(raw_frames) if f["group"] in CF_TARGET_GROUPS]
-        cur_kv, cur_mask, orig_cf_prefix = _extract_prefix_kv(
-            model, trans_orig, device, retain_indices=cf_indices
+        retain_idx = list(range(len(raw_frames))) if args.run_modality_cf else cf_indices
+        cur_kv, cur_mask, orig_retained_prefix = _extract_prefix_kv(
+            model, trans_orig, device, retain_indices=retain_idx
         )
         if spec.name == "pi05_base":
             base_kv = cur_kv
@@ -717,6 +876,16 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         else:
             assert base_kv is not None
             cka = _compute_layer_cka(base_kv, cur_kv, cur_mask)
+
+        assert orig_retained_prefix is not None
+        if args.run_modality_cf:
+            all_kv, all_mask = orig_retained_prefix
+            orig_cf_prefix = (
+                [(k[cf_indices], v[cf_indices]) for k, v in all_kv],
+                all_mask[cf_indices],
+            )
+        else:
+            orig_cf_prefix = orig_retained_prefix
 
         vecs, norms = _cf_shift_vectors(
             model,
@@ -730,29 +899,53 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         )
         shift_vecs_by_model[spec.name] = vecs
 
+        mod_cf = None
+        if args.run_modality_cf:
+            mod_cf = _modality_cf_sensitivity(
+                model,
+                input_transform,
+                assets,
+                raw_frames,
+                crop_mode,
+                device,
+                orig_transformed_all=trans_orig,
+                orig_all_prefix=orig_retained_prefix,
+            )
+
         entry = {
             "checkpoint": str(spec.path),
             "lm_merge_alpha": spec.lm_merge_alpha,
+            "merge_mode": spec.merge_mode,
             "elapsed_s": round(time.monotonic() - t0, 1),
             "cka_vs_base": cka,
             "cf_pos_mm": norms,
         }
+        if mod_cf is not None:
+            entry["modality_cf"] = mod_cf
         results["models"][spec.name] = entry
         l13 = cka["per_layer"]["L13"] if cka else {"ext0_V_cka": 1.0, "wrist_V_cka": 1.0, "lang_V_cka": 1.0}
+        l16_17 = cka["group_avg"]["L16_17"] if cka else {"ext0_V_cka": 1.0, "wrist_V_cka": 1.0, "lang_V_cka": 1.0}
+        mod_str = ""
+        if mod_cf is not None:
+            ov = mod_cf["overall"]
+            mod_str = f" | modCF(ext={ov['ext0_blackout_mm']:.1f},wr={ov['wrist_blackout_mm']:.1f},st={ov['state_shift_mm']:.1f}mm,e/w={ov['ext_to_wrist_ratio']:.2f})"
         print(
-            "[cka] {:22s} ({:4.1f}s) | L13_CKA(e={:.4f},w={:.4f},l={:.4f}) | mm(multi={:.1f},cup={:.1f},trap={:.1f})".format(
+            "[cka] {:26s} ({:4.1f}s) | L13(e={:.3f},w={:.3f},l={:.3f}) L16_17(e={:.3f},l={:.3f}) | mm(multi={:.1f},cup={:.1f},trap={:.1f}){}".format(
                 spec.name,
                 entry["elapsed_s"],
                 l13["ext0_V_cka"],
                 l13["wrist_V_cka"],
                 l13["lang_V_cka"],
+                l16_17["ext0_V_cka"],
+                l16_17["lang_V_cka"],
                 norms["multi_pink_cube"],
                 norms["cup_and_soda_can"],
                 norms["ep2_foam_overdepth_trap"],
+                mod_str,
             ),
             flush=True,
         )
-        del model, cur_kv, orig_cf_prefix
+        del model, cur_kv, orig_retained_prefix, orig_cf_prefix
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -819,6 +1012,8 @@ def _launch_cka_subprocess(args: argparse.Namespace, cka_gpu: str, rlinf_repo: P
         cmd += ["--ref-assets", str(args.ref_assets)]
     if args.dir_ref_ckpts is not None:
         cmd += ["--dir-ref-ckpts", *args.dir_ref_ckpts]
+    if args.run_modality_cf:
+        cmd += ["--run-modality-cf"]
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(cka_gpu)
@@ -842,12 +1037,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--ckpts",
         nargs="+",
         required=True,
-        help="One or more checkpoints as name=path (optional @lm_alpha=<float> suffix for in-place LM-merge CKA control).",
+        help="One or more checkpoints as name=path (optional @lm_alpha=<float> or @merge=<mode> suffix for in-place CKA/CF control).",
     )
     p.add_argument("--output-dir", type=Path, required=True, help="Directory for D09 JSON/logs and CKA summary/log.")
     p.add_argument("--gpus", default="0", help="Comma-separated GPU IDs (e.g. '0,1,2' or '0,1,2,3').")
     p.add_argument("--run-d09", action="store_true", help="Run D09 closed-loop evaluation via run_fast_eval.sh (1 model/GPU).")
     p.add_argument("--run-cka", action="store_true", help="Run Linear CKA (L00..L17) + counterfactual 3D shift diagnostics.")
+    p.add_argument(
+        "--run-modality-cf",
+        action="store_true",
+        help="Inside --run-cka, also measure causal action sensitivity (mm & gripper delta) to ext0 blackout, wrist blackout, and arm state shift.",
+    )
     p.add_argument(
         "--cka-gpu",
         default=None,
@@ -899,7 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
 
     failures: list[str] = []
     if args.run_d09 and args.run_cka:
-        d09_count = sum(1 for s in specs if s.lm_merge_alpha is None)
+        d09_count = sum(1 for s in specs if not s.has_inline_merge)
         if args.cka_gpu is not None:
             cka_gpu = str(args.cka_gpu).strip()
             d09_gpus = [g for g in gpus if g != cka_gpu] or gpus

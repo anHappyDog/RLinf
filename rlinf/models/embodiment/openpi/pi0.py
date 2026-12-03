@@ -931,7 +931,9 @@ class Pi0(model.BaseModel):
             action_dim=self.action_dim,
             action_env_dim=self.action_env_dim,
             config_name=config_name,
+            consft_tau=self._config.consft_tau,
         )
+        self._last_consft_metrics: dict[str, torch.Tensor] | None = None
         self.ae_lowrank_cfg = ae_lowrank_cfg or AELowRankConfig()
         self._ae_refs: dict[str, Any] = {}
         self.car_drop_cfg = car_drop_cfg or CARDropConfig()
@@ -1094,6 +1096,15 @@ class Pi0(model.BaseModel):
             f"dim {self.action_dim}; got last dim {actions.shape[-1]}."
         )
 
+    def _get_consft_tau(self) -> float:
+        runtime_cfg = getattr(self, "config", None)
+        if runtime_cfg is not None and hasattr(runtime_cfg, "consft_tau"):
+            return float(runtime_cfg.consft_tau)
+        cfg = getattr(self, "_config", None)
+        if cfg is not None and hasattr(cfg, "consft_tau"):
+            return float(cfg.consft_tau)
+        return 0.0
+
     def _reduce_sft_loss(
         self,
         per_element_loss: torch.Tensor,
@@ -1105,7 +1116,9 @@ class Pi0(model.BaseModel):
         ``per_element_loss`` is ``[B, action_horizon, action_dim]``. DAgger
         matches the old OpenPI wrapper by dropping padded action dims and
         unexecuted horizon steps before the mean. An optional mask selects
-        supervised elements within each sample.
+        supervised elements within each sample. When ``consft_tau > 0.0``,
+        applies ConSFT (arXiv:2605.08879) sample reweighting
+        ``mean_i(stop_grad(exp(-L_i / tau)) * L_i)``.
         """
         if action_loss_mask is not None:
             action_loss_mask = torch.as_tensor(
@@ -1131,6 +1144,8 @@ class Pi0(model.BaseModel):
             per_element_loss = per_element_loss[:, :horizon, :env_dim]
             if action_loss_mask is not None:
                 action_loss_mask = action_loss_mask[:, :horizon, :env_dim]
+
+        consft_tau = self._get_consft_tau()
         if action_loss_mask is not None:
             valid_counts = action_loss_mask.sum(dim=(1, 2))
             if torch.any(valid_counts == 0):
@@ -1142,8 +1157,22 @@ class Pi0(model.BaseModel):
                 per_element_loss.masked_fill(~action_loss_mask, 0.0).sum(dim=(1, 2))
                 / valid_counts
             )
-            return sample_losses.mean()
-        return per_element_loss.mean()
+        elif consft_tau > 0.0:
+            sample_losses = per_element_loss.mean(dim=(1, 2))
+        else:
+            self._last_consft_metrics = None
+            return per_element_loss.mean()
+
+        if consft_tau > 0.0:
+            weights = torch.exp(-sample_losses.detach() / consft_tau)
+            self._last_consft_metrics = {
+                "consft_mean_weight": weights.mean(),
+                "raw_fm_loss": sample_losses.detach().mean(),
+            }
+            return (weights * sample_losses).mean()
+
+        self._last_consft_metrics = None
+        return sample_losses.mean()
 
     def _sft_forward_with_rlt_prefix(
         self,
@@ -1260,7 +1289,13 @@ class Pi0(model.BaseModel):
                             (sums / counts.clamp_min(1), counts > 0, counts), dim=-1
                         )
                     )
-            return {"loss": loss, "loss_statistics": torch.stack(statistics, dim=1)}
+            output = {
+                "loss": loss,
+                "loss_statistics": torch.stack(statistics, dim=1),
+            }
+            if getattr(self, "_last_consft_metrics", None):
+                output.update(self._last_consft_metrics)
+            return output
 
         per_element_loss, prefix_output, prefix_mask = (
             self._sft_forward_with_rlt_prefix(observation, actions, train=train)
@@ -1269,11 +1304,14 @@ class Pi0(model.BaseModel):
             per_element_loss, use_action_chunk_loss, action_loss_mask
         )
         rlt_loss, _ = self._rlt_forward(prefix_output, prefix_mask)
-        return {
+        output = {
             "loss": rlt_loss + self.rlt_cfg.rlt_alpha * vla_loss,
             "vla_loss": vla_loss,
             "rlt_loss": rlt_loss,
         }
+        if getattr(self, "_last_consft_metrics", None):
+            output.update(self._last_consft_metrics)
+        return output
 
     def freeze_vlm(self, freeze_action_expert: bool = False) -> int:
         """Freeze PaliGemma (vision + LLM expert-0). Optionally freeze expert-1.

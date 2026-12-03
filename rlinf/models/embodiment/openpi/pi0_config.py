@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 
 import torch
 
@@ -38,8 +39,17 @@ class Pi0Config:
     pi05: bool = False
     discrete_state_input: bool | None = None
     pcd: bool = False
+    consft_tau: float = 0.0
 
     def __post_init__(self):
+        if (
+            isinstance(self.consft_tau, bool)
+            or not math.isfinite(self.consft_tau)
+            or self.consft_tau < 0.0
+        ):
+            raise ValueError(
+                f"consft_tau must be a finite float >= 0.0, got {self.consft_tau!r}"
+            )
         if self.attention_backend not in (
             "eager",
             "flash_attention_2",

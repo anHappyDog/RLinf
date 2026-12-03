@@ -134,6 +134,10 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     max_token_len = OmegaConf.select(model_cfg, "max_token_len", default=None)
     if max_token_len is not None:
         pi0_kwargs["max_token_len"] = int(max_token_len)
+    consft_tau = model_cfg.get("consft_tau", 0.0)
+    if consft_tau is None:
+        consft_tau = 0.0
+    pi0_kwargs["consft_tau"] = float(consft_tau)
 
     pi0_config = Pi0Config(**pi0_kwargs)
     rlt_cfg = build_rlt_config(model_cfg)
