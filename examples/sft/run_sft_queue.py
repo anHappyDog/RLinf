@@ -224,7 +224,7 @@ def audit_surgical_reset_ckpt(
             if not torch.equal(sd_out[k], sd_base[k].to(sd_out[k].dtype)):
                 raise AssertionError(f"Reset VLM tensor mismatch vs base: {k}")
             reset_vlm += 1
-        elif _is_reset_ae_key(k, ae_reset_start_layer):
+        elif _is_reset_ae_key(k, ae_reset_start_layer, num_layers=num_vlm_layers):
             if not torch.equal(sd_out[k], sd_base[k].to(sd_out[k].dtype)):
                 raise AssertionError(f"Reset AE tensor mismatch vs base: {k}")
             reset_ae += 1
@@ -322,6 +322,9 @@ def run_queue(manifest_path: Path, *, dry_run: bool = False) -> None:
     queue_root = Path(manifest["queue_root"])
     base_ckpt = Path(manifest["base_ckpt"])
     env = build_runtime_env(manifest)
+    for p in reversed(env.get("PYTHONPATH", "").split(os.pathsep)):
+        if p and p not in sys.path:
+            sys.path.insert(0, p)
     runtime_root = Path(
         manifest.get(
             "runtime_root",
