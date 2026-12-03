@@ -5248,6 +5248,71 @@ def test_video_frame_cache_matches_existing_decoder_after_repeated_seeks(tmp_pat
         cache.close()
 
 
+def test_video_frame_cache_retries_transient_eio_and_reopens(tmp_path, monkeypatch):
+    import errno
+    import av
+
+    from rlinf.data.datasets.video import VideoFrameCache
+
+    path = _write_video_fixture(tmp_path / "eio_retry.mp4")
+    ref_cache = VideoFrameCache(max_files=1, max_io_retries=0)
+    try:
+        expected = ref_cache.read(path, 0.4, tolerance_s=0.04)
+    finally:
+        ref_cache.close()
+
+    real_open = av.open
+    open_calls = {"n": 0}
+
+    def flaky_open(p, *args, **kwargs):
+        open_calls["n"] += 1
+        if open_calls["n"] <= 2:
+            raise OSError(errno.EIO, "Input/output error", str(p))
+        return real_open(p, *args, **kwargs)
+
+    monkeypatch.setattr(av, "open", flaky_open)
+    cache = VideoFrameCache(max_files=1, max_io_retries=3, io_retry_delay_s=0.0)
+    try:
+        actual = cache.read(path, 0.4, tolerance_s=0.04)
+        np.testing.assert_array_equal(actual, expected)
+        assert open_calls["n"] == 3
+    finally:
+        cache.close()
+
+    # Persistent EIO beyond max_io_retries must raise (bounded retry).
+    always_calls = {"n": 0}
+
+    def always_eio(p, *args, **kwargs):
+        always_calls["n"] += 1
+        raise OSError(errno.EIO, "Input/output error", str(p))
+
+    monkeypatch.setattr(av, "open", always_eio)
+    bounded = VideoFrameCache(max_files=1, max_io_retries=2, io_retry_delay_s=0.0)
+    try:
+        with pytest.raises(OSError) as exc_info:
+            bounded.read(path, 0.4, tolerance_s=0.04)
+        assert exc_info.value.errno == errno.EIO
+        assert always_calls["n"] == 3
+    finally:
+        bounded.close()
+
+    # Non-transient FileNotFoundError must NOT be retried.
+    fnf_calls = {"n": 0}
+
+    def raise_fnf(p, *args, **kwargs):
+        fnf_calls["n"] += 1
+        raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+
+    monkeypatch.setattr(av, "open", raise_fnf)
+    no_retry = VideoFrameCache(max_files=1, max_io_retries=3, io_retry_delay_s=0.0)
+    try:
+        with pytest.raises(FileNotFoundError):
+            no_retry.read(path, 0.4, tolerance_s=0.04)
+        assert fnf_calls["n"] == 1
+    finally:
+        no_retry.close()
+
+
 def test_numeric_sidecar_preserves_columns_and_episode_offsets(tmp_path):
     import hashlib
 

@@ -309,14 +309,32 @@ def pack_checkpoint(
     out_dir: Path,
     ref_vlm_pt: Path | None = None,
     workers: int = 16,
+    require_complete: bool = False,
 ) -> None:
     if pack_already_verified(out_dir):
         print(f"[pack] Already verified: {out_dir}", flush=True)
         return
 
+    cc_src = ckpt_dir / "CHECKPOINT_COMPLETE.json"
+    if require_complete:
+        if not cc_src.is_file():
+            raise FileNotFoundError(
+                f"Missing real CHECKPOINT_COMPLETE.json in {ckpt_dir} (--require-complete enforced)"
+            )
+        try:
+            cc_payload = json.loads(cc_src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid CHECKPOINT_COMPLETE.json in {ckpt_dir}: {exc}") from exc
+        if not isinstance(cc_payload, dict) or not (
+            "actor_path" in cc_payload or "global_step" in cc_payload or "completed_at" in cc_payload
+        ):
+            raise ValueError(f"Malformed CHECKPOINT_COMPLETE.json in {ckpt_dir}: {cc_payload!r}")
+
     np, st_torch, torch, zstd, convert_keys, norm_sd, as_state_dict = _import_ml_deps()
     t0 = time.monotonic()
     weights_path = ckpt_dir / "actor/model_state_dict/full_weights.pt"
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"Missing weights file: {weights_path}")
     print(f"[pack] Packing {dest_name} from {ckpt_dir} (ref={ref_vlm_pt}, zstd={zstd is not None})", flush=True)
 
     sd_base = load_base_sd(base_safetensors, st_torch, convert_keys, norm_sd)
@@ -1185,6 +1203,74 @@ class TransferOrchestrator:
             time.sleep(2.0)
         raise RuntimeError(f"Incomplete BJD slice {part}")
 
+    def _check_complete_once(self, source: str, ckpt_dir: str) -> bool:
+        """Return True iff real CHECKPOINT_COMPLETE.json (valid JSON) and full_weights.pt exist."""
+        if source == "nxb":
+            base = Path(ckpt_dir)
+            marker = base / "CHECKPOINT_COMPLETE.json"
+            weights = base / "actor/model_state_dict/full_weights.pt"
+            if not (marker.is_file() and weights.is_file()):
+                return False
+            try:
+                payload = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return False
+            return isinstance(payload, dict) and (
+                "actor_path" in payload or "global_step" in payload or "completed_at" in payload
+            )
+        if source == "bjd":
+            marker = f"{ckpt_dir.rstrip('/')}/CHECKPOINT_COMPLETE.json"
+            weights = f"{ckpt_dir.rstrip('/')}/actor/model_state_dict/full_weights.pt"
+            probe = self.bjd_ssh_retry(
+                f"if test -f {shlex.quote(marker)} && test -f {shlex.quote(weights)}; then "
+                f"cat {shlex.quote(marker)}; else echo __MISSING__; fi",
+                retries=3,
+            ).stdout.strip()
+            if not probe or probe == "__MISSING__":
+                return False
+            try:
+                payload = json.loads(probe)
+            except json.JSONDecodeError:
+                return False
+            return isinstance(payload, dict) and (
+                "actor_path" in payload or "global_step" in payload or "completed_at" in payload
+            )
+        raise ValueError(f"Unsupported model source {source!r} (expected 'nxb' or 'bjd')")
+
+    def wait_for_checkpoint_complete(self, spec: dict[str, Any]) -> None:
+        name = str(spec["name"])
+        source = str(spec.get("source", "nxb")).lower()
+        ckpt_dir = str(spec["ckpt_dir"])
+        poll_s = max(0.05, float(getattr(self.args, "poll_interval", 30.0)))
+        timeout_s = float(getattr(self.args, "wait_timeout", 0.0))
+        t0 = time.monotonic()
+        logged_wait = False
+        while True:
+            if self._check_complete_once(source, ckpt_dir):
+                if logged_wait:
+                    logging.info(
+                        "[wait] CHECKPOINT_COMPLETE.json ready for %s after %.1fs",
+                        name,
+                        time.monotonic() - t0,
+                    )
+                return
+            elapsed = time.monotonic() - t0
+            if timeout_s > 0.0 and elapsed >= timeout_s:
+                raise TimeoutError(
+                    f"Timed out after {elapsed:.1f}s waiting for real CHECKPOINT_COMPLETE.json "
+                    f"at {source}:{ckpt_dir} ({name})"
+                )
+            if not logged_wait:
+                logging.info(
+                    "[wait] Waiting for real CHECKPOINT_COMPLETE.json at %s:%s (poll=%.1fs, timeout=%s)...",
+                    source,
+                    ckpt_dir,
+                    poll_s,
+                    f"{timeout_s:.0f}s" if timeout_s > 0 else "none",
+                )
+                logged_wait = True
+            time.sleep(poll_s)
+
     def prepare_pack_on_nxb(self, spec: dict[str, Any], pull_streams: int) -> Path:
         name = str(spec["name"])
         local_dir = self.packs_dir / name
@@ -1192,6 +1278,11 @@ class TransferOrchestrator:
             if pack_already_verified(local_dir):
                 logging.info("[prepare] Local pack already verified: %s", name)
                 return local_dir
+
+        wait_complete = bool(getattr(self.args, "wait_complete", False))
+        require_complete = wait_complete or bool(getattr(self.args, "require_complete", False))
+        if wait_complete:
+            self.wait_for_checkpoint_complete(spec)
 
         source = str(spec.get("source", "nxb")).lower()
         if source == "nxb":
@@ -1208,6 +1299,8 @@ class TransferOrchestrator:
                 "--workers",
                 str(self.args.pack_workers),
             ]
+            if require_complete:
+                cmd.append("--require-complete")
             if spec.get("pack_ref_vlm_pt"):
                 cmd += ["--ref-vlm-pt", str(spec["pack_ref_vlm_pt"])]
             logging.info("[prepare:nxb] Packing %s locally...", name)
@@ -1233,6 +1326,8 @@ class TransferOrchestrator:
             "--workers",
             str(self.args.pack_workers),
         ]
+        if require_complete:
+            bjd_cmd_parts.append("--require-complete")
         if spec.get("pack_ref_vlm_pt"):
             bjd_cmd_parts += ["--ref-vlm-pt", str(spec["pack_ref_vlm_pt"])]
         logging.info("[prepare:bjd] Packing %s on BJD CPU...", name)
@@ -1320,6 +1415,9 @@ class TransferOrchestrator:
         subprocess.run(["sha256sum", "-c", "DELTA_SHA256SUMS"], cwd=str(local_dir), check=True)
         elapsed = max(time.monotonic() - t0, 1e-6)
         logging.info("[pull] Verified %s on NXB in %.1fs (%.2f MB/s)", name, elapsed, total_size / 1e6 / elapsed)
+        if not getattr(self.args, "keep_stage_packs", False):
+            self.bjd_ssh_retry(f"rm -rf {shlex.quote(str(remote_dir))}", retries=3)
+            logging.info("[cleanup] Removed BJD staged pack %s", remote_dir)
         return local_dir
 
     def send_range_4090(self, lane: int, source: Path, part: PurePosixPath, offset: int, length: int) -> None:
@@ -1464,7 +1562,10 @@ class TransferOrchestrator:
                 logging.info("[4090] %s", ln)
 
         if not self.args.keep_remote_pack:
-            self.remote_4090_retry("rm", "-rf", dest)
+            self.remote_4090_retry("rm", "-rf", dest, self.remote_4090_stage_root / f".{name}.incoming")
+        if not getattr(self.args, "keep_stage_packs", False) and local_dir.exists():
+            shutil.rmtree(local_dir, ignore_errors=True)
+            logging.info("[cleanup] Removed local staged pack %s", local_dir)
         logging.info("MODEL_READY %s %s", name, json.dumps(result_payload))
         return result_payload
 
@@ -1662,6 +1763,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--base-safetensors", type=Path, default=DEFAULT_NXB_BASE_SAFETENSORS)
     p_pack.add_argument("--ref-vlm-pt", type=Path, default=None, help="Optional reference weights.pt to deduplicate frozen keys.")
     p_pack.add_argument("--workers", type=int, default=16)
+    p_pack.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Require a real CHECKPOINT_COMPLETE.json inside --ckpt-dir (refuse synthetic fallback).",
+    )
 
     # assemble
     p_asm = sub.add_parser("assemble", help="Assemble a delta bundle onto 4090 NVMe + /home symlink mirror (667/667 SHA256 verified).")
@@ -1719,6 +1825,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--assemble-workers", type=int, default=8)
     p_tr.add_argument("--min-nvme-free-gib", type=float, default=20.0)
     p_tr.add_argument("--keep-remote-pack", action="store_true", help="Do not delete staged delta pack on 4090 after verified assembly.")
+    p_tr.add_argument(
+        "--keep-stage-packs",
+        action="store_true",
+        help="Do not delete BJD/NXB staged delta packs after verified pull/assembly.",
+    )
+    p_tr.add_argument(
+        "--wait-complete",
+        action="store_true",
+        help="Poll for real CHECKPOINT_COMPLETE.json + full_weights.pt before packing each checkpoint (enforces --require-complete).",
+    )
+    p_tr.add_argument(
+        "--require-complete",
+        action="store_true",
+        help="Require real CHECKPOINT_COMPLETE.json before packing (without polling).",
+    )
+    p_tr.add_argument(
+        "--poll-interval",
+        type=float,
+        default=30.0,
+        help="Polling interval in seconds when --wait-complete is enabled (default: 30).",
+    )
+    p_tr.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=0.0,
+        help="Optional timeout in seconds for --wait-complete (0 = wait indefinitely).",
+    )
 
     return p
 
@@ -1735,6 +1868,7 @@ def main(argv: list[str] | None = None) -> None:
             out_dir=args.out_dir,
             ref_vlm_pt=args.ref_vlm_pt,
             workers=args.workers,
+            require_complete=args.require_complete,
         )
     elif args.command == "assemble":
         assemble_to_nvme(

@@ -4253,5 +4253,59 @@ def test_sft_contract_p0_guards_and_canonical_stage2_yaml(tmp_path: Path):
             skip_eval_fr3_check=True,
         )
 
+    # 7. P1: sync_ckpt_4090 --require-complete / --wait-complete / staging cleanup tests
+    missing_cc_dir = tmp_path / "ckpt_no_complete"
+    (missing_cc_dir / "actor/model_state_dict").mkdir(parents=True)
+    (missing_cc_dir / "actor/model_state_dict/full_weights.pt").write_bytes(b"stub")
+    with pytest.raises(FileNotFoundError, match="CHECKPOINT_COMPLETE.json"):
+        sc4090.pack_checkpoint(
+            dest_name="no_cc_test",
+            ckpt_dir=missing_cc_dir,
+            base_safetensors=tmp_path / "base.safetensors",
+            out_dir=tmp_path / "out_pack",
+            require_complete=True,
+        )
+
+    tr_args = sc4090.build_parser().parse_args(
+        [
+            "transfer",
+            "--model",
+            f"wait_test=nxb:{missing_cc_dir}",
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--wait-complete",
+            "--poll-interval",
+            "0.05",
+            "--wait-timeout",
+            "0.12",
+        ]
+    )
+    assert tr_args.wait_complete is True
+    assert tr_args.keep_stage_packs is False
+    orch = sc4090.TransferOrchestrator(tr_args)
+    with pytest.raises(TimeoutError, match="CHECKPOINT_COMPLETE.json"):
+        orch.wait_for_checkpoint_complete({"name": "wait_test", "source": "nxb", "ckpt_dir": str(missing_cc_dir)})
+
+    (missing_cc_dir / "CHECKPOINT_COMPLETE.json").write_text(
+        json.dumps({"global_step": 100, "completed_at": "2026-12-03T00:00:00Z", "actor_path": str(missing_cc_dir / "actor")})
+    )
+    orch.wait_for_checkpoint_complete({"name": "wait_test", "source": "nxb", "ckpt_dir": str(missing_cc_dir)})
+
+    # 8. P1: eval_fr3.py bench backend validation & dry-run contract
+    eval_fr3_dir = Path(__file__).resolve().parents[2] / "evaluations/realworld"
+    if str(eval_fr3_dir) not in sys.path:
+        sys.path.insert(0, str(eval_fr3_dir))
+    import eval_fr3 as ef3
+
+    assert ef3._parse_bench_backends("eager,sdpa") == ["eager", "sdpa"]
+    with pytest.raises(ValueError, match="Unsupported attention backend"):
+        ef3._parse_bench_backends("eager,bogus")
+    fake_eval_root = tmp_path / "pickup/evaluations"
+    fake_model = tmp_path / "pickup/models/20261203_dummy"
+    fake_eval_root.mkdir(parents=True)
+    fake_model.mkdir(parents=True)
+    rc = ef3.main(["--eval-root", str(fake_eval_root), "bench", "-m", "20261203_dummy", "--backends", "eager,sdpa", "--dry-run"])
+    assert rc == 0
+
 
 

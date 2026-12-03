@@ -1177,6 +1177,207 @@ def cmd_home(paths: dict[str, Path], setup_name: str, no_open: bool, dry_run: bo
     return res.returncode
 
 
+VALID_BENCH_BACKENDS = ("eager", "sdpa", "flash_attention_2")
+
+
+def _parse_bench_backends(raw: str) -> list[str]:
+    backends = [item.strip() for item in raw.split(",") if item.strip()]
+    if not backends:
+        raise ValueError("--backends must specify at least one attention backend")
+    unknown = [b for b in backends if b not in VALID_BENCH_BACKENDS]
+    if unknown:
+        raise ValueError(f"Unsupported attention backend(s): {unknown}; expected subset of {VALID_BENCH_BACKENDS}")
+    return backends
+
+
+def _run_offline_backend_bench(
+    paths: dict[str, Path],
+    effective_model_dir: Path,
+    backends: list[str],
+    cams: int,
+    warmup: int,
+    iters: int,
+    prompt_text: str,
+) -> dict[str, Any]:
+    import hydra
+    from hydra.core.global_hydra import GlobalHydra
+    import numpy as np
+    import torch
+
+    repo_dir = paths["repo_dir"]
+    if str(repo_dir) not in sys.path:
+        sys.path.insert(0, str(repo_dir))
+    os.environ["REPO_PATH"] = str(repo_dir)
+
+    from rlinf.models.embodiment.openpi import get_model
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU is required for eval_fr3.py bench")
+
+    fr3_setup = CAM_SETUP[cams]
+    cfg_dir = str(repo_dir / "evaluations/realworld")
+    rng = np.random.default_rng(42)
+    main_img = torch.from_numpy(rng.integers(0, 255, (1, 360, 640, 3), dtype=np.uint8))
+    extra_img = torch.from_numpy(rng.integers(0, 255, (1, cams - 1, 360, 640, 3), dtype=np.uint8))
+    state = torch.tensor([[0.0, -0.7, 0.0, -2.35619, 0.0, 1.57079, 0.0, 0.084]], dtype=torch.float32)
+    env_obs = {
+        "main_images": main_img,
+        "extra_view_images": extra_img,
+        "states": state,
+        "task_descriptions": [prompt_text],
+    }
+
+    results: dict[str, Any] = {
+        "device": torch.cuda.get_device_name(0),
+        "torch_version": torch.__version__,
+        "model_path": str(effective_model_dir),
+        "cams": cams,
+        "warmup": warmup,
+        "iters": iters,
+        "backends": {},
+        "parity_vs_first": {},
+    }
+    first_backend = backends[0]
+    first_action: np.ndarray | None = None
+
+    for backend in backends:
+        GlobalHydra.instance().clear()
+        with hydra.initialize_config_dir(config_dir=cfg_dir, version_base="1.1"):
+            cfg = hydra.compose(
+                config_name="realworld_fr3_pickup_pi05",
+                overrides=[
+                    f"fr3_setup={fr3_setup}",
+                    f"rollout.model.model_path={effective_model_dir}",
+                    f"rollout.model.openpi.attention_backend={backend}",
+                ],
+            )
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        t_load = time.perf_counter()
+        model = get_model(cfg.rollout.model, torch.bfloat16)
+        model.eval().cuda()
+        torch.cuda.synchronize()
+        load_s = time.perf_counter() - t_load
+
+        def _step() -> np.ndarray:
+            torch.manual_seed(1234)
+            torch.cuda.manual_seed_all(1234)
+            with torch.inference_mode():
+                out, _ = model.predict_action_batch(env_obs=env_obs, mode="eval")
+            return out.copy() if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
+
+        for _ in range(warmup):
+            _ = _step()
+        torch.cuda.synchronize()
+
+        lat_ms: list[float] = []
+        sample_action: np.ndarray | None = None
+        for idx in range(iters):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            act = _step()
+            torch.cuda.synchronize()
+            lat_ms.append((time.perf_counter() - t0) * 1000.0)
+            if idx == 0:
+                sample_action = act
+
+        peak_mib = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+        del model
+        torch.cuda.empty_cache()
+
+        arr = np.asarray(lat_ms, dtype=np.float64)
+        assert sample_action is not None
+        results["backends"][backend] = {
+            "load_s": round(load_s, 3),
+            "median_ms": round(float(np.median(arr)), 3),
+            "mean_ms": round(float(arr.mean()), 3),
+            "p95_ms": round(float(np.percentile(arr, 95)), 3),
+            "min_ms": round(float(arr.min()), 3),
+            "peak_mem_mib": round(peak_mib, 1),
+            "action_shape": list(sample_action.shape),
+        }
+        if first_action is None:
+            first_action = sample_action
+        else:
+            diff = np.abs(first_action - sample_action)
+            results["parity_vs_first"][f"{first_backend}_vs_{backend}"] = {
+                "max_abs": round(float(diff.max()), 6),
+                "mean_abs": round(float(diff.mean()), 6),
+                "pos_max_mm": round(float(diff[..., :3].max() * 1000.0), 4),
+                "rot_max": round(float(diff[..., 3:9].max()), 6),
+                "grip_max": round(float(diff[..., 9].max()), 6),
+            }
+
+    return results
+
+
+def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
+    backends = _parse_bench_backends(args.backends)
+    if args.warmup < 0 or args.iters < 1:
+        raise ValueError("--warmup must be >= 0 and --iters must be >= 1")
+    model_dir = resolve_model(args.model, paths["models_dir"])
+    effective_model_dir = _resolve_nvme_model_path(model_dir)
+    prompt_text = args.prompt.strip() if args.prompt else DEFAULT_PROMPT
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "model_dir": str(model_dir),
+                    "effective_model_dir": str(effective_model_dir),
+                    "using_nvme": effective_model_dir != model_dir,
+                    "backends": backends,
+                    "cams": args.cams,
+                    "warmup": args.warmup,
+                    "iters": args.iters,
+                    "prompt": prompt_text,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    venv_py = paths["base_dir"] / "runtime/venv/bin/python"
+    if not args.in_venv and venv_py.is_file():
+        env = build_eval_env(paths, paths["eval_root"])
+        repo_str = str(paths["repo_dir"])
+        env["PYTHONPATH"] = f"{repo_str}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_str
+        cmd = [
+            str(venv_py),
+            str(Path(__file__).resolve()),
+            "--eval-root",
+            str(paths["eval_root"]),
+            "bench",
+            "-m",
+            model_dir.name,
+            "--backends",
+            ",".join(backends),
+            "--cams",
+            str(args.cams),
+            "--warmup",
+            str(args.warmup),
+            "--iters",
+            str(args.iters),
+            "--prompt",
+            prompt_text,
+            "--in-venv",
+        ]
+        return subprocess.run(cmd, env=env).returncode
+
+    report = _run_offline_backend_bench(
+        paths=paths,
+        effective_model_dir=effective_model_dir,
+        backends=backends,
+        cams=args.cams,
+        warmup=args.warmup,
+        iters=args.iters,
+        prompt_text=prompt_text,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
 def cmd_report(paths: dict[str, Path], date_str: str | None, show_all: bool) -> None:
     target = date_str or dt.datetime.now().strftime("%Y-%m-%d")
     day_md, global_md = regenerate_reports(paths["eval_root"], None if show_all else target)
@@ -1234,6 +1435,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_home.add_argument("--setup", default="right_green_cube", help="Config name under fr3_setup/ (default right_green_cube)")
     p_home.add_argument("--no-open", action="store_true", help="Skip opening gripper before joint reset")
     p_home.add_argument("--dry-run", action="store_true", help="Print resolved FR3 target without moving hardware")
+
+    p_bench = sub.add_parser("bench", help="Offline GPU latency & numerical parity benchmark across attention backends (no robot motion)")
+    p_bench.add_argument("-m", "--model", required=True, help="Model index, exact name, or short alias")
+    p_bench.add_argument("--backends", default="eager,sdpa", help="Comma-separated attention backends to compare (default: eager,sdpa)")
+    p_bench.add_argument("--cams", type=int, choices=[2, 3], default=2, help="Number of simulated cameras (2 or 3)")
+    p_bench.add_argument("--warmup", type=int, default=5, help="Warmup chunks per backend (default: 5)")
+    p_bench.add_argument("--iters", type=int, default=25, help="Timed chunks per backend (default: 25)")
+    p_bench.add_argument("-p", "--prompt", default=DEFAULT_PROMPT, help="Prompt string used for synthetic input")
+    p_bench.add_argument("--dry-run", action="store_true", help="Print resolved benchmark plan without loading weights")
+    p_bench.add_argument("--in-venv", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -1262,6 +1473,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "home":
         return cmd_home(paths, args.setup, args.no_open, args.dry_run)
+    if args.command == "bench":
+        return cmd_bench(paths, args)
     return 1
 
 
