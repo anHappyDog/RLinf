@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import select
@@ -818,6 +819,15 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
     ]
     if blackout_cameras:
         cmd.append(f"+env.eval.blackout_cameras=[{','.join(blackout_cameras)}]")
+    if args.gripper_force is not None:
+        gf = float(args.gripper_force)
+        if not math.isfinite(gf) or not (0.0 <= gf <= 1.0):
+            raise SystemExit(
+                f"ERROR: --gripper-force must be finite and in [0.0, 1.0], got {args.gripper_force}"
+            )
+        cmd.append(
+            f"++cluster.node_groups.0.hardware.configs.0.end_effector_config.move_force={gf:.4g}"
+        )
     if args.chunk != 8:
         cmd.extend([
             f"rollout.model.num_action_chunks={args.chunk}",
@@ -842,6 +852,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
             "trials": args.trials,
             "action_chunk": args.chunk,
             "max_steps": max_steps,
+            "gripper_force": args.gripper_force,
             "note": args.note,
             "RLINF_LOG_DIR": env["RLINF_LOG_DIR"],
             "PYTHONPATH": env["PYTHONPATH"],
@@ -879,6 +890,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
         "planned_trials": args.trials,
         "action_chunk": args.chunk,
         "max_steps": max_steps,
+        "gripper_force": args.gripper_force,
         "save_video": not args.no_video,
         "note": args.note,
         "git_commit": git_commit,
@@ -1438,6 +1450,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--blackout-external",
         action="store_true",
         help="Zero out external camera image(s) before policy input for real-robot view ablation",
+    )
+    p_run.add_argument(
+        "--gripper-force",
+        type=float,
+        default=0.1,
+        help="Normalized Robotiq move force in [0.0, 1.0] (default: 0.10, gentle ~40 N; legacy was 0.50)",
     )
     p_run.add_argument("--note", default="", help="Optional test condition note")
     p_run.add_argument("--no-video", action="store_true", help="Disable video recording")

@@ -99,6 +99,8 @@ class RobotiqGripper(BaseGripper):
         slave_id: Modbus slave address.
         max_width: Physical opening of the fully-open gripper in metres.
             0.085 for the 2F-85, 0.140 for the 2F-140.
+        move_force: Default normalised closing force in ``[0, 1]`` sent by
+            :meth:`move` (0.0 = minimum contact-stop force, 1.0 = max force).
     """
 
     @classmethod
@@ -119,12 +121,22 @@ class RobotiqGripper(BaseGripper):
         baudrate: int = 115200,
         slave_id: int = _SLAVE_ID,
         max_width: float = 0.085,
+        move_force: float = 0.5,
     ) -> None:
         if not port:
             raise ValueError(
                 "A Robotiq gripper requires a serial port. Set "
                 "'gripper_connection' in the robot config, for example "
                 "'/dev/ttyUSB0'."
+            )
+        if (
+            isinstance(move_force, bool)
+            or not isinstance(move_force, (int, float, np.integer, np.floating))
+            or not np.isfinite(float(move_force))
+            or not (0.0 <= float(move_force) <= 1.0)
+        ):
+            raise ValueError(
+                f"move_force must be a finite float in [0.0, 1.0], got {move_force!r}"
             )
         self._logger = get_logger()
         self._port = port
@@ -133,6 +145,7 @@ class RobotiqGripper(BaseGripper):
         self._baudrate = baudrate
         self._slave_id = slave_id
         self._max_width = max_width
+        self._move_force = float(move_force)
 
         self._client = None
         self._slave_kwarg = "slave"
@@ -162,7 +175,8 @@ class RobotiqGripper(BaseGripper):
 
         self._logger.info(
             f"Robotiq gripper activated on {self._port} "
-            f"(slave=0x{self._slave_id:02X}, max_width={self._max_width}m)"
+            f"(slave=0x{self._slave_id:02X}, max_width={self._max_width}m, "
+            f"move_force={self._move_force:.3f})"
         )
         return client
 
@@ -177,14 +191,24 @@ class RobotiqGripper(BaseGripper):
         self._goto(position=255, speed=speed, force=norm_force)
         self._is_open_flag = False
 
-    def move(self, width: float, speed: float = 0.3) -> None:
+    def move(
+        self,
+        width: float,
+        speed: float = 0.3,
+        force: Optional[float] = None,
+    ) -> None:
         """Move to an opening width in metres.
 
         The driver converts metres to the reversed register scale, where zero
         is fully open and 255 is fully closed.
         """
         opening = np.clip(width, 0.0, self._max_width) / self._max_width
-        self._goto(position=int(round(255 * (1.0 - opening))), speed=speed, force=0.5)
+        target_force = self._move_force if force is None else float(force)
+        self._goto(
+            position=int(round(255 * (1.0 - opening))),
+            speed=speed,
+            force=target_force,
+        )
 
     @property
     def position(self) -> float:

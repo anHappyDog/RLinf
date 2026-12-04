@@ -7137,3 +7137,32 @@ def test_SE3_body_delta_compose_round_trip():
 
         assert np.allclose(T_rec[..., :3, :3], T_abs[..., :3, :3], atol=1e-6)
         assert np.allclose(T_rec[..., :3, 3], T_abs[..., :3, 3], atol=1e-6)
+
+
+def test_robotiq_gripper_move_force_config_and_validation():
+    """RobotiqGripper forwards configurable move_force to Modbus rFR and rejects invalid values."""
+    from rlinf.robotics.parts.end_effectors.grippers.robotiq import RobotiqGripper
+    from rlinf.robotics.robots import FrankaRobot
+
+    g = FrankaRobot.declare_end_effector(
+        "10.0.0.1",
+        node_rank=0,
+        name="hand",
+        gripper_type="robotiq",
+        gripper_connection="/dev/ttyUSB0",
+        end_effector_config={"slave_id": 9, "baudrate": 115200, "move_force": 0.1},
+    )
+    assert isinstance(g, RobotiqGripper)
+    sent: list[tuple[int, int, int]] = []
+    g._write_output_regs = lambda r0, r1, r2: sent.append((r0, r1, r2))  # type: ignore[method-assign]
+    g.move(0.0)
+    assert len(sent) == 1
+    assert sent[0][1] == 255
+    assert (sent[0][2] & 0xFF) == int(0.1 * 255)
+
+    g.move(0.0, force=0.25)
+    assert (sent[1][2] & 0xFF) == int(0.25 * 255)
+
+    for bad in (-0.1, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="move_force"):
+            RobotiqGripper(port="/dev/ttyUSB0", move_force=bad)  # type: ignore[arg-type]
