@@ -386,6 +386,7 @@ class MultiSlotIsaacRtxRenderer:
             for child in list(sim_root.GetChildren()):
                 self.stage.RemovePrim(child.GetPath())
         slot.geom_prims.clear()
+        slot.scene_id = None
 
         # Gate-1 Guardrail #1: DeskSurface is a child of /World/Slot_{s}/RealAppearance,
         # so its local pose uses (0, 0, desk_dz) with NO +x_offset.
@@ -601,7 +602,11 @@ class MultiSlotIsaacRtxRenderer:
                     self._cache_manifest(scene_id, manifest)
 
                 if slot.scene_id != scene_id:
-                    resolved_manifest = manifest or self._manifest_cache.get(scene_id)
+                    resolved_manifest = manifest
+                    if resolved_manifest is None:
+                        resolved_manifest = self._manifest_cache.get(scene_id)
+                        if resolved_manifest is not None:
+                            self._manifest_cache.move_to_end(scene_id)
                     if resolved_manifest is None:
                         raise KeyError(
                             f"Missing scene_manifest for scene_id={scene_id!r} on local_slot={local_slot}"
@@ -645,8 +650,12 @@ class MultiSlotIsaacRtxRenderer:
                 slot.robot.set_joint_positions(values, joint_indices=indices)
                 slot.robot.set_joint_velocities(zeros, joint_indices=indices)
 
-            # 2 renders on scene switch in DLAA mode (flushes TAA history) or lazy cam init.
-            n_renders = 2 if ((self.aa_mode == "dlaa" and any_scene_switched) or lazy_cam_created) else 1
+            # Isaac Sim 4.5 Camera/Replicator rgb annotator has a 3-tick pipeline depth
+            # (USD write -> Hydra sync -> RTX render -> annotator readback): 1 or 2 ticks
+            # return 1-2 call stale frames, whereas 3 ticks synchronously flushes the exact
+            # current pose/scene (MAD < 1.0 RGB level) in ~21 ms; add 1 extra tick on DLAA
+            # scene switch or lazy camera creation to clear temporal AA history.
+            n_renders = 4 if ((self.aa_mode == "dlaa" and any_scene_switched) or lazy_cam_created) else 3
             for _ in range(n_renders):
                 self.world.render()
 

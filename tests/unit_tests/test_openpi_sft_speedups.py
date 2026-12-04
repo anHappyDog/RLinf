@@ -65,6 +65,7 @@ def _make_dual_gemma(
     adarms: tuple[bool, bool] = (False, True),
     use_gradient_checkpointing: bool = False,
     seed: int = 42,
+    device: str | torch.device = "cuda",
 ) -> gemma.Module:
     torch.manual_seed(seed)
     embed_dtype_str = {
@@ -103,7 +104,7 @@ def _make_dual_gemma(
                 param.normal_(std=0.05)
             elif "ada_modulation.bias" in name:
                 param.uniform_(-0.1, 0.1)
-    mod = mod.to(device="cuda", dtype=dtype)
+    mod = mod.to(device=device, dtype=dtype)
     # Keep RMSNorm parameters in fp32 to mirror real Pi0.5 FSDP/mixed-precision setup.
     for sub in mod.modules():
         if isinstance(sub, gemma.RMSNorm) and not sub.adaptive:
@@ -842,3 +843,79 @@ def test_observation_to_device_gpu_uint8_bit_exact_and_no_dict_mutation():
     assert acts_gpu.device.type == "cuda"
     assert acts_gpu.dtype == torch.float32
     assert torch.equal(acts_gpu.cpu(), acts_bf16.float())
+
+
+@pytest.mark.parametrize("backend", ["eager", "flash_attention_2"])
+def test_build_prefix_cache_compact_equivalence(backend: str):
+    """Dropping all-False prefix columns in build_prefix_cache(compact=True) is suffix-equivalent."""
+    if backend == "flash_attention_2" and not (
+        torch.cuda.is_available() and _FA2_AVAILABLE
+    ):
+        pytest.skip("Requires CUDA + flash_attn")
+    device = torch.device("cuda" if backend == "flash_attention_2" else "cpu")
+    dtype = torch.bfloat16 if backend == "flash_attention_2" else torch.float32
+
+    torch.manual_seed(42)
+    policy = Pi0.__new__(Pi0)
+    torch.nn.Module.__init__(policy)
+    cfg = Pi0Config(
+        pi05=True,
+        dtype="bfloat16" if dtype == torch.bfloat16 else "float32",
+        action_dim=8,
+        action_horizon=4,
+        max_token_len=12,
+        attention_backend=backend,
+    )
+    policy._config = cfg
+    policy.pi05 = True
+    policy.pcd = False
+    policy.embed_dtype = dtype
+    policy.action_dim = 8
+    policy.action_horizon = 4
+    policy.max_token_len = 12
+    policy.image_keys = ("base_0_rgb",)
+    policy.llm = _make_dual_gemma(
+        dtype=dtype,
+        num_heads=4,
+        num_kv_heads=1,
+        depth=2,
+        width_prefix=64,
+        width_suffix=32,
+        head_dim=16,
+        seed=42,
+        device=device,
+    )
+    policy.action_in_proj = torch.nn.Linear(8, 32).to(device=device)
+    policy.time_mlp_in = torch.nn.Linear(32, 32).to(device=device)
+    policy.time_mlp_out = torch.nn.Linear(32, 32).to(device=device)
+    policy.action_out_proj = torch.nn.Linear(32, 8).to(device=device)
+    policy.eval()
+
+    B, P_len = 2, 24
+    fixed_prefix = torch.randn(B, P_len, 64, device=device, dtype=dtype)
+    # Columns 8..15 (unused camera) and 20..23 (trailing prompt padding) are False for all B
+    fixed_mask = torch.zeros(B, P_len, dtype=torch.bool, device=device)
+    fixed_mask[0, :8] = True
+    fixed_mask[0, 16:19] = True
+    fixed_mask[1, :8] = True
+    fixed_mask[1, 16:20] = True
+
+    policy.embed_prefix = lambda obs: (fixed_prefix, fixed_mask)  # type: ignore[method-assign]
+    obs = model.Observation(
+        images={"base_0_rgb": torch.zeros(B, 224, 224, 3, device=device)},
+        image_masks={"base_0_rgb": torch.ones(B, dtype=torch.bool, device=device)},
+        state=torch.zeros(B, 8, device=device),
+    )
+    noise = torch.randn(B, 4, 8, device=device, dtype=torch.float32)
+    t_tensor = torch.full((B,), 0.6, device=device, dtype=torch.float32)
+
+    with torch.no_grad():
+        _, m_full, kv_full = policy.build_prefix_cache(obs, compact=False)
+        _, m_cmp, kv_cmp = policy.build_prefix_cache(obs, compact=True)
+        assert m_full.shape == (B, 24)
+        assert m_cmp.shape == (B, 12)
+        s_full = policy.run_suffix(obs, noise, t_tensor, kv_full, m_full)
+        s_cmp = policy.run_suffix(obs, noise, t_tensor, kv_cmp, m_cmp)
+        tol = 1e-5 if dtype == torch.float32 else 2e-2
+        torch.testing.assert_close(s_cmp, s_full, atol=tol, rtol=tol)
+

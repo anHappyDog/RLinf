@@ -983,3 +983,34 @@ def test_isaac_rtx_renderer_pool_parallel_fanout_order_error_and_shutdown(tmp_pa
     with pytest.raises(RuntimeError, match="already closed"):
         pool.render_batch([{"slot_idx": 0, "scene_id": "x", "cameras": {}}])
 
+
+def test_export_mujoco_texture_atomic_tints_by_mat_rgba(tmp_path: Path):
+    """Gate-1 Guardrail #2: exported receptacle textures multiply RGB by mat_rgba[:3] and hash it."""
+    from PIL import Image
+    from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
+        _export_mujoco_texture_atomic,
+    )
+
+    class _FakeMjModel:
+        def __init__(self) -> None:
+            self.tex_height = [4]
+            self.tex_width = [4]
+            self.tex_nchannel = [3]
+            self.tex_adr = [0]
+            # Neutral gray (200, 200, 200) grayscale-normalized texture
+            self.tex_data = np.full(4 * 4 * 3, 200, dtype=np.uint8)
+
+    fake_model = _FakeMjModel()
+    blue_rgba = (0.1, 0.2, 0.9, 1.0)
+    red_rgba = (0.9, 0.1, 0.1, 1.0)
+
+    blue_path = _export_mujoco_texture_atomic(fake_model, 0, blue_rgba, tmp_path)
+    red_path = _export_mujoco_texture_atomic(fake_model, 0, red_rgba, tmp_path)
+
+    assert blue_path != red_path
+    blue_rgb = np.asarray(Image.open(blue_path), dtype=np.uint8)
+    red_rgb = np.asarray(Image.open(red_path), dtype=np.uint8)
+    np.testing.assert_array_equal(blue_rgb[0, 0], np.array([20, 40, 180], dtype=np.uint8))
+    np.testing.assert_array_equal(red_rgb[0, 0], np.array([180, 20, 20], dtype=np.uint8))
+
+

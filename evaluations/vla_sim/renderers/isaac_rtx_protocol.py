@@ -500,4 +500,5 @@ def extract_frame_pose_state(
         "gripper_driver_rad": gripper_driver_rad,
         "geom_poses": geom_poses,
         "cameras": cameras,
+        "render_size": [w, h],
     }

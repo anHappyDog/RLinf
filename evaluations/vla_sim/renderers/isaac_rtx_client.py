@@ -318,14 +318,18 @@ class IsaacRtxRendererPool:
             ]
             log_path = worker_dir / "server.log"
             log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
-            proc = subprocess.Popen(
-                cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except Exception:
+                log_fh.close()
+                raise
             self._workers.append(
                 _WorkerHandle(
                     worker_idx=w,
@@ -412,6 +416,11 @@ class IsaacRtxRendererPool:
                 send_message(worker.sock, {"op": "render_batch", "items": wire_items})
                 header, payload = recv_message(worker.sock)
             except Exception as exc:
+                try:
+                    worker.sock.close()
+                except OSError:
+                    pass
+                worker.sock = None
                 worker.log_fh.flush()
                 tail = _read_log_tail(worker.log_path)
                 ret = worker.proc.poll()
@@ -477,21 +486,27 @@ class IsaacRtxRendererPool:
             return
         self._closed = True
 
-        # 1. Request clean shutdown over each connected socket.
+        # 1. Request clean shutdown over each connected socket (guarding worker.lock).
         for worker in self._workers:
-            if worker.sock is not None:
-                try:
-                    worker.sock.settimeout(5.0)
-                    send_message(worker.sock, {"op": "shutdown"})
-                    recv_message(worker.sock)
-                except Exception:
-                    pass
-                finally:
+            acquired = worker.lock.acquire(timeout=2.0)
+            try:
+                sock = worker.sock
+                if sock is not None:
+                    if acquired:
+                        try:
+                            sock.settimeout(5.0)
+                            send_message(sock, {"op": "shutdown"})
+                            recv_message(sock)
+                        except Exception:
+                            pass
                     try:
-                        worker.sock.close()
+                        sock.close()
                     except OSError:
                         pass
                     worker.sock = None
+            finally:
+                if acquired:
+                    worker.lock.release()
 
         # 2. Wait for clean exit, escalating terminate() -> kill() if needed.
         for worker in self._workers:
