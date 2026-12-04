@@ -416,10 +416,12 @@ class IsaacRtxRendererPool:
                 send_message(worker.sock, {"op": "render_batch", "items": wire_items})
                 header, payload = recv_message(worker.sock)
             except Exception as exc:
-                try:
-                    worker.sock.close()
-                except OSError:
-                    pass
+                sock = worker.sock
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
                 worker.sock = None
                 worker.log_fh.flush()
                 tail = _read_log_tail(worker.log_path)

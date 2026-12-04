@@ -848,9 +848,7 @@ def test_observation_to_device_gpu_uint8_bit_exact_and_no_dict_mutation():
 @pytest.mark.parametrize("backend", ["eager", "flash_attention_2"])
 def test_build_prefix_cache_compact_equivalence(backend: str):
     """Dropping all-False prefix columns in build_prefix_cache(compact=True) is suffix-equivalent."""
-    if backend == "flash_attention_2" and not (
-        torch.cuda.is_available() and _FA2_AVAILABLE
-    ):
+    if backend == "flash_attention_2" and not _has_cuda_fa2():
         pytest.skip("Requires CUDA + flash_attn")
     device = torch.device("cuda" if backend == "flash_attention_2" else "cpu")
     dtype = torch.bfloat16 if backend == "flash_attention_2" else torch.float32
