@@ -11,19 +11,50 @@ Replaces the ad-hoc eval_44332 and retain_ivanilla evaluation scripts with a sin
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import gc
+import importlib.util
 import json
 import os
-from pathlib import Path
-from queue import Queue
 import subprocess
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from typing import Any
+
+_RLINF_ROOT = Path(__file__).resolve().parents[2]
+if str(_RLINF_ROOT) not in sys.path:
+    sys.path.insert(0, str(_RLINF_ROOT))
+
+try:
+    from rlinf.models.embodiment.openpi.vlm_merge import (
+        CkptSpec,
+        apply_vlm_merge_from_state_dict,
+        compute_vlm_merge_alpha,
+        is_vlm_key,
+        load_normalized_base_state_dict,
+        parse_ckpt_spec,
+        parse_model_spec,
+    )
+except ImportError:
+    _vlm_merge_path = _RLINF_ROOT / "rlinf/models/embodiment/openpi/vlm_merge.py"
+    _vlm_merge_spec = importlib.util.spec_from_file_location(
+        "_rlinf_vlm_merge", _vlm_merge_path
+    )
+    assert _vlm_merge_spec is not None and _vlm_merge_spec.loader is not None
+    _vlm_merge_mod = importlib.util.module_from_spec(_vlm_merge_spec)
+    sys.modules[_vlm_merge_spec.name] = _vlm_merge_mod
+    _vlm_merge_spec.loader.exec_module(_vlm_merge_mod)
+    CkptSpec = _vlm_merge_mod.CkptSpec
+    apply_vlm_merge_from_state_dict = _vlm_merge_mod.apply_vlm_merge_from_state_dict
+    compute_vlm_merge_alpha = _vlm_merge_mod.compute_vlm_merge_alpha
+    is_vlm_key = _vlm_merge_mod.is_vlm_key
+    load_normalized_base_state_dict = _vlm_merge_mod.load_normalized_base_state_dict
+    parse_ckpt_spec = _vlm_merge_mod.parse_ckpt_spec
+    parse_model_spec = _vlm_merge_mod.parse_model_spec
 
 DEFAULT_BASE_DIR = Path("/mnt/public/daibo")
 DEFAULT_RUNTIME = DEFAULT_BASE_DIR / "runtime/franka_sft_official_20261106"
@@ -62,18 +93,6 @@ def build_cf_prompt(group: str, orig_prompt: str) -> str:
     return cf
 
 
-@dataclass(frozen=True)
-class CkptSpec:
-    name: str
-    path: Path
-    lm_merge_alpha: float | None = None
-    merge_mode: str | None = None
-
-    @property
-    def has_inline_merge(self) -> bool:
-        return self.lm_merge_alpha is not None or self.merge_mode is not None
-
-
 def now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -83,106 +102,6 @@ def atomic_write_json(path: Path, payload: Any) -> None:
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n")
     tmp.replace(path)
-
-
-def compute_vlm_merge_alpha(pname: str, merge_mode: str, num_layers: int = 18) -> float | None:
-    """Return interpolation alpha in [0, 1] (0=base, 1=ft) for a parameter, or None if untouched.
-
-    Supported merge_mode strings:
-      - 'lm_alpha:<float>': RETAIN LM-only merge (146 VLM LM keys; SigLIP & AE untouched)
-      - 'hardreset_l10_17': Inverted-polarity reset (VLM L10..17 + final_norms.0 = base; SigLIP + L0..9 + AE untouched)
-      - 'forward_l0_9': Forward-polarity reset (SigLIP + embedder + VLM L0..9 = base; L10..17 + AE untouched)
-      - 'siglip_only_base': Revert only SigLIP img.* to base (331 keys)
-      - 'lines_ramp:<a0>:<a1>' (or 'lines_ramp' defaulting to 0.1:0.9): SigLIP=base, embedder=a0,
-        VLM L0..L17 linearly ramped a0 -> a1, final_norms.0=a1; AE untouched
-    """
-    if merge_mode.startswith("lm_alpha:"):
-        alpha = float(merge_mode.split(":", 1)[1])
-        if not (0.0 <= alpha <= 1.0):
-            raise ValueError(f"lm_alpha must be in [0, 1], got {alpha}")
-        if is_vlm_key(pname) and not pname.startswith("img."):
-            return alpha
-        return None
-
-    if merge_mode == "siglip_only_base":
-        return 0.0 if pname.startswith("img.") else None
-
-    layer_idx: int | None = None
-    is_vlm_layer = False
-    if pname.startswith("llm.layers."):
-        parts = pname.split(".", 3)
-        if len(parts) == 4 and parts[2].isdigit():
-            layer_idx = int(parts[2])
-            rest = parts[3]
-            is_vlm_layer = (
-                (".0." in ("." + rest))
-                or rest.endswith(".0.scale")
-                or rest.endswith(".0.weight")
-                or rest.startswith("mlps.0.")
-            )
-
-    if merge_mode == "hardreset_l10_17":
-        if pname == "llm.final_norms.0.scale":
-            return 0.0
-        if is_vlm_layer and layer_idx is not None and layer_idx >= 10:
-            return 0.0
-        return None
-
-    if merge_mode == "forward_l0_9":
-        if pname.startswith("img.") or pname == "llm.embedder.embedding.weight":
-            return 0.0
-        if is_vlm_layer and layer_idx is not None and layer_idx <= 9:
-            return 0.0
-        return None
-
-    if merge_mode == "lines_ramp" or merge_mode.startswith("lines_ramp:"):
-        if merge_mode == "lines_ramp":
-            a0, a1 = 0.1, 0.9
-        else:
-            parts = merge_mode.split(":")
-            if len(parts) != 3:
-                raise ValueError(f"Invalid lines_ramp spec (expected lines_ramp:<a0>:<a1>): {merge_mode!r}")
-            a0, a1 = float(parts[1]), float(parts[2])
-        if not (0.0 <= a0 <= 1.0 and 0.0 <= a1 <= 1.0):
-            raise ValueError(f"lines_ramp bounds must be in [0, 1], got ({a0}, {a1})")
-        if pname.startswith("img."):
-            return 0.0
-        if pname == "llm.embedder.embedding.weight":
-            return a0
-        if pname == "llm.final_norms.0.scale":
-            return a1
-        if is_vlm_layer and layer_idx is not None:
-            denom = max(num_layers - 1, 1)
-            return a0 + (a1 - a0) * (layer_idx / denom)
-        return None
-
-    raise ValueError(f"Unknown @merge mode: {merge_mode!r}")
-
-
-def parse_ckpt_spec(raw: str) -> CkptSpec:
-    """Parse 'name=path', 'name=path@lm_alpha=0.6', or 'name=path@merge=<mode>'."""
-    if "=" not in raw:
-        raise ValueError(f"Invalid --ckpts entry (expected name=path[@lm_alpha=<float>|@merge=<mode>]): {raw!r}")
-    name, rest = raw.split("=", 1)
-    lm_alpha: float | None = None
-    merge_mode: str | None = None
-    if "@lm_alpha=" in rest:
-        path_str, alpha_str = rest.split("@lm_alpha=", 1)
-        lm_alpha = float(alpha_str)
-        merge_mode = f"lm_alpha:{lm_alpha}"
-        compute_vlm_merge_alpha("llm.embedder.embedding.weight", merge_mode)
-    elif "@merge=" in rest:
-        path_str, mode_str = rest.split("@merge=", 1)
-        merge_mode = mode_str.strip()
-        # Validate merge mode syntax upfront
-        compute_vlm_merge_alpha("llm.embedder.embedding.weight", merge_mode)
-    else:
-        path_str = rest
-    name = name.strip()
-    path = Path(path_str.strip())
-    if not name:
-        raise ValueError(f"Empty checkpoint name in {raw!r}")
-    return CkptSpec(name=name, path=path, lm_merge_alpha=lm_alpha, merge_mode=merge_mode)
 
 
 def parse_gpu_list(raw: str) -> list[str]:
@@ -202,24 +121,6 @@ def detect_rlinf_repo(explicit_repo: Path | None) -> Path:
         if cand.is_dir():
             return cand
     return Path(__file__).resolve().parents[2]
-
-
-def is_vlm_key(k: str) -> bool:
-    if k.startswith("img."):
-        return True
-    if k == "llm.embedder.embedding.weight":
-        return True
-    if k == "llm.final_norms.0.scale":
-        return True
-    if k.startswith("llm.layers."):
-        rest = k.split(".", 3)[3]
-        return (
-            (".0." in ("." + rest))
-            or rest.endswith(".0.scale")
-            or rest.endswith(".0.weight")
-            or rest.startswith("mlps.0.")
-        )
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -394,36 +295,21 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
 
     import cv2
     import numpy as np
-    from omegaconf import OmegaConf
-    import safetensors.torch
     import torch
+    from omegaconf import OmegaConf
+    from openpi.models.pi0_config import Pi0Config as OpenPiModelConfig
     from torch.utils._pytree import tree_map
 
-    from openpi.models.pi0_config import Pi0Config as OpenPiModelConfig
     from rlinf.data.datasets.openpi.control_schema import unnormalize
     from rlinf.data.datasets.openpi_official.action_space import EE_LOCAL_REPRESENTATION
     from rlinf.data.datasets.openpi_official.image import preprocess_molmo_image
     from rlinf.data.datasets.openpi_official.qtarget import QtargetInputTransform
     from rlinf.models.embodiment.openpi import get_model
-    from rlinf.models.embodiment.openpi.checkpoint import (
-        _convert_official_openpi_keys,
-        _normalize_state_dict,
-    )
     from rlinf.models.embodiment.openpi.modules import model as openpi_model
     from rlinf.models.embodiment.openpi.qtarget import load_qtarget_assets
-    from rlinf.utils.ckpt_convertor.openpi._core import as_state_dict
 
     def _load_normalized_sd(ckpt_dir: Path) -> dict[str, torch.Tensor]:
-        st_path = ckpt_dir / "model.safetensors"
-        pt_path = ckpt_dir / "actor/model_state_dict/full_weights.pt"
-        if st_path.is_file():
-            raw = safetensors.torch.load_file(str(st_path), device="cpu")
-            return _convert_official_openpi_keys(_normalize_state_dict(raw), str(st_path))
-        if pt_path.is_file():
-            raw = torch.load(str(pt_path), map_location="cpu", weights_only=False)
-            ref = as_state_dict(raw)
-            return _convert_official_openpi_keys(_normalize_state_dict(ref), str(pt_path))
-        raise FileNotFoundError(f"No model weights found under {ckpt_dir}")
+        return load_normalized_base_state_dict(ckpt_dir)
 
     ref_assets_path = _resolve_ref_assets_path(args.ref_assets, specs)
 
@@ -735,16 +621,8 @@ def run_cka_in_process(args: argparse.Namespace, specs: list[CkptSpec], rlinf_re
         return out_vecs, out_norms
 
     def _apply_merge_inplace(model: Any, base_sd: dict[str, torch.Tensor], merge_mode: str) -> int:
-        n_mod = 0
-        with torch.no_grad():
-            for pname, param in model.named_parameters():
-                alpha = compute_vlm_merge_alpha(pname, merge_mode)
-                if alpha is not None:
-                    vb = base_sd[pname].to(device=param.device, dtype=torch.float32)
-                    vf = param.data.float()
-                    param.data.copy_(((1.0 - alpha) * vb + alpha * vf).to(param.dtype))
-                    n_mod += 1
-        return n_mod
+        stats = apply_vlm_merge_from_state_dict(model, base_sd, merge_mode)
+        return int(stats["modified_keys"])
 
     def _modality_cf_sensitivity(
         model: Any,
