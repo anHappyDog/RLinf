@@ -148,6 +148,7 @@ class VlaSimPolicy:
         base_ckpt: str | Path | None = None,
         ref_assets_path: str | Path | None = None,
         precision: str = "bf16",
+        torch_compile: bool = False,
     ) -> None:
         import torch
         from omegaconf import OmegaConf
@@ -163,6 +164,7 @@ class VlaSimPolicy:
         self.attention_backend = str(attention_backend)
         self.merge_mode = merge_mode
         self.base_ckpt = Path(base_ckpt).expanduser() if base_ckpt is not None else None
+        self.torch_compile = bool(torch_compile)
 
         self.assets, meta, is_base_fallback = load_policy_metadata(
             self.model_path, ref_assets_path=ref_assets_path
@@ -200,7 +202,7 @@ class VlaSimPolicy:
                     "discrete_state_input": True,
                     "max_token_len": 200,
                     "attention_backend": self.attention_backend,
-                    "torch_compile": False,
+                    "torch_compile": self.torch_compile,
                 },
             }
         )

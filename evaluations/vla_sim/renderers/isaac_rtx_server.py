@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Standalone multi-slot Isaac Sim 4.5 RTX renderer worker process.
+
+Executed by ``--isaac-python`` (Python 3.10 Isaac Sim environment) and controlled by
+``IsaacRtxRendererPool`` over a Linux abstract Unix domain socket.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import math
+import os
+import socket
+import sys
+import traceback
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
+    PROTOCOL_VERSION,
+    decode_cli_socket_address,
+    pack_rgb_batch,
+    recv_message,
+    send_message,
+)
+
+SLOT_X_SPACING_M = 12.0
+CAMERA_CLIP_RANGE = (0.01, 8.0)
+CAMERA_FOCAL_LENGTH_MM = 18.0
+ARM_DOF_NAMES = [f"fr3_joint{i}" for i in range(1, 8)]
+DEFAULT_CAMERA_SLOTS = ("base_0_rgb", "left_wrist_0_rgb")
+_MANIFEST_CACHE_MAX = 128
+_MESH_CACHE_MAX = 256
+
+
+def _set_prim_local_pose(prim: Any, pos: np.ndarray, rot_3x3: np.ndarray) -> None:
+    """Write a pure rigid transform into a prim's local xformOp:transform."""
+    from pxr import Gf, UsdGeom
+
+    xf = UsdGeom.Xformable(prim)
+    op = None
+    for candidate in xf.GetOrderedXformOps():
+        if candidate.GetOpType() == UsdGeom.XformOp.TypeTransform:
+            op = candidate
+            break
+    if op is None:
+        xf.ClearXformOpOrder()
+        op = xf.AddTransformOp()
+
+    # USD Gf.Matrix4d uses row-vector convention (p_parent = p_local * M):
+    # rotation block is R^T and bottom row is translation.
+    mat = Gf.Matrix4d(
+        float(rot_3x3[0, 0]), float(rot_3x3[1, 0]), float(rot_3x3[2, 0]), 0.0,
+        float(rot_3x3[0, 1]), float(rot_3x3[1, 1]), float(rot_3x3[2, 1]), 0.0,
+        float(rot_3x3[0, 2]), float(rot_3x3[1, 2]), float(rot_3x3[2, 2]), 0.0,
+        float(pos[0]), float(pos[1]), float(pos[2]), 1.0,
+    )
+    op.Set(mat)
+
+
+def _create_pbr_material(
+    stage: Any,
+    mat_path: str,
+    rgba: list[float] | tuple[float, ...],
+    *,
+    texture_path: str | None = None,
+    roughness: float = 0.45,
+    metallic: float = 0.05,
+) -> Any:
+    """Create a UsdPreviewSurface PBR material with optional sRGB texture."""
+    from pxr import Gf, Sdf, UsdShade
+
+    mat = UsdShade.Material.Define(stage, mat_path)
+    shader = UsdShade.Shader.Define(stage, f"{mat_path}/Surface")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(metallic))
+
+    if texture_path is not None and os.path.isfile(texture_path):
+        uv_reader = UsdShade.Shader.Define(stage, f"{mat_path}/UV")
+        uv_reader.CreateIdAttr("UsdPrimvarReader_float2")
+        uv_reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+        uv_out = uv_reader.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+
+        tex = UsdShade.Shader.Define(stage, f"{mat_path}/Texture")
+        tex.CreateIdAttr("UsdUVTexture")
+        tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(str(texture_path)))
+        tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
+        tex.CreateInput("wrapS", Sdf.ValueTypeNames.Token).Set("repeat")
+        tex.CreateInput("wrapT", Sdf.ValueTypeNames.Token).Set("repeat")
+        tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(uv_out)
+        tex_rgb = tex.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(tex_rgb)
+    else:
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(
+            Gf.Vec3f(float(rgba[0]), float(rgba[1]), float(rgba[2]))
+        )
+
+    if len(rgba) >= 4 and float(rgba[3]) < 0.99:
+        shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(float(rgba[3]))
+
+    mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+    return mat
+
+
+def mount_gripper(
+    stage: Any,
+    gripper_usd: Path | str,
+    *,
+    slot_root: str,
+    flange_path: str,
+    clock_deg: float = 90.0,
+) -> list[str]:
+    """Rigidly mount the native Robotiq 2F-85 onto the FR3 flange inside ``slot_root``.
+
+    Must be called AFTER ``slot_root`` has its spatial translation op set so
+    ``flange_transform`` includes the slot offset and ``set_world_pose`` places
+    ``{slot_root}/Robotiq`` at the exact flange world pose without double-offsetting.
+    """
+    from isaacsim.core.prims import SingleXFormPrim
+    from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+
+    robotiq_path = f"{slot_root}/Robotiq"
+    mount_path = f"{slot_root}/RobotiqMount"
+
+    root = stage.DefinePrim(robotiq_path, "Xform")
+    root.GetReferences().AddReference(str(gripper_usd), Sdf.Path("/World/Robotiq_2F_85"))
+    root.RemoveAPI(UsdPhysics.ArticulationRootAPI)
+
+    flange = stage.GetPrimAtPath(flange_path)
+    flange_transform = UsdGeom.XformCache().GetLocalToWorldTransform(flange)
+    rotation = Gf.Rotation(Gf.Vec3d(0.0, 0.0, 1.0), float(clock_deg))
+    mount_transform = Gf.Matrix4d(1.0).SetRotate(rotation)
+    quat = (mount_transform * flange_transform).ExtractRotationQuat()
+
+    SingleXFormPrim(str(root.GetPath())).set_world_pose(
+        position=np.asarray(flange_transform.ExtractTranslation(), dtype=np.float64),
+        orientation=np.array([quat.GetReal(), *quat.GetImaginary()], dtype=np.float64),
+    )
+
+    base = stage.GetPrimAtPath(f"{robotiq_path}/base_link")
+    base_local = UsdGeom.Xformable(base).GetLocalTransformation()
+    mount = UsdPhysics.FixedJoint.Define(stage, mount_path)
+    mount.CreateBody0Rel().SetTargets([flange.GetPath()])
+    mount.CreateBody1Rel().SetTargets([base.GetPath()])
+    mount.CreateLocalPos0Attr(Gf.Vec3f(0.0))
+    mount.CreateLocalPos1Attr(Gf.Vec3f(0.0))
+    mount.CreateLocalRot0Attr(
+        Gf.Quatf((base_local * mount_transform).ExtractRotationQuat())
+    )
+    mount.CreateLocalRot1Attr(Gf.Quatf(1.0))
+    if base_local.ExtractTranslation().GetLength() > 1e-6:
+        raise RuntimeError(
+            f"Expected zero-offset native 2F-85 base link at {robotiq_path}/base_link"
+        )
+    return [f"{robotiq_path}/{side}_inner_finger" for side in ("left", "right")]
+
+
+@dataclass
+class _WorkcellSlot:
+    slot_idx: int
+    slot_root: str
+    x_offset: float
+    robot: Any
+    cameras: dict[str, Any] = field(default_factory=dict)
+    arm_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    gripper_dof_map: dict[str, int] = field(default_factory=dict)
+    scene_id: str | None = None
+    geom_prims: dict[int, Any] = field(default_factory=dict)
+
+
+class MultiSlotIsaacRtxRenderer:
+    """Multi-slot Isaac Sim 4.5 RTX renderer hosting ``S`` spatially separated workcells."""
+
+    def __init__(
+        self,
+        *,
+        workcell_usd: Path,
+        robot_usd_dir: Path,
+        render_size: tuple[int, int] = (624, 352),
+        slots_per_worker: int = 4,
+        aa_mode: str = "dlaa",
+        warmup_frames: int = 4,
+    ) -> None:
+        import carb
+        from isaacsim.core.api import World
+        from isaacsim.core.prims import SingleArticulation
+        from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
+        from isaacsim.sensors.camera import Camera
+        from pxr import Gf, UsdGeom, UsdLux, UsdPhysics
+
+        self.render_size = (int(render_size[0]), int(render_size[1]))
+        self.slots_per_worker = max(1, int(slots_per_worker))
+        self.aa_mode = str(aa_mode).lower()
+        if self.aa_mode not in ("dlaa", "fxaa", "none"):
+            raise ValueError(f"Unsupported aa_mode={self.aa_mode!r}")
+
+        arm_usd = Path(robot_usd_dir) / "Franka" / "FR3" / "fr3.usd"
+        gripper_usd = Path(robot_usd_dir) / "Robotiq" / "2F-85" / "Robotiq_2F_85_edit.usd"
+        if not arm_usd.is_file():
+            raise FileNotFoundError(f"FR3 USD not found: {arm_usd}")
+        if not gripper_usd.is_file():
+            raise FileNotFoundError(f"Robotiq 2F-85 USD not found: {gripper_usd}")
+        if not Path(workcell_usd).is_file():
+            raise FileNotFoundError(f"Workcell USD not found: {workcell_usd}")
+
+        # Re-enable Python GC (Isaac Sim disables it during SimulationApp init) and cap
+        # texture streaming VRAM budget to keep multi-worker GPU memory bounded.
+        gc.enable()
+        settings = carb.settings.get_settings()
+        settings.set("/app/viewport/grid/enabled", False)
+        settings.set("/rtx-transient/resourcemanager/texturestreaming/memoryBudget", 0.1)
+        if self.aa_mode == "dlaa":
+            settings.set("/rtx/post/dlss/execMode", 3)
+            settings.set("/rtx/post/aa/op", 2)
+        elif self.aa_mode == "fxaa":
+            settings.set("/rtx/post/dlss/execMode", 0)
+            settings.set("/rtx/post/aa/op", 1)
+        else:
+            settings.set("/rtx/post/dlss/execMode", 0)
+            settings.set("/rtx/post/aa/op", 0)
+
+        self.world = World(physics_dt=1e-5, rendering_dt=0.066, stage_units_in_meters=1.0)
+        self.stage = get_current_stage()
+
+        # Zero gravity so the 1e-5s kinematic flush never sags any arm or finger.
+        for prim in self.stage.Traverse():
+            if prim.IsA(UsdPhysics.Scene):
+                UsdPhysics.Scene(prim).CreateGravityMagnitudeAttr().Set(0.0)
+
+        # Global ambient + directional key lighting (shared across all spatial slots).
+        dome = UsdLux.DomeLight.Define(self.stage, "/World/PilotAmbient")
+        dome.CreateIntensityAttr(650.0)
+
+        sun = UsdLux.DistantLight.Define(self.stage, "/World/KeyLight")
+        sun.CreateIntensityAttr(700.0)
+        sun.CreateAngleAttr(6.0)
+        UsdGeom.Xformable(sun).AddRotateXYZOp().Set(Gf.Vec3f(28.0, 22.0, 0.0))
+
+        # Construct S spatially separated workcells at x_offset = s * 12.0 m.
+        w, h = self.render_size
+        self.slots: list[_WorkcellSlot] = []
+        for s in range(self.slots_per_worker):
+            slot_root = f"/World/Slot_{s}"
+            x_off = float(s) * SLOT_X_SPACING_M
+            slot_prim = self.stage.DefinePrim(slot_root, "Xform")
+            UsdGeom.Xformable(slot_prim).AddTranslateOp().Set(Gf.Vec3d(x_off, 0.0, 0.0))
+
+            # FR3 arm (disable native Franka hand so Robotiq 2F-85 mounts cleanly).
+            fr3_root = f"{slot_root}/FR3"
+            add_reference_to_stage(str(arm_usd), fr3_root)
+            for name in (
+                "fr3_hand",
+                "fr3_leftfinger",
+                "fr3_rightfinger",
+                "fr3_hand_tcp",
+                "fr3_link8/fr3_hand_joint",
+            ):
+                prim = self.stage.GetPrimAtPath(f"{fr3_root}/{name}")
+                if prim.IsValid():
+                    prim.SetActive(False)
+
+            mount_gripper(
+                self.stage,
+                gripper_usd,
+                slot_root=slot_root,
+                flange_path=f"{fr3_root}/fr3_link8",
+                clock_deg=90.0,
+            )
+
+            roots = [
+                str(prim.GetPath())
+                for prim in self.stage.Traverse()
+                if prim.GetPath().HasPrefix(fr3_root)
+                and prim.HasAPI(UsdPhysics.ArticulationRootAPI)
+            ]
+            if len(roots) != 1:
+                raise RuntimeError(
+                    f"Expected 1 FR3 articulation root under {fr3_root}, found {roots}"
+                )
+            robot = self.world.scene.add(SingleArticulation(roots[0], name=f"fr3_s{s}"))
+
+            # Real calibrated workcell + per-slot soft overhead light + dynamic object root.
+            add_reference_to_stage(str(workcell_usd), f"{slot_root}/RealAppearance")
+            rect = UsdLux.RectLight.Define(self.stage, f"{slot_root}/DeskSoftLight")
+            rect.CreateIntensityAttr(550.0)
+            rect.CreateWidthAttr(1.4)
+            rect.CreateHeightAttr(1.0)
+            UsdGeom.Xformable(rect).AddTranslateOp().Set(Gf.Vec3d(0.35, -0.25, 1.35))
+
+            self.stage.DefinePrim(f"{slot_root}/SimObjects", "Xform")
+
+            cameras: dict[str, Any] = {}
+            for cam_slot in DEFAULT_CAMERA_SLOTS:
+                cam_path = f"{slot_root}/Cam_{cam_slot}"
+                cam = Camera(cam_path, name=f"cam_s{s}_{cam_slot}", resolution=(w, h))
+                cam_prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam_path))
+                cam_prim.CreateClippingRangeAttr(
+                    Gf.Vec2f(CAMERA_CLIP_RANGE[0], CAMERA_CLIP_RANGE[1])
+                )
+                cameras[cam_slot] = cam
+
+            self.slots.append(
+                _WorkcellSlot(
+                    slot_idx=s,
+                    slot_root=slot_root,
+                    x_offset=x_off,
+                    robot=robot,
+                    cameras=cameras,
+                )
+            )
+
+        self.world.reset()
+
+        for slot in self.slots:
+            dof_names = list(slot.robot.dof_names)
+            slot.arm_indices = np.array(
+                [dof_names.index(n) for n in ARM_DOF_NAMES], dtype=np.int32
+            )
+            slot.gripper_dof_map = {
+                dname: idx for idx, dname in enumerate(dof_names) if dname not in ARM_DOF_NAMES
+            }
+            for cam in slot.cameras.values():
+                cam.initialize()
+
+        for _ in range(int(warmup_frames)):
+            self.world.render()
+
+        self._manifest_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._mesh_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+
+    def _cache_manifest(self, scene_id: str, manifest: dict[str, Any]) -> None:
+        self._manifest_cache[scene_id] = manifest
+        self._manifest_cache.move_to_end(scene_id)
+        while len(self._manifest_cache) > _MANIFEST_CACHE_MAX:
+            self._manifest_cache.popitem(last=False)
+
+    def _load_mesh_npz(self, mesh_npz_path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cached = self._mesh_cache.get(mesh_npz_path)
+        if cached is not None:
+            self._mesh_cache.move_to_end(mesh_npz_path)
+            return cached
+        with np.load(mesh_npz_path) as data:
+            verts = np.ascontiguousarray(data["verts"], dtype=np.float32)
+            faces = np.ascontiguousarray(data["faces"], dtype=np.int32)
+            fv_uv = np.ascontiguousarray(data["fv_uv"], dtype=np.float32)
+        entry = (verts, faces, fv_uv)
+        self._mesh_cache[mesh_npz_path] = entry
+        while len(self._mesh_cache) > _MESH_CACHE_MAX:
+            self._mesh_cache.popitem(last=False)
+        return entry
+
+    def _ensure_camera(self, slot: _WorkcellSlot, cam_slot: str) -> tuple[Any, bool]:
+        """Return camera for ``cam_slot``, lazily creating non-default slots (e.g. base_1_rgb)."""
+        existing = slot.cameras.get(cam_slot)
+        if existing is not None:
+            return existing, False
+
+        from isaacsim.sensors.camera import Camera
+        from pxr import Gf, UsdGeom
+
+        w, h = self.render_size
+        cam_path = f"{slot.slot_root}/Cam_{cam_slot}"
+        cam = Camera(cam_path, name=f"cam_s{slot.slot_idx}_{cam_slot}", resolution=(w, h))
+        cam_prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam_path))
+        cam_prim.CreateClippingRangeAttr(Gf.Vec2f(CAMERA_CLIP_RANGE[0], CAMERA_CLIP_RANGE[1]))
+        cam.initialize()
+        slot.cameras[cam_slot] = cam
+        return cam, True
+
+    def _rebuild_slot_scene(self, slot: _WorkcellSlot, manifest: dict[str, Any]) -> None:
+        """Replace all visual objects under ``/World/Slot_{s}/SimObjects`` with zero prim leaks."""
+        from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
+
+        sim_root_path = f"{slot.slot_root}/SimObjects"
+        sim_root = self.stage.GetPrimAtPath(sim_root_path)
+        if sim_root.IsValid():
+            for child in list(sim_root.GetChildren()):
+                self.stage.RemovePrim(child.GetPath())
+        slot.geom_prims.clear()
+
+        # Gate-1 Guardrail #1: DeskSurface is a child of /World/Slot_{s}/RealAppearance,
+        # so its local pose uses (0, 0, desk_dz) with NO +x_offset.
+        desk_dz = float(manifest.get("desk_dz", 0.0))
+        desk_prim = self.stage.GetPrimAtPath(f"{slot.slot_root}/RealAppearance/DeskSurface")
+        if desk_prim.IsValid():
+            _set_prim_local_pose(
+                desk_prim,
+                np.array([0.0, 0.0, desk_dz], dtype=np.float64),
+                np.eye(3, dtype=np.float64),
+            )
+
+        for geom_spec in manifest.get("geoms", ()):
+            gid = int(geom_spec["gid"])
+            gtype = str(geom_spec["geom_type"])
+            size = [float(v) for v in geom_spec["size"]]
+            rgba = [float(v) for v in geom_spec["rgba"]]
+            tex_path = geom_spec.get("tex_path")
+            mesh_npz_path = geom_spec.get("mesh_npz_path")
+
+            prim_path = f"{sim_root_path}/G_{gid}"
+            mat_path = f"{sim_root_path}/Mat_{gid}"
+
+            xf_prim = self.stage.DefinePrim(prim_path, "Xform")
+            if gtype == "box":
+                hx, hy, hz = size[0], size[1], size[2]
+                child = UsdGeom.Cube.Define(self.stage, f"{prim_path}/Geom")
+                child.GetSizeAttr().Set(1.0)
+                child.AddScaleOp().Set(Gf.Vec3f(2.0 * hx, 2.0 * hy, 2.0 * hz))
+                geom_prim = child.GetPrim()
+            elif gtype == "cylinder":
+                r, hz = size[0], size[1]
+                child = UsdGeom.Cylinder.Define(self.stage, f"{prim_path}/Geom")
+                child.GetAxisAttr().Set("Z")
+                child.GetRadiusAttr().Set(r)
+                child.GetHeightAttr().Set(2.0 * hz)
+                geom_prim = child.GetPrim()
+            elif gtype == "sphere":
+                r = size[0]
+                child = UsdGeom.Sphere.Define(self.stage, f"{prim_path}/Geom")
+                child.GetRadiusAttr().Set(r)
+                geom_prim = child.GetPrim()
+            elif gtype == "capsule":
+                r, hz = size[0], size[1]
+                child = UsdGeom.Capsule.Define(self.stage, f"{prim_path}/Geom")
+                child.GetAxisAttr().Set("Z")
+                child.GetRadiusAttr().Set(r)
+                child.GetHeightAttr().Set(2.0 * hz)
+                geom_prim = child.GetPrim()
+            elif gtype == "mesh":
+                if not mesh_npz_path or not os.path.isfile(str(mesh_npz_path)):
+                    self.stage.RemovePrim(prim_path)
+                    continue
+                verts, faces, fv_uv = self._load_mesh_npz(str(mesh_npz_path))
+                mesh = UsdGeom.Mesh.Define(self.stage, f"{prim_path}/Geom")
+                mesh.CreateDoubleSidedAttr(True)
+                mesh.CreateSubdivisionSchemeAttr("none")
+                mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(verts))
+                mesh.CreateFaceVertexCountsAttr(Vt.IntArray([3] * len(faces)))
+                mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces.reshape(-1)))
+                if fv_uv.size > 0 and tex_path is not None:
+                    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+                        "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
+                    )
+                    pv.Set(Vt.Vec2fArray.FromNumpy(fv_uv))
+                geom_prim = mesh.GetPrim()
+            else:
+                self.stage.RemovePrim(prim_path)
+                continue
+
+            mat = _create_pbr_material(
+                self.stage,
+                mat_path,
+                rgba,
+                texture_path=tex_path,
+                roughness=0.45,
+                metallic=0.05,
+            )
+            UsdShade.MaterialBindingAPI.Apply(geom_prim).Bind(
+                mat, bindingStrength=UsdShade.Tokens.strongerThanDescendants
+            )
+            slot.geom_prims[gid] = xf_prim
+
+        slot.scene_id = str(manifest["scene_id"])
+
+    def _build_joint_targets(
+        self,
+        slot: _WorkcellSlot,
+        arm_qpos: list[float],
+        gripper_driver_rad: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        drv_clamped = float(np.clip(float(gripper_driver_rad), 0.0, math.pi / 4.0))
+        indices = list(slot.arm_indices.tolist())
+        values = [float(v) for v in arm_qpos]
+        if len(values) != len(indices):
+            raise ValueError(
+                f"Expected {len(indices)} arm joints, got {len(values)}"
+            )
+        for dname, idx in slot.gripper_dof_map.items():
+            if "inner_finger_joint" in dname or "inner_finger_knuckle" in dname:
+                val = -drv_clamped
+            elif "outer_finger" in dname:
+                val = 0.0
+            else:
+                val = drv_clamped
+            indices.append(idx)
+            values.append(val)
+        return (
+            np.asarray(indices, dtype=np.int32),
+            np.asarray(values, dtype=np.float64),
+        )
+
+    def _sync_slot_camera(
+        self,
+        slot: _WorkcellSlot,
+        cam_slot: str,
+        cam_cfg: dict[str, Any],
+    ) -> bool:
+        from pxr import UsdGeom
+
+        cam, created = self._ensure_camera(slot, cam_slot)
+        pos = np.asarray(cam_cfg["pos"], dtype=np.float64).copy()
+        # Gate-1 Guardrail #1: ONLY Camera.set_world_pose adds slot.x_offset!
+        pos[0] += slot.x_offset
+        quat_wxyz = np.asarray(cam_cfg["quat_wxyz"], dtype=np.float64)
+        cam.set_world_pose(position=pos, orientation=quat_wxyz, camera_axes="usd")
+
+        w = float(cam_cfg["width"])
+        h = float(cam_cfg["height"])
+        fx = float(cam_cfg["fx"])
+        fy = float(cam_cfg["fy"])
+        cx = float(cam_cfg["cx"])
+        cy = float(cam_cfg["cy"])
+
+        prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam.prim_path))
+        focal = CAMERA_FOCAL_LENGTH_MM
+        prim.GetFocalLengthAttr().Set(focal)
+        prim.GetHorizontalApertureAttr().Set(focal * w / fx)
+        prim.GetVerticalApertureAttr().Set(focal * h / fy)
+        prim.GetHorizontalApertureOffsetAttr().Set(focal * (0.5 * w - cx) / fx)
+        prim.GetVerticalApertureOffsetAttr().Set(focal * (cy - 0.5 * h) / fy)
+        return created
+
+    def _capture_camera_rgb(
+        self,
+        slot: _WorkcellSlot,
+        cam_slot: str,
+        req_width: int,
+        req_height: int,
+    ) -> np.ndarray:
+        cam = slot.cameras[cam_slot]
+        rgba = cam.get_rgba()
+        if rgba is None or rgba.ndim != 3 or rgba.shape[-1] < 3:
+            raise RuntimeError(
+                f"Isaac Sim RTX returned empty frame for slot={slot.slot_idx} cam={cam_slot}"
+            )
+        rgb = rgba[:, :, :3]
+        if np.issubdtype(rgb.dtype, np.floating):
+            rgb = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+        else:
+            rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+        if rgb.shape[1] != req_width or rgb.shape[0] != req_height:
+            from PIL import Image
+
+            rgb = np.asarray(
+                Image.fromarray(rgb).resize((req_width, req_height), Image.BILINEAR),
+                dtype=np.uint8,
+            )
+        return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+    def render_batch(self, items: list[dict[str, Any]]) -> list[dict[str, np.ndarray]]:
+        """Render a batch of FramePoseState requests in disjoint-slot waves."""
+        if not items:
+            return []
+
+        # Partition requests into waves where each wave touches each local_slot at most once.
+        waves: list[list[tuple[int, int, dict[str, Any]]]] = []
+        wave_used_slots: list[set[int]] = []
+        for orig_idx, item in enumerate(items):
+            local_slot = int(
+                item.get(
+                    "local_slot",
+                    int(item.get("slot_id", orig_idx)) % self.slots_per_worker,
+                )
+            )
+            if not (0 <= local_slot < self.slots_per_worker):
+                raise ValueError(
+                    f"local_slot={local_slot} out of range [0, {self.slots_per_worker})"
+                )
+            placed = False
+            for wave, used in zip(waves, wave_used_slots):
+                if local_slot not in used:
+                    wave.append((orig_idx, local_slot, item))
+                    used.add(local_slot)
+                    placed = True
+                    break
+            if not placed:
+                waves.append([(orig_idx, local_slot, item)])
+                wave_used_slots.append({local_slot})
+
+        results: list[dict[str, np.ndarray] | None] = [None] * len(items)
+
+        for wave in waves:
+            any_scene_switched = False
+            lazy_cam_created = False
+            updated_joints: list[tuple[_WorkcellSlot, np.ndarray, np.ndarray]] = []
+
+            for _, local_slot, item in wave:
+                slot = self.slots[local_slot]
+                scene_id = str(item["scene_id"])
+                manifest = item.get("scene_manifest")
+                if manifest is not None:
+                    self._cache_manifest(scene_id, manifest)
+
+                if slot.scene_id != scene_id:
+                    resolved_manifest = manifest or self._manifest_cache.get(scene_id)
+                    if resolved_manifest is None:
+                        raise KeyError(
+                            f"Missing scene_manifest for scene_id={scene_id!r} on local_slot={local_slot}"
+                        )
+                    self._rebuild_slot_scene(slot, resolved_manifest)
+                    any_scene_switched = True
+
+                # Stage joint positions + zero velocities before the single wave physics flush.
+                indices, values = self._build_joint_targets(
+                    slot,
+                    item["arm_qpos"],
+                    float(item["gripper_driver_rad"]),
+                )
+                zeros = np.zeros(len(indices), dtype=np.float64)
+                slot.robot.set_joint_positions(values, joint_indices=indices)
+                slot.robot.set_joint_velocities(zeros, joint_indices=indices)
+                updated_joints.append((slot, indices, values))
+
+                # Update visual geom local poses directly from MuJoCo (NO +x_offset!).
+                for pose_entry in item.get("geom_poses", ()):
+                    gid = int(pose_entry[0])
+                    prim = slot.geom_prims.get(gid)
+                    if prim is None:
+                        continue
+                    pos = np.asarray(pose_entry[1], dtype=np.float64)
+                    rot = np.asarray(pose_entry[2], dtype=np.float64).reshape(3, 3)
+                    _set_prim_local_pose(prim, pos, rot)
+
+                # Sync requested cameras for this slot.
+                for cam_slot, cam_cfg in item.get("cameras", {}).items():
+                    created = self._sync_slot_camera(slot, str(cam_slot), cam_cfg)
+                    if created:
+                        lazy_cam_created = True
+
+            # Single kinematic PhysX flush for all updated slots in this wave.
+            self.world.step(render=False)
+
+            # Re-pin exact joint positions so PhysX drives cannot drift from MuJoCo.
+            for slot, indices, values in updated_joints:
+                zeros = np.zeros(len(indices), dtype=np.float64)
+                slot.robot.set_joint_positions(values, joint_indices=indices)
+                slot.robot.set_joint_velocities(zeros, joint_indices=indices)
+
+            # 2 renders on scene switch in DLAA mode (flushes TAA history) or lazy cam init.
+            n_renders = 2 if ((self.aa_mode == "dlaa" and any_scene_switched) or lazy_cam_created) else 1
+            for _ in range(n_renders):
+                self.world.render()
+
+            for orig_idx, local_slot, item in wave:
+                slot = self.slots[local_slot]
+                frames: dict[str, np.ndarray] = {}
+                for cam_slot, cam_cfg in item.get("cameras", {}).items():
+                    req_w = int(cam_cfg.get("width", self.render_size[0]))
+                    req_h = int(cam_cfg.get("height", self.render_size[1]))
+                    frames[str(cam_slot)] = self._capture_camera_rgb(
+                        slot, str(cam_slot), req_w, req_h
+                    )
+                results[orig_idx] = frames
+
+        return [res if res is not None else {} for res in results]
+
+
+def _serve_forever(renderer: MultiSlotIsaacRtxRenderer, socket_addr: str) -> None:
+    is_abstract = socket_addr.startswith("\0")
+    if not is_abstract:
+        sock_path = Path(socket_addr)
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sock_path.exists():
+            sock_path.unlink()
+
+    server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server_sock.bind(socket_addr)
+        server_sock.listen(8)
+        shutdown_requested = False
+        while not shutdown_requested:
+            conn, _ = server_sock.accept()
+            with conn:
+                while not shutdown_requested:
+                    try:
+                        header, _ = recv_message(conn)
+                    except ConnectionError:
+                        break
+                    op = str(header.get("op", ""))
+                    if op == "ping":
+                        send_message(
+                            conn,
+                            {
+                                "status": "ok",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "slots_per_worker": renderer.slots_per_worker,
+                                "aa_mode": renderer.aa_mode,
+                                "render_size": list(renderer.render_size),
+                            },
+                        )
+                    elif op == "render_batch":
+                        try:
+                            items = header.get("items", [])
+                            batch_frames = renderer.render_batch(items)
+                            items_meta, payload = pack_rgb_batch(batch_frames)
+                            send_message(
+                                conn,
+                                {"status": "ok", "items_meta": items_meta},
+                                payload,
+                            )
+                        except Exception as exc:
+                            tb = traceback.format_exc()
+                            print(tb, file=sys.stderr, flush=True)
+                            send_message(
+                                conn,
+                                {
+                                    "status": "error",
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                    "traceback": tb,
+                                },
+                            )
+                    elif op == "shutdown":
+                        send_message(conn, {"status": "ok"})
+                        shutdown_requested = True
+                    else:
+                        send_message(
+                            conn,
+                            {"status": "error", "error": f"Unknown op: {op!r}"},
+                        )
+    finally:
+        server_sock.close()
+        if not is_abstract and os.path.exists(socket_addr):
+            try:
+                os.unlink(socket_addr)
+            except OSError:
+                pass
+
+
+def _parse_args() -> tuple[argparse.Namespace, list[str]]:
+    parser = argparse.ArgumentParser(description="Multi-slot Isaac Sim 4.5 RTX renderer server.")
+    parser.add_argument("--socket-addr", required=True, type=str)
+    parser.add_argument("--phys-gpu-id", type=int, default=0)
+    parser.add_argument("--workcell-usd", required=True, type=Path)
+    parser.add_argument("--robot-usd-dir", required=True, type=Path)
+    parser.add_argument("--render-width", type=int, default=624)
+    parser.add_argument("--render-height", type=int, default=352)
+    parser.add_argument("--slots-per-worker", type=int, default=4)
+    parser.add_argument("--aa-mode", choices=("dlaa", "fxaa", "none"), default="dlaa")
+    parser.add_argument("--portable-root", type=str, default="")
+    return parser.parse_known_args()
+
+
+def main() -> None:
+    args, kit_args = _parse_args()
+
+    # Sanitize sys.argv before SimulationApp initializes Kit so custom server CLI flags
+    # do not leak into Kit while --portable-root is explicitly forwarded to Kit.
+    new_argv = [sys.argv[0]]
+    if args.portable_root:
+        Path(args.portable_root).mkdir(parents=True, exist_ok=True)
+        new_argv.extend(["--portable-root", str(args.portable_root)])
+    new_argv.extend(kit_args)
+    sys.argv = new_argv
+
+    from isaacsim import SimulationApp
+
+    app = SimulationApp(
+        {
+            "headless": True,
+            "active_gpu": int(args.phys_gpu_id),
+            "physics_gpu": 0,
+            "multi_gpu": False,
+            "max_gpu_count": 1,
+            "renderer": "RayTracedLighting",
+        }
+    )
+    try:
+        renderer = MultiSlotIsaacRtxRenderer(
+            workcell_usd=args.workcell_usd,
+            robot_usd_dir=args.robot_usd_dir,
+            render_size=(args.render_width, args.render_height),
+            slots_per_worker=args.slots_per_worker,
+            aa_mode=args.aa_mode,
+        )
+        socket_addr = decode_cli_socket_address(args.socket_addr)
+        _serve_forever(renderer, socket_addr)
+    except Exception:
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    main()

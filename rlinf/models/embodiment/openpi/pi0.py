@@ -721,7 +721,7 @@ class Pi0(model.BaseModel):
         return torch.square(v_t - u_t)
 
     def build_prefix_cache(
-        self, observation: model.Observation
+        self, observation: model.Observation, *, compact: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor, tuple]:
         """Embed prefix tokens and run one LLM pass to build the KV cache.
 
@@ -730,12 +730,23 @@ class Pi0(model.BaseModel):
         observation so it can be shared between the eval Euler sampler and the
         RL train-time forward where the observation has already been built.
 
+        When ``compact=True``, prefix columns that are masked out across every
+        batch element (e.g., unused camera slots and trailing prompt padding)
+        are dropped before the PaliGemma pass. Because masked positions neither
+        increment RoPE positions nor participate in attention, the resulting
+        KV cache and subsequent suffix outputs are mathematically identical.
+
         Returns:
             prefix_out:  (B, prefix_len, paligemma_width) paligemma-side hidden states.
             prefix_mask: (B, prefix_len) bool mask of valid prefix positions.
             kv_cache:    per-layer KV cache to feed into subsequent suffix passes.
         """
         prefix_tokens, prefix_mask = self.embed_prefix(observation)
+        if compact and prefix_mask.shape[1] > 0:
+            keep_cols = prefix_mask.any(dim=0)
+            if bool(keep_cols.any()) and not bool(keep_cols.all()):
+                prefix_tokens = prefix_tokens[:, keep_cols, :]
+                prefix_mask = prefix_mask[:, keep_cols]
         attention = self.prepare_attention(prefix_mask)
         outputs, kv_cache = self.llm(
             [prefix_tokens, None],
@@ -933,7 +944,7 @@ class Pi0(model.BaseModel):
                 B, self.action_horizon, self.action_dim, device=device, generator=rng
             )
 
-        _, prefix_mask, kv_cache = self.build_prefix_cache(observation)
+        _, prefix_mask, kv_cache = self.build_prefix_cache(observation, compact=True)
         attention = self.prepare_suffix_attention(prefix_mask, noise.shape[1])
 
         padding_noise = (

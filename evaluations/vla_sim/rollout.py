@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Literal
 
 import numpy as np
@@ -58,6 +59,10 @@ class EvalTelemetryRecorder(TrajectoryRecorder):
     execute on the exact same render-free physics stepping path.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.wrong_object_contact_ever: bool = False
+
     def step_and_record(
         self,
         cmd: ControlCommand,
@@ -100,6 +105,27 @@ class EvalTelemetryRecorder(TrajectoryRecorder):
         self.world.step(self.embodiment.substeps_per_control)
 
         t_contact, w_lift, lift_m = self._check_contacts_and_lifts()
+        if not self.wrong_object_contact_ever:
+            distractor_names = tuple(
+                ename
+                for ename in self.initial_obj_z
+                if ename != self.layout.target_name and ename != self.layout.base_name
+            )
+            if distractor_names:
+                pad_bodies = set(self.embodiment.gripper_pad_body_names())
+                for con in self.world.get_contacts():
+                    if con.distance_m > 0.002:
+                        continue
+                    other = None
+                    if con.body_a in pad_bodies:
+                        other = con.body_b
+                    elif con.body_b in pad_bodies:
+                        other = con.body_a
+                    if other is not None and any(
+                        self._matches_entity(other, ename) for ename in distractor_names
+                    ):
+                        self.wrong_object_contact_ever = True
+                        break
         self.post_correct_target_contact.append(t_contact)
         self.post_wrong_object_lift.append(w_lift)
         self.post_lift_m.append(lift_m)
@@ -475,6 +501,43 @@ def _classify_verify_failure(task_type: str, verdict: EpisodeVerdict) -> str:
     return verdict.status or "verify_failed"
 
 
+_PLACE_OR_RELEASE_FAILURE_MODES = frozenset(
+    {
+        "outside_receptacle",
+        "receptacle_tipped",
+        "still_in_contact",
+        "stack_xy_offset",
+        "stack_z_gap",
+        "block_tilted",
+        "settle_toppled",
+    }
+)
+
+
+def classify_failure_bucket(
+    *,
+    strict_success: bool,
+    failure_mode: str,
+    task_type: str,
+    approach_5cm: bool,
+    correct_target_contact_ever: bool,
+    wrong_object_lift: bool,
+    wrong_object_contact_ever: bool,
+) -> str:
+    """Classify an episode outcome into one of six coarse diagnostic buckets."""
+    if strict_success:
+        return "success"
+    if str(failure_mode).startswith(("policy_action_failure:", "simulation_failure:")):
+        return "sim_or_policy_error"
+    if wrong_object_lift or (wrong_object_contact_ever and not correct_target_contact_ever):
+        return "wrong_target"
+    if not approach_5cm and not correct_target_contact_ever:
+        return "approach_miss"
+    if task_type in ("pnp", "stacking") and failure_mode in _PLACE_OR_RELEASE_FAILURE_MODES:
+        return "place_or_release_miss"
+    return "grasp_slip"
+
+
 def _make_last_command(emb: RobotEmbodiment, rec: EvalTelemetryRecorder, world: SimWorld) -> ControlCommand:
     """Reconstruct the exact last commanded arm & gripper target (NEVER forces gripper open)."""
     if rec.commanded_action:
@@ -589,6 +652,10 @@ class EpisodeSession:
         blackout_external: bool = False,
         blackout_wrist: bool = False,
         save_video: bool = False,
+        render_observations: bool = True,
+        asset_cache_dir: str | Path | None = None,
+        scene_id: str | None = None,
+        capture_real_for_video: bool | None = None,
     ) -> None:
         if not (1 <= int(exec_chunk) <= int(action_horizon)):
             raise ValueError(
@@ -611,6 +678,15 @@ class EpisodeSession:
         self.blackout_external = bool(blackout_external)
         self.blackout_wrist = bool(blackout_wrist)
         self.save_video = bool(save_video)
+        self.render_observations = bool(render_observations)
+        self.asset_cache_dir = Path(asset_cache_dir) if asset_cache_dir is not None else None
+        self.scene_id = (
+            str(scene_id) if scene_id is not None else f"{layout.task_type}_{id(self)}"
+        )
+        self.capture_real_for_video = (
+            self.save_video if capture_real_for_video is None else bool(capture_real_for_video)
+        )
+        self._sent_scene_manifest = False
 
         # Must be constructed AFTER apply_initial_state has already settled the world.
         self.rec = EvalTelemetryRecorder(
@@ -629,6 +705,60 @@ class EpisodeSession:
 
     def get_observation(self) -> dict[str, Any]:
         """Capture current chunk-boundary observation for the policy."""
+        if not self.render_observations:
+            if self.cams not in (2, 3):
+                raise ValueError(f"Expected cams in (2, 3), got {self.cams}")
+            state = np.concatenate(
+                [self.emb.get_arm_qpos(self.world), [self.emb.get_gripper_width(self.world)]]
+            ).astype(np.float32)
+            state_mask = np.ones(self.emb.arm_dof + 1, dtype=bool)
+            skip_slots: list[str] = []
+            if not (self.save_video or self.capture_real_for_video):
+                if self.blackout_external:
+                    skip_slots.append("base_0_rgb")
+                    if self.cams == 3:
+                        skip_slots.append("base_1_rgb")
+                if self.blackout_wrist:
+                    skip_slots.append("left_wrist_0_rgb")
+
+            from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
+                extract_frame_pose_state,
+                extract_scene_manifest,
+            )
+
+            scene_manifest: dict[str, Any] | None = None
+            if not self._sent_scene_manifest:
+                if self.asset_cache_dir is None:
+                    raise ValueError(
+                        "asset_cache_dir is required when render_observations=False"
+                    )
+                scene_manifest = extract_scene_manifest(
+                    self.world,
+                    scene_id=self.scene_id,
+                    asset_cache_dir=self.asset_cache_dir,
+                )
+                self._sent_scene_manifest = True
+
+            frame_state = extract_frame_pose_state(
+                self.world,
+                self.scene,
+                self.emb,
+                scene_id=self.scene_id,
+                render_size=self.cfg.embodiment.render_size,
+                cams=self.cams,
+                skip_camera_slots=tuple(skip_slots),
+            )
+            return {
+                "state": state,
+                "state_mask": state_mask,
+                "raw_images": {},
+                "prompt": self.layout.prompt,
+                "render_state": {
+                    "frame_state": frame_state,
+                    "scene_manifest": scene_manifest,
+                },
+            }
+
         obs, vframes = capture_policy_observation(
             self.world,
             self.scene,
@@ -666,11 +796,26 @@ class EpisodeSession:
             if np.isfinite(self.rec.min_tcp_target_distance_m)
             else None
         )
+        approach_5cm = bool(min_dist is not None and min_dist <= 0.05)
+        correct_target_contact_ever = bool(self.rec.correct_target_contact_ever)
+        wrong_object_contact_ever = bool(self.rec.wrong_object_contact_ever)
+        wrong_object_lift = bool(any(self.rec.post_wrong_object_lift))
+        failure_bucket = classify_failure_bucket(
+            strict_success=bool(strict_success),
+            failure_mode=failure_mode,
+            task_type=str(self.layout.task_type),
+            approach_5cm=approach_5cm,
+            correct_target_contact_ever=correct_target_contact_ever,
+            wrong_object_lift=wrong_object_lift,
+            wrong_object_contact_ever=wrong_object_contact_ever,
+        )
         telemetry = {
             "min_tcp_target_distance_m": min_dist,
             "approach_10cm": bool(min_dist is not None and min_dist <= 0.10),
-            "correct_target_contact_ever": bool(self.rec.correct_target_contact_ever),
-            "wrong_object_lift": bool(any(self.rec.post_wrong_object_lift)),
+            "approach_5cm": approach_5cm,
+            "correct_target_contact_ever": correct_target_contact_ever,
+            "wrong_object_contact_ever": wrong_object_contact_ever,
+            "wrong_object_lift": wrong_object_lift,
             "wrong_grasp_objects": sorted(self.rec.wrong_grasp_objects),
             "max_lift_m": float(self.rec.max_lift_m),
             "final_lift_m": float(self.rec.post_lift_m[-1]) if self.rec.post_lift_m else 0.0,
@@ -679,6 +824,7 @@ class EpisodeSession:
             else False,
             "recorded_total_steps": len(self.rec.time),
             "early_stopped": bool(self.early_stopped),
+            "failure_bucket": failure_bucket,
         }
         verdict_metrics = dict(verdict.metrics) if verdict is not None else {}
         if verdict is not None and verdict.reason:
