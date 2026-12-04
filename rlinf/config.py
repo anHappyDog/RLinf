@@ -549,23 +549,30 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.sharding_strategy = cfg.fsdp_config.get(
             "sharding_strategy", "full_shard"
         )
+        sharding = (
+            str(cfg.fsdp_config.sharding_strategy).strip().lower().replace("-", "_")
+        )
         model_type = OmegaConf.select(cfg, "model.model_type", default=None)
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
-            sharding = (
-                str(cfg.fsdp_config.sharding_strategy).strip().lower().replace("-", "_")
-            )
             assert (
                 sharding == "no_shard"
                 or (
                     cfg.fsdp_config.strategy == "fsdp"
-                    and sharding in ("shard_grad_op", "full_shard", "hybrid_shard")
+                    and sharding
+                    in (
+                        "shard_grad_op",
+                        "full_shard",
+                        "hybrid_shard",
+                        "hybrid_shard_zero2",
+                    )
                 )
                 or (
                     cfg.fsdp_config.strategy == "fsdp2"
                     and sharding in ("full_shard", "hybrid_shard")
                 )
             ), (
-                "openpi sharded training requires FSDP1 full_shard/shard_grad_op/hybrid_shard "
+                "openpi sharded training requires FSDP1 "
+                "full_shard/shard_grad_op/hybrid_shard/hybrid_shard_zero2 "
                 "or FSDP2 full_shard/hybrid_shard; "
                 f"got strategy={cfg.fsdp_config.strategy!r}, "
                 f"sharding_strategy={cfg.fsdp_config.sharding_strategy!r}."
@@ -573,11 +580,13 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
 
         if (
             cfg.fsdp_config.strategy == "fsdp"
-            and cfg.fsdp_config.sharding_strategy == "hybrid_shard"
+            and sharding in ("hybrid_shard", "hybrid_shard_zero2")
         ):
             shard_size = cfg.fsdp_config.get("hybrid_shard_size")
             if type(shard_size) is not int or shard_size < 2:
-                raise ValueError("FSDP1 hybrid_shard requires hybrid_shard_size >= 2.")
+                raise ValueError(
+                    f"FSDP1 {sharding} requires hybrid_shard_size >= 2."
+                )
 
         cfg.fsdp_config.forward_prefetch = cfg.fsdp_config.get(
             "forward_prefetch", False

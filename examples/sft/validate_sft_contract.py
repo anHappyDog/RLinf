@@ -338,7 +338,7 @@ def _inspect_converted_key_count(ckpt: Path) -> int:
             str(weights_file), framework="pt", device="cpu"
         ) as handle:
             raw_keys = list(handle.keys())
-        norm_keys = _normalize_state_dict({k: None for k in raw_keys})
+        norm_keys = _normalize_state_dict(dict.fromkeys(raw_keys))
         if not any(k.startswith("paligemma_with_expert.") for k in norm_keys):
             return len(norm_keys)
         return len(_load_converted_sd(ckpt))
@@ -1019,18 +1019,20 @@ def validate_train_config(
                     f"[Layer 2: Train] global_batch_size={gbs} is NOT divisible by "
                     f"effective micro_batch_size * world_size ({eff_mbs} * {world_size})."
                 )
-            if (
-                sharding == "hybrid_shard"
-                and report.hybrid_shard_size is not None
-                and (
+            if sharding in ("hybrid_shard", "hybrid_shard_zero2"):
+                if report.hybrid_shard_size is None:
+                    errs.append(
+                        f"[Layer 2: Train] {sharding} requires "
+                        "actor.fsdp_config.hybrid_shard_size to be set."
+                    )
+                elif (
                     report.hybrid_shard_size <= 0
                     or world_size % report.hybrid_shard_size != 0
-                )
-            ):
-                errs.append(
-                    f"[Layer 2: Train] world_size={world_size} is NOT divisible by "
-                    f"hybrid_shard_size={report.hybrid_shard_size}."
-                )
+                ):
+                    errs.append(
+                        f"[Layer 2: Train] world_size={world_size} is NOT divisible by "
+                        f"hybrid_shard_size={report.hybrid_shard_size}."
+                    )
 
     # 2e. Freeze flags & ignore_frozen_submodules check
     freeze_vision = bool(

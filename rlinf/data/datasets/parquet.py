@@ -197,7 +197,9 @@ class ParquetEpisodeCache:
                 if missing:
                     if parquet is None:
                         parquet = pq.ParquetFile(path, metadata=metadata)
-                    table = parquet.read_row_group(group, columns=missing)
+                    table = parquet.read_row_group(
+                        group, columns=missing, use_threads=False
+                    )
                     for name in missing:
                         array = table[name].combine_chunks()
                         if pa.types.is_fixed_size_list(array.type) or pa.types.is_list(

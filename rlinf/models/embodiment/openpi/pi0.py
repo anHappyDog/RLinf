@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 
 import einops
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -43,7 +44,9 @@ from rlinf.models.embodiment.openpi.car_drop import (
 from rlinf.models.embodiment.openpi.modules import gemma, model, pointnet, siglip
 from rlinf.models.embodiment.openpi.modules.flash_attention import (
     FlashAttentionMetadata,
+    PackedPrefixAttentionMetadata,
     prepare_flash_attention,
+    prepare_packed_prefix_attention,
 )
 from rlinf.models.embodiment.openpi.modules.utils import _str_to_dtype
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
@@ -551,6 +554,35 @@ class Pi0(model.BaseModel):
             rand_vals = torch.rand((B,), device=prefix_mask.device)
         return prefix_layout.apply_wrist_drop(prefix_mask, rand_vals < prob)
 
+    def _maybe_prepare_packed_prefix(
+        self,
+        prefix_tokens: torch.Tensor,
+        prefix_mask: torch.Tensor,
+        *,
+        suffix_len: int = 0,
+        suffix_prefix_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, PackedPrefixAttentionMetadata | None]:
+        """Pack valid prefix tokens for Pi0.5 FlashAttention when eligible."""
+        if (
+            not self.pi05
+            or self._config.attention_backend == "eager"
+            or not prefix_tokens.is_cuda
+            or self.llm.embed_dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return None, None
+        packed_meta = prepare_packed_prefix_attention(
+            prefix_mask,
+            suffix_len,
+            backend=self._config.attention_backend,
+            suffix_prefix_mask=suffix_prefix_mask,
+        )
+        if packed_meta is None:
+            return None, None
+        packed_prefix = prefix_tokens.reshape(-1, prefix_tokens.shape[-1])[
+            packed_meta.flat_valid_indices
+        ].unsqueeze(0)
+        return packed_prefix, packed_meta
+
     def compute_loss(
         self,
         observation: model.Observation,
@@ -608,14 +640,24 @@ class Pi0(model.BaseModel):
                 prefix_tokens, prefix_mask, prefix_layout = (
                     self.embed_prefix_with_layout(observation)
                 )
-                prefix_attention = self.prepare_attention(prefix_mask)
-                _, kv_cache = self.llm(
-                    [prefix_tokens, None],
-                    positions=prefix_attention.positions,
-                    mask=prefix_attention.mask,
-                    flash_attention_metadata=prefix_attention.flash_attention_metadata,
-                    return_prefix=False,
+                packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
+                    prefix_tokens, prefix_mask
                 )
+                if packed_meta is not None:
+                    _, kv_cache = self.llm(
+                        [packed_prefix, None],
+                        packed_prefix_metadata=packed_meta,
+                        return_prefix=False,
+                    )
+                else:
+                    prefix_attention = self.prepare_attention(prefix_mask)
+                    _, kv_cache = self.llm(
+                        [prefix_tokens, None],
+                        positions=prefix_attention.positions,
+                        mask=prefix_attention.mask,
+                        flash_attention_metadata=prefix_attention.flash_attention_metadata,
+                        return_prefix=False,
+                    )
             suffix_prefix_mask = self._resolve_wrist_drop_mask(
                 prefix_mask,
                 prefix_layout,
@@ -645,20 +687,34 @@ class Pi0(model.BaseModel):
                 drop_wrist=drop_wrist,
             )
             suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
-            attention = self.prepare_attention(
+            packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
+                prefix_tokens,
                 prefix_mask,
                 suffix_len=suffix_tokens.shape[1],
                 suffix_prefix_mask=suffix_prefix_mask,
             )
+            if packed_meta is not None:
+                _, suffix_out = self.llm(
+                    [packed_prefix, suffix_tokens],
+                    packed_prefix_metadata=packed_meta,
+                    adarms_cond=[None, adarms_cond],
+                    return_prefix=False,
+                )[0]
+            else:
+                attention = self.prepare_attention(
+                    prefix_mask,
+                    suffix_len=suffix_tokens.shape[1],
+                    suffix_prefix_mask=suffix_prefix_mask,
+                )
 
-            _, suffix_out = self.llm(
-                [prefix_tokens, suffix_tokens],
-                positions=attention.positions,
-                mask=attention.mask,
-                flash_attention_metadata=attention.flash_attention_metadata,
-                adarms_cond=[None, adarms_cond],
-                return_prefix=False,
-            )[0]
+                _, suffix_out = self.llm(
+                    [prefix_tokens, suffix_tokens],
+                    positions=attention.positions,
+                    mask=attention.mask,
+                    flash_attention_metadata=attention.flash_attention_metadata,
+                    adarms_cond=[None, adarms_cond],
+                    return_prefix=False,
+                )[0]
 
             v_t = self.velocity_from_suffix(suffix_out[:, -self.action_horizon :])
 
@@ -1064,14 +1120,29 @@ class Pi0(model.BaseModel):
         return observation, actions
 
     def _observation_to_device(self, observation: Any) -> model.Observation:
-        observation = model.Observation.from_observation_like(observation)
+        observation = model.Observation.from_observation_like(
+            observation, convert_uint8=False
+        )
         device = self.device
 
         def _move(x):
-            return x.to(device) if isinstance(x, torch.Tensor) else x
+            return (
+                x.to(device, non_blocking=True)
+                if isinstance(x, torch.Tensor)
+                else x
+            )
+
+        def _move_image(v):
+            if isinstance(v, np.ndarray) and v.dtype == np.uint8:
+                v = torch.from_numpy(np.ascontiguousarray(v))
+            if isinstance(v, torch.Tensor):
+                v = v.to(device, non_blocking=True)
+                if v.dtype == torch.uint8:
+                    v = v.to(torch.float32) / 255.0 * 2.0 - 1.0
+            return v
 
         return model.Observation(
-            images={k: _move(v) for k, v in observation.images.items()},
+            images={k: _move_image(v) for k, v in observation.images.items()},
             image_masks={k: _move(v) for k, v in observation.image_masks.items()},
             state=_move(observation.state),
             tokenized_prompt=_move(observation.tokenized_prompt),
@@ -1090,7 +1161,9 @@ class Pi0(model.BaseModel):
                 f"got {tuple(actions.shape)}."
             )
         if actions.shape[-1] == self.action_dim:
-            return actions.to(device=self.device, dtype=torch.float32)
+            return actions.to(
+                device=self.device, dtype=torch.float32, non_blocking=True
+            )
         raise ValueError(
             "SFT actions must arrive normalized + padded to the model action "
             f"dim {self.action_dim}; got last dim {actions.shape[-1]}."

@@ -37,7 +37,9 @@ import torch.utils.checkpoint
 from . import lora
 from .flash_attention import (
     FlashAttentionMetadata,
+    PackedPrefixAttentionMetadata,
     flash_attention,
+    flash_attention_packed,
 )
 from .lora import FeedForward as LoRAFeedForward
 from .utils import (
@@ -137,6 +139,21 @@ def get_config(variant: Variant) -> Config:
     raise ValueError(f"Unknown variant: {variant}")
 
 
+def _rmsnorm_eager(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    x_float = x.float()
+    var = torch.mean(x_float * x_float, dim=-1, keepdim=True)
+    normed = x_float * torch.rsqrt(var + 1e-6)
+    return (normed * (1.0 + scale.float())).to(x.dtype)
+
+
+_rmsnorm_compiled = torch.compile(_rmsnorm_eager, dynamic=True)
+
+
+def _rmsnorm(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    fn = _rmsnorm_compiled if torch_compile_enabled() else _rmsnorm_eager
+    return fn(x, scale)
+
+
 class RMSNorm(nn.Module):
     """RMSNorm with optional adaptive mode (adaRMS)."""
 
@@ -167,15 +184,13 @@ class RMSNorm(nn.Module):
         Returns:
             (normalized_output, gate) where gate is None for regular RMSNorm
         """
+        if not self.adaptive:
+            return _rmsnorm(x, self.scale), None
+
         dtype = x.dtype
         x_float = x.float()
         var = torch.mean(x_float**2, dim=-1, keepdim=True)
         normed = x_float * torch.rsqrt(var + 1e-6)
-
-        if not self.adaptive:
-            scale = 1.0 + self.scale.float()
-            normed = normed * scale
-            return normed.to(dtype), None
 
         # adaptive RMSNorm
         target_dtype = self.ada_modulation.weight.dtype
@@ -289,17 +304,31 @@ class Attention(nn.Module):
                 std=1.0 / math.sqrt(config.num_heads * config.head_dim),
             )
 
+    def _project_qkv(
+        self, i: int, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, _ = x.shape
+        if self.k_proj[i] is None:
+            qkv = self.q_proj[i](x)
+            qkv = qkv.reshape(B, T, 3, self.num_heads, self.head_dim)
+            return qkv.unbind(dim=2)
+        q = self.q_proj[i](x).reshape(B, T, self.num_heads, self.head_dim)
+        k = self.k_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
+        v = self.v_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
+        return q, k, v
+
     def forward(
         self,
         xs: list[torch.Tensor | None],
-        positions: torch.Tensor,
+        positions: torch.Tensor | None,
         attn_mask: torch.Tensor | None,
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         flash_attention_metadata: FlashAttentionMetadata | None = None,
+        packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_attn_len: int | None = None,
     ) -> (
-        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
+        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
             list[torch.Tensor | None],
             tuple[torch.Tensor, torch.Tensor],
@@ -316,6 +345,7 @@ class Attention(nn.Module):
             positions: (B, T) positional indices covering full concatenated sequence
             attn_mask: Dense ``(B, 1, T, S)`` visibility mask for eager attention.
             flash_attention_metadata: Packed sequence layout for fused attention.
+            packed_prefix_metadata: Packed valid-token prefix layout for Pi0.5 FA.
             kv_cache: optional (k, v) cache tuple
             return_prefix_attn_len: If set, compute differentiable fp32 softmax
                 probabilities and return ``probs[:, :, :, :return_prefix_attn_len]``
@@ -325,6 +355,66 @@ class Attention(nn.Module):
             ``(outputs, new_kv_cache)`` when ``return_prefix_attn_len is None``,
             otherwise ``(outputs, new_kv_cache, prefix_attn_probs)``.
         """
+        rope = _apply_rope_pytorch if self.pytorch_numerics else _apply_rope
+
+        if packed_prefix_metadata is not None:
+            if kv_cache is not None or return_prefix_attn_len is not None:
+                raise ValueError(
+                    "packed_prefix_metadata does not support kv_cache or return_prefix_attn_len"
+                )
+            if len(xs) != 2 or xs[0] is None:
+                raise ValueError(
+                    "packed_prefix_metadata requires 2 experts with non-None prefix xs[0]"
+                )
+            q_p, k_p, v_p = self._project_qkv(0, xs[0])
+            q_p = rope(q_p, positions=packed_prefix_metadata.prefix_positions)
+            k_p = rope(k_p, positions=packed_prefix_metadata.prefix_positions)
+            q_p_scaled = q_p * (self.head_dim**-0.5)
+
+            if xs[1] is not None:
+                if packed_prefix_metadata.suffix_positions is None:
+                    raise ValueError(
+                        "packed_prefix_metadata.suffix_positions is required when suffix tokens are provided"
+                    )
+                q_s, k_s, v_s = self._project_qkv(1, xs[1])
+                q_s = rope(q_s, positions=packed_prefix_metadata.suffix_positions)
+                k_s = rope(k_s, positions=packed_prefix_metadata.suffix_positions)
+                q_s_scaled = q_s * (self.head_dim**-0.5)
+            else:
+                q_s_scaled = k_s = v_s = None
+
+            enc_p, enc_s = flash_attention_packed(
+                q_p_scaled,
+                k_p,
+                v_p,
+                q_s_scaled,
+                k_s,
+                v_s,
+                packed_prefix_metadata,
+            )
+            out_p = self.o_proj[0](enc_p.reshape(1, enc_p.shape[1], -1))
+            if enc_s is not None:
+                out_s = self.o_proj[1](
+                    enc_s.reshape(enc_s.shape[0], enc_s.shape[1], -1)
+                )
+                return [out_p, out_s], None
+
+            batch_size = packed_prefix_metadata.batch_size
+            prefix_len = packed_prefix_metadata.prefix_length
+            kv_heads = k_p.shape[2]
+            head_dim = k_p.shape[3]
+            full_k = (
+                k_p.new_zeros((batch_size * prefix_len, kv_heads, head_dim))
+                .index_copy(0, packed_prefix_metadata.flat_valid_indices, k_p.squeeze(0))
+                .reshape(batch_size, prefix_len, kv_heads, head_dim)
+            )
+            full_v = (
+                v_p.new_zeros((batch_size * prefix_len, kv_heads, head_dim))
+                .index_copy(0, packed_prefix_metadata.flat_valid_indices, v_p.squeeze(0))
+                .reshape(batch_size, prefix_len, kv_heads, head_dim)
+            )
+            return [out_p, None], (full_k, full_v)
+
         dtype = next(x.dtype for x in xs if x is not None)
 
         q_parts, k_parts, v_parts = [], [], []
@@ -335,16 +425,7 @@ class Attention(nn.Module):
                 v_parts.append(None)
                 continue
 
-            B, T, _ = x.shape
-            if self.k_proj[i] is None:
-                qkv = self.q_proj[i](x)
-                qkv = qkv.reshape(B, T, 3, self.num_heads, self.head_dim)
-                q, k, v = qkv.unbind(dim=2)
-            else:
-                q = self.q_proj[i](x).reshape(B, T, self.num_heads, self.head_dim)
-                k = self.k_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
-                v = self.v_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
-
+            q, k, v = self._project_qkv(i, x)
             q_parts.append(q)
             k_parts.append(k)
             v_parts.append(v)
@@ -355,7 +436,7 @@ class Attention(nn.Module):
         v = torch.cat([v for v in v_parts if v is not None], dim=1)
 
         # Apply RoPE
-        rope = _apply_rope_pytorch if self.pytorch_numerics else _apply_rope
+        assert positions is not None
         q = rope(q, positions=positions)
         k = rope(k, positions=positions)
 
@@ -451,7 +532,7 @@ class Attention(nn.Module):
         for i, x in enumerate(xs):
             if x is not None:
                 end = start + x.shape[1]
-                expert_out = encoded[:, start:end].reshape(B, x.shape[1], -1)
+                expert_out = encoded[:, start:end].reshape(x.shape[0], x.shape[1], -1)
                 expert_out = self.o_proj[i](expert_out)
                 outputs.append(expert_out)
                 start = end
@@ -545,7 +626,7 @@ class Block(nn.Module):
         self,
         xs: list[torch.Tensor | None],
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
-        positions: torch.Tensor,
+        positions: torch.Tensor | None,
         attn_mask: torch.Tensor | None,
         adarms_cond: list[torch.Tensor | None],
         skip_prefix_ffn: bool = False,
@@ -553,8 +634,9 @@ class Block(nn.Module):
         flash_attention_metadata: FlashAttentionMetadata | None = None,
         return_prefix_attn_len: int | None = None,
         skip_all_ffn: bool = False,
+        packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
     ) -> (
-        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
+        tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
             list[torch.Tensor | None],
             tuple[torch.Tensor, torch.Tensor],
@@ -574,6 +656,7 @@ class Block(nn.Module):
             return_prefix_attn_len: If set, return differentiable prefix attention
                 probabilities as a third tuple element.
             skip_all_ffn: Skip FFN for all experts after attention.
+            packed_prefix_metadata: Optional packed valid-token prefix layout.
 
         Returns:
             ``(outputs, new_kv_cache)`` or ``(outputs, new_kv_cache, prefix_attn)``.
@@ -599,6 +682,7 @@ class Block(nn.Module):
                 attn_mask,
                 kv_cache,
                 flash_attention_metadata=flash_attention_metadata,
+                packed_prefix_metadata=packed_prefix_metadata,
                 return_prefix_attn_len=return_prefix_attn_len,
             )
         else:
@@ -608,6 +692,7 @@ class Block(nn.Module):
                 attn_mask,
                 kv_cache,
                 flash_attention_metadata=flash_attention_metadata,
+                packed_prefix_metadata=packed_prefix_metadata,
             )
 
         if skip_all_ffn:
@@ -708,14 +793,15 @@ class Module(nn.Module):
     def forward(
         self,
         embedded: Sequence[torch.Tensor | None],
-        positions: torch.Tensor,
-        mask: torch.Tensor | None,
+        positions: torch.Tensor | None = None,
+        mask: torch.Tensor | None = None,
         adarms_cond: Sequence[torch.Tensor | None] | None = None,
         *,
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_prefix: bool = True,
         prefix_requires_grad: bool = True,
         flash_attention_metadata: FlashAttentionMetadata | None = None,
+        packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_attn_layers: set[int] | None = None,
         return_prefix_attn_only: bool = False,
     ) -> (
@@ -730,9 +816,10 @@ class Module(nn.Module):
 
         Args:
             embedded: list of embedded tokens, one per expert (or None)
-            positions: (B, T) position indices
+            positions: (B, T) position indices (required unless packed_prefix_metadata is set)
             mask: Dense ``(B, T, S)`` visibility mask for eager attention.
             flash_attention_metadata: Packed sequence layout shared across layers.
+            packed_prefix_metadata: Packed valid-token prefix layout shared across layers.
             adarms_cond: per-expert adaptive conditioning (or None)
             kv_cache: optional KV cache for inference
             return_prefix: Compute expert-0 outputs through the final FFN and norm.
@@ -751,14 +838,51 @@ class Module(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
-        if (mask is None) == (flash_attention_metadata is None):
+        if (
+            sum(
+                x is not None
+                for x in (mask, flash_attention_metadata, packed_prefix_metadata)
+            )
+            != 1
+        ):
             raise ValueError(
-                "Provide either a visibility mask or FlashAttention metadata"
+                "Provide exactly one of visibility mask, FlashAttention metadata, "
+                "or packed prefix metadata"
             )
         if mask is not None:
             mask = mask.unsqueeze(1)
 
         xs = list(embedded)
+
+        if packed_prefix_metadata is None:
+            if positions is None:
+                raise ValueError(
+                    "positions is required when packed_prefix_metadata is None"
+                )
+        else:
+            if kv_cache is not None:
+                raise ValueError("packed_prefix_metadata does not support kv_cache")
+            if return_prefix:
+                raise ValueError(
+                    "packed_prefix_metadata requires return_prefix=False"
+                )
+            if return_prefix_attn_layers is not None:
+                raise ValueError(
+                    "packed_prefix_metadata does not support return_prefix_attn_layers"
+                )
+            if len(xs) != 2:
+                raise ValueError(
+                    f"packed_prefix_metadata requires 2 experts, got {len(xs)}"
+                )
+            if self.adarms[0] or adarms_cond[0] is not None:
+                raise ValueError(
+                    "packed_prefix_metadata requires non-adaptive expert 0 "
+                    "(adarms[0]=False and adarms_cond[0]=None)"
+                )
+            if xs[0] is None or xs[0].ndim != 3 or xs[0].shape[0] != 1:
+                raise ValueError(
+                    "packed_prefix_metadata requires xs[0] with shape (1, N_valid, D)"
+                )
 
         # Cast all embedded tokens to embed_dtype, matching JAX:
         #   embedded = jax.tree.map(lambda e: e.astype(self.embed_dtype), embedded)
@@ -825,6 +949,7 @@ class Module(nn.Module):
                     flash_attention_metadata,
                     attn_prefix_len,
                     skip_all_ffn,
+                    packed_prefix_metadata,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             elif attn_prefix_len is not None or skip_all_ffn:
@@ -839,6 +964,7 @@ class Module(nn.Module):
                     flash_attention_metadata,
                     attn_prefix_len,
                     skip_all_ffn,
+                    packed_prefix_metadata,
                 )
             else:
                 layer_out = layer(
@@ -850,6 +976,9 @@ class Module(nn.Module):
                     skip_prefix_ffn,
                     layer_prefix_grad,
                     flash_attention_metadata,
+                    None,
+                    False,
+                    packed_prefix_metadata,
                 )
             if attn_prefix_len is not None:
                 xs, new_kv, prefix_attn = layer_out
@@ -920,7 +1049,7 @@ def _apply_rope_eager(
     return res.to(x.dtype)
 
 
-_apply_rope_compiled = torch.compile(_apply_rope_eager)
+_apply_rope_compiled = torch.compile(_apply_rope_eager, dynamic=True)
 
 
 def _apply_rope(
@@ -935,7 +1064,9 @@ def _fused_gated_residual_eager(x, y, gate):
     return x + y * gate
 
 
-_fused_gated_residual_compiled = torch.compile(_fused_gated_residual_eager)
+_fused_gated_residual_compiled = torch.compile(
+    _fused_gated_residual_eager, dynamic=True
+)
 
 
 def _fused_gated_residual(x, y, gate):

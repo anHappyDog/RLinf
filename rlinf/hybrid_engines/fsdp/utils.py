@@ -99,7 +99,8 @@ def create_device_mesh(world_size: int, fsdp_config=None) -> DeviceMesh:
     if (
         fsdp_config is not None
         and fsdp_config.get("strategy") == "fsdp"
-        and fsdp_config.get("sharding_strategy") == "hybrid_shard"
+        and fsdp_config.get("sharding_strategy")
+        in ("hybrid_shard", "hybrid_shard_zero2")
     ):
         shard_size = fsdp_config.hybrid_shard_size
         if world_size % shard_size:
@@ -1067,7 +1068,7 @@ def get_sharding_strategy(strategy_str: str) -> ShardingStrategy:
     Get FSDP sharding strategy from string.
 
     Args:
-        strategy_str (str): The sharding strategy as a string. Can be "full_shard", "shard_grad_op", "hybrid_shard", or "no_shard".
+        strategy_str (str): The sharding strategy as a string. Can be "full_shard", "shard_grad_op", "hybrid_shard", "hybrid_shard_zero2", or "no_shard".
 
     Returns:
         ShardingStrategy: The corresponding ShardingStrategy enum value.
@@ -1076,6 +1077,7 @@ def get_sharding_strategy(strategy_str: str) -> ShardingStrategy:
         "full_shard": ShardingStrategy.FULL_SHARD,
         "shard_grad_op": ShardingStrategy.SHARD_GRAD_OP,
         "hybrid_shard": ShardingStrategy.HYBRID_SHARD,
+        "hybrid_shard_zero2": ShardingStrategy._HYBRID_SHARD_ZERO2,
         "no_shard": ShardingStrategy.NO_SHARD,
     }
     assert strategy_str in SHARDING_STRATEGIES, (

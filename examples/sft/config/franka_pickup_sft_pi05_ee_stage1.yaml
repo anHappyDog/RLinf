@@ -25,6 +25,7 @@ data:
     state_qpos_dropout_prob: 0.35
     state_qpos_noise_std: 0.08
     image_crop_mode: ext11_wrist43
+    video_cache_files: 2
 
 actor:
   global_batch_size: 384

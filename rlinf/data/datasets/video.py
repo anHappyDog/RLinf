@@ -14,9 +14,9 @@
 
 """Process-local video decoding with bounded reader reuse."""
 
-from collections import OrderedDict
 import errno
 import time
+from collections import OrderedDict
 from typing import Any
 
 import numpy as np
@@ -76,10 +76,17 @@ class VideoFrameCache:
         import av
 
         if path not in self._readers:
-            self._readers[path] = av.open(path, metadata_errors="ignore")
-            if len(self._readers) > self.max_files:
-                _, reader = self._readers.popitem(last=False)
+            reader = av.open(path, metadata_errors="ignore")
+            try:
+                if reader.streams.video:
+                    reader.streams.video[0].codec_context.thread_count = 1
+            except Exception:
                 reader.close()
+                raise
+            self._readers[path] = reader
+            if len(self._readers) > self.max_files:
+                _, evicted = self._readers.popitem(last=False)
+                evicted.close()
         self._readers.move_to_end(path)
         reader = self._readers[path]
         stream = reader.streams.video[0]

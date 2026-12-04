@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.config import SupportedModel
@@ -508,13 +508,27 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             try:
                 forward_set_epoch(self.eval_data_loader, 0)
                 seed_everything(self.cfg.actor.seed + self._rank)
+                if official:
+                    model_type = OmegaConf.select(
+                        self.cfg, "actor.model.model_type", default=None
+                    )
+                    is_official_openpi_policy = (
+                        getattr(model_type, "value", model_type)
+                        == SupportedModel.OPENPI_OFFICIAL.value
+                    )
                 for batch in self.eval_data_loader:
                     with self.amp_context:
-                        options = (
-                            self._loss_statistics_options()
-                            if official
-                            else {"train": False}
-                        )
+                        if official:
+                            options = (
+                                self._loss_statistics_options()
+                                if is_official_openpi_policy
+                                else {
+                                    "train": False,
+                                    **self._loss_statistics_options(),
+                                }
+                            )
+                        else:
+                            options = {"train": False}
                         output = self.model(
                             forward_type=ForwardType.SFT, data=batch, **options
                         )

@@ -111,7 +111,9 @@ class Observation:
     pcd_xyz: torch.Tensor | None = None
 
     @classmethod
-    def from_observation_like(cls, observation: Any) -> Observation:
+    def from_observation_like(
+        cls, observation: Any, *, convert_uint8: bool = True
+    ) -> Observation:
         """Convert a local mapping or official OpenPI Observation to this type.
 
         The official ``openpi.models.model.Observation`` exposes ``to_dict()``,
@@ -121,35 +123,41 @@ class Observation:
         if isinstance(observation, cls):
             return observation
         if isinstance(observation, Mapping):
-            return cls.from_dict(dict(observation))
+            return cls.from_dict(dict(observation), convert_uint8=convert_uint8)
 
         to_dict = getattr(observation, "to_dict", None)
         if callable(to_dict):
-            return cls.from_dict(to_dict())
+            return cls.from_dict(to_dict(), convert_uint8=convert_uint8)
         raise TypeError(
             "SFT observation must be a local Observation, mapping, or an "
             f"OpenPI Observation with to_dict(); got {type(observation)!r}."
         )
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Observation:
+    def from_dict(
+        cls, data: dict[str, Any], *, convert_uint8: bool = True
+    ) -> Observation:
         """Convert a nested dict to an Observation."""
         if ("tokenized_prompt" in data) != ("tokenized_prompt_mask" in data):
             raise ValueError(
                 "tokenized_prompt and tokenized_prompt_mask must be provided together."
             )
 
-        images = data["image"]
+        images = dict(data["image"])
         image_masks = data["image_mask"]
 
-        # Convert uint8 images to [-1, 1] float32
-        for key in images:
-            if images[key].dtype == torch.uint8:
-                images[key] = images[key].to(torch.float32) / 255.0 * 2.0 - 1.0
-            elif images[key].dtype == np.uint8:
-                images[key] = (
-                    torch.from_numpy(images[key].astype(np.float32)) / 255.0 * 2.0 - 1.0
-                )
+        if convert_uint8:
+            # Convert uint8 images to [-1, 1] float32
+            for key in images:
+                if images[key].dtype == torch.uint8:
+                    images[key] = images[key].to(torch.float32) / 255.0 * 2.0 - 1.0
+                elif images[key].dtype == np.uint8:
+                    images[key] = (
+                        torch.from_numpy(images[key].astype(np.float32))
+                        / 255.0
+                        * 2.0
+                        - 1.0
+                    )
 
         return cls(
             images=images,
