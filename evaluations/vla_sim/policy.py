@@ -6,12 +6,55 @@
 from __future__ import annotations
 
 import json
+import math
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+
+
+def normalize_flow_time_wrist_route(
+    route: tuple[str, float] | list[Any],
+) -> tuple[str, float]:
+    """Validate and normalize a ``(mode, tau)`` flow-time wrist routing specification."""
+    if not isinstance(route, (tuple, list)) or len(route) != 2:
+        raise ValueError(
+            f"Expected flow_time_wrist_route=(mode, tau) 2-tuple, got {route!r}"
+        )
+    raw_mode, raw_tau = route
+    if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
+        raise ValueError(
+            "Expected flow_time_wrist_route mode in ('none', 'high_t', 'low_t'), "
+            f"got {raw_mode!r}"
+        )
+    mode = raw_mode.strip().lower()
+    if mode not in ("none", "high_t", "low_t"):
+        raise ValueError(
+            "Expected flow_time_wrist_route mode in ('none', 'high_t', 'low_t'), "
+            f"got {raw_mode!r}"
+        )
+    if isinstance(raw_tau, bool) or raw_tau is None:
+        raise ValueError(
+            f"Expected finite numeric flow_time_wrist_route tau, got {raw_tau!r}"
+        )
+    try:
+        tau = float(raw_tau)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Expected finite numeric flow_time_wrist_route tau, got {raw_tau!r}"
+        ) from exc
+    if not math.isfinite(tau):
+        raise ValueError(
+            f"Expected finite flow_time_wrist_route tau, got {raw_tau!r}"
+        )
+    if mode != "none" and not (0.0 < tau < 1.0):
+        raise ValueError(
+            "Expected flow_time_wrist_route tau in (0, 1) when "
+            f"mode={mode!r}, got {tau}"
+        )
+    return mode, tau
 
 
 def resolve_source_schema(schemas: dict[str, Any]) -> str:
@@ -149,6 +192,7 @@ class VlaSimPolicy:
         ref_assets_path: str | Path | None = None,
         precision: str = "bf16",
         torch_compile: bool = False,
+        flow_time_wrist_route: tuple[str, float] = ("none", 0.6303),
     ) -> None:
         import torch
         from omegaconf import OmegaConf
@@ -165,6 +209,9 @@ class VlaSimPolicy:
         self.merge_mode = merge_mode
         self.base_ckpt = Path(base_ckpt).expanduser() if base_ckpt is not None else None
         self.torch_compile = bool(torch_compile)
+        self.flow_time_wrist_route = normalize_flow_time_wrist_route(
+            flow_time_wrist_route
+        )
 
         self.assets, meta, is_base_fallback = load_policy_metadata(
             self.model_path, ref_assets_path=ref_assets_path
@@ -209,6 +256,7 @@ class VlaSimPolicy:
 
         # Load model and move to target GPU BEFORE CPU base-checkpoint loading & in-place merge.
         self.model = get_model(cfg).to(self.device).eval()
+        self.model.inference_wrist_route = self.flow_time_wrist_route
         if is_base_fallback:
             self.model.image_keys = tuple(meta["image_keys"])
 
@@ -250,6 +298,10 @@ class VlaSimPolicy:
             "action_horizon": self.action_horizon,
             "action_dim": self.action_dim,
             "source_schema": self.source_schema,
+            "flow_time_wrist_route": {
+                "mode": self.flow_time_wrist_route[0],
+                "tau": self.flow_time_wrist_route[1],
+            },
         }
 
     def predict_batch(

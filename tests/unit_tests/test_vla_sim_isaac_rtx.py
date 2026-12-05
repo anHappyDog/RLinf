@@ -1014,3 +1014,388 @@ def test_export_mujoco_texture_atomic_tints_by_mat_rgba(tmp_path: Path):
     np.testing.assert_array_equal(red_rgb[0, 0], np.array([180, 20, 20], dtype=np.uint8))
 
 
+# ---------------------------------------------------------------------------
+# 5. Per-Camera Renderer Split (--isaac-rtx-cameras) & Flow-Time Wrist Route CLI
+# ---------------------------------------------------------------------------
+
+
+def test_isaac_rtx_cameras_split_base_and_wrist_policy_and_video(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Verify --isaac-rtx-cameras={base,wrist} splits MuJoCo vs RTX rendering and merges cleanly."""
+    from evaluations.vla_sim import eval as eval_mod
+    from evaluations.vla_sim.renderers import isaac_rtx_protocol as proto
+    from evaluations.vla_sim.rollout import EpisodeSession
+
+    def _fake_manifest(w: Any, *, scene_id: str, asset_cache_dir: str | Path) -> dict[str, Any]:
+        return {"scene_id": scene_id, "desk_dz": 0.0, "geoms": []}
+
+    def _fake_frame(
+        w: Any,
+        sc: Any,
+        emb: Any,
+        *,
+        scene_id: str,
+        render_size: tuple[int, int],
+        cams: int,
+        skip_camera_slots: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        rw, rh = int(render_size[0]), int(render_size[1])
+        all_slots = (
+            ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb")
+            if cams == 3
+            else ("base_0_rgb", "left_wrist_0_rgb")
+        )
+        skip_set = set(skip_camera_slots)
+        cameras = {
+            slot: {"width": rw, "height": rh}
+            for slot in all_slots
+            if slot not in skip_set
+        }
+        return {
+            "scene_id": scene_id,
+            "arm_qpos": emb.get_arm_qpos(w).tolist(),
+            "gripper_driver_rad": 0.0,
+            "geom_poses": [],
+            "cameras": cameras,
+            "render_size": [rw, rh],
+        }
+
+    monkeypatch.setattr(proto, "extract_scene_manifest", _fake_manifest)
+    monkeypatch.setattr(proto, "extract_frame_pose_state", _fake_frame)
+
+    class _MockRtxPool:
+        def __init__(self) -> None:
+            self.requested_camera_sets: list[set[str]] = []
+            self._rtx_values = {
+                "base_0_rgb": 51,
+                "base_1_rgb": 52,
+                "left_wrist_0_rgb": 61,
+            }
+
+        def render_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, np.ndarray]]:
+            out: list[dict[str, np.ndarray]] = []
+            for req in requests:
+                cams_dict = req.get("cameras") or {}
+                self.requested_camera_sets.append(set(cams_dict.keys()))
+                frames: dict[str, np.ndarray] = {}
+                for slot, ccfg in cams_dict.items():
+                    w = int(ccfg["width"])
+                    h = int(ccfg["height"])
+                    frames[slot] = np.full((h, w, 3), self._rtx_values[slot], dtype=np.uint8)
+                out.append(frames)
+            return out
+
+    # _DummySimWorld.render_rgb returns: primary=200, wrist=123, auxiliary=77.
+    # _MockRtxPool returns: base_0_rgb=51, base_1_rgb=52, left_wrist_0_rgb=61.
+    cases = [
+        ("base", 2, ["robot_0/calibrated_wrist"], {"base_0_rgb"}, {"base_0_rgb": 51, "left_wrist_0_rgb": 123}),
+        (
+            "base",
+            3,
+            ["robot_0/calibrated_wrist"],
+            {"base_0_rgb", "base_1_rgb"},
+            {"base_0_rgb": 51, "left_wrist_0_rgb": 123, "base_1_rgb": 52},
+        ),
+        ("wrist", 2, ["calibrated_external"], {"left_wrist_0_rgb"}, {"base_0_rgb": 200, "left_wrist_0_rgb": 61}),
+        (
+            "wrist",
+            3,
+            ["calibrated_external", "calibrated_auxiliary_external"],
+            {"left_wrist_0_rgb"},
+            {"base_0_rgb": 200, "left_wrist_0_rgb": 61, "base_1_rgb": 77},
+        ),
+    ]
+
+    for mode, cams, expected_mj_calls, expected_rtx_slots, expected_pixels in cases:
+        world = _DummySimWorld(arm_dof=7)
+        scene, layout, cfg, task = _make_dummy_scene_and_layout()
+        rtx_slots = eval_mod._resolve_rtx_camera_slots(mode, cams)
+        session = EpisodeSession(
+            world=world,
+            scene=scene,
+            layout=layout,
+            task=task,
+            cfg=cfg,
+            action_representation="absolute",
+            action_horizon=4,
+            action_dim=8,
+            max_steps=8,
+            exec_chunk=2,
+            cams=cams,
+            save_video=False,
+            capture_real_for_video=True,
+            render_observations=False,
+            asset_cache_dir=tmp_path,
+            scene_id=f"{mode}_{cams}cam__0",
+            rtx_camera_slots=rtx_slots,
+        )
+        obs = session.get_observation()
+        assert world.render_calls == expected_mj_calls
+
+        pool = _MockRtxPool()
+        rs = obs.pop("render_state")
+        req = dict(rs["frame_state"])
+        req["slot_idx"] = 0
+        req["slot_id"] = 0
+        if rs.get("scene_manifest") is not None:
+            req["scene_manifest"] = rs["scene_manifest"]
+        rendered_batch = pool.render_batch([req])
+        assert pool.requested_camera_sets == [expected_rtx_slots]
+
+        slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
+        eval_mod._apply_rtx_rendered_batch(
+            [0],
+            [obs],
+            [f"case_{mode}_{cams}"],
+            rendered_batch,
+            cams=cams,
+            render_size=cfg.embodiment.render_size,
+            blackout_external=False,
+            blackout_wrist=False,
+            save_video=True,
+            slot_video_frames=slot_video_frames,
+        )
+        assert "video_images" not in obs
+        assert set(obs["raw_images"].keys()) == set(expected_pixels.keys())
+        vid_frame = slot_video_frames[0][1][0]
+        assert set(vid_frame.keys()) == set(expected_pixels.keys())
+        for slot_name, expected_val in expected_pixels.items():
+            assert int(obs["raw_images"][slot_name][0, 0, 0]) == expected_val
+            assert int(vid_frame[slot_name][0, 0, 0]) == expected_val
+
+    # Blackout + save_video=True under split mode ("base" with blackout_wrist=True):
+    # MuJoCo renders real wrist for video, zeros wrist for policy, RTX renders base_0_rgb.
+    world_bo = _DummySimWorld(arm_dof=7)
+    scene_bo, layout_bo, cfg_bo, task_bo = _make_dummy_scene_and_layout()
+    session_bo = EpisodeSession(
+        world=world_bo,
+        scene=scene_bo,
+        layout=layout_bo,
+        task=task_bo,
+        cfg=cfg_bo,
+        action_representation="absolute",
+        action_horizon=4,
+        action_dim=8,
+        max_steps=8,
+        exec_chunk=2,
+        cams=2,
+        blackout_external=False,
+        blackout_wrist=True,
+        save_video=False,
+        capture_real_for_video=True,
+        render_observations=False,
+        asset_cache_dir=tmp_path,
+        scene_id="base_bo_vid__0",
+        rtx_camera_slots=eval_mod._resolve_rtx_camera_slots("base", 2),
+    )
+    obs_bo = session_bo.get_observation()
+    assert world_bo.render_calls == ["robot_0/calibrated_wrist"]
+    assert int(obs_bo["raw_images"]["left_wrist_0_rgb"].sum()) == 0
+    assert int(obs_bo["video_images"]["left_wrist_0_rgb"][0, 0, 0]) == 123
+
+    pool_bo = _MockRtxPool()
+    rs_bo = obs_bo.pop("render_state")
+    rendered_bo = pool_bo.render_batch([dict(rs_bo["frame_state"], slot_idx=0, slot_id=0)])
+    assert pool_bo.requested_camera_sets == [{"base_0_rgb"}]
+
+    svf_bo: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
+    eval_mod._apply_rtx_rendered_batch(
+        [0],
+        [obs_bo],
+        ["case_bo_vid"],
+        rendered_bo,
+        cams=2,
+        render_size=cfg_bo.embodiment.render_size,
+        blackout_external=False,
+        blackout_wrist=True,
+        save_video=True,
+        slot_video_frames=svf_bo,
+    )
+    assert "video_images" not in obs_bo
+    assert int(obs_bo["raw_images"]["base_0_rgb"][0, 0, 0]) == 51
+    assert int(obs_bo["raw_images"]["left_wrist_0_rgb"].sum()) == 0
+    assert int(svf_bo[0][1][0]["base_0_rgb"][0, 0, 0]) == 51
+    assert int(svf_bo[0][1][0]["left_wrist_0_rgb"][0, 0, 0]) == 123
+
+    # Blackout without video skips MuJoCo render_rgb for the blacked-out MuJoCo slot too.
+    world_bo_novid = _DummySimWorld(arm_dof=7)
+    session_bo_novid = EpisodeSession(
+        world=world_bo_novid,
+        scene=scene_bo,
+        layout=layout_bo,
+        task=task_bo,
+        cfg=cfg_bo,
+        action_representation="absolute",
+        action_horizon=4,
+        action_dim=8,
+        max_steps=8,
+        exec_chunk=2,
+        cams=2,
+        blackout_external=False,
+        blackout_wrist=True,
+        save_video=False,
+        capture_real_for_video=False,
+        render_observations=False,
+        asset_cache_dir=tmp_path,
+        scene_id="base_bo_novid__0",
+        rtx_camera_slots=eval_mod._resolve_rtx_camera_slots("base", 2),
+    )
+    obs_bo_novid = session_bo_novid.get_observation()
+    assert world_bo_novid.render_calls == []
+    assert int(obs_bo_novid["raw_images"]["left_wrist_0_rgb"].sum()) == 0
+    assert "video_images" not in obs_bo_novid
+
+
+def test_isaac_rtx_cameras_and_flow_time_wrist_route_cli_and_eval_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Verify CLI flags and evaluate_single_model plumbing for --isaac-rtx-cameras & --flow-time-wrist-route."""
+    from evaluations.vla_sim import eval as eval_mod
+
+    parser = eval_mod.build_parser()
+    defaults = parser.parse_args(
+        [
+            "run",
+            "--model",
+            "/tmp/fake_ckpt",
+            "--panel",
+            "/tmp/fake_panel.json",
+            "--output",
+            "/tmp/out.json",
+        ]
+    )
+    assert defaults.isaac_rtx_cameras == "all"
+    assert defaults.flow_time_wrist_route == "none"
+    assert defaults.flow_time_wrist_tau == pytest.approx(0.6303)
+
+    custom = parser.parse_args(
+        [
+            "run",
+            "--model",
+            "/tmp/fake_ckpt",
+            "--panel",
+            "/tmp/fake_panel.json",
+            "--output",
+            "/tmp/out.json",
+            "--renderer",
+            "isaac_rtx",
+            "--isaac-rtx-cameras",
+            "base",
+            "--isaac-python",
+            "/tmp/py",
+            "--isaac-cache-dir",
+            "/tmp/cache",
+            "--isaac-workcell-usd",
+            "/tmp/workcell.usda",
+            "--isaac-robot-usd-dir",
+            "/tmp/robots",
+            "--flow-time-wrist-route",
+            "high_t",
+            "--flow-time-wrist-tau",
+            "0.75",
+        ]
+    )
+    assert custom.isaac_rtx_cameras == "base"
+    assert custom.flow_time_wrist_route == "high_t"
+    assert custom.flow_time_wrist_tau == pytest.approx(0.75)
+
+    captured_model_cfgs: list[dict[str, Any]] = []
+
+    class _FakeQueue:
+        def __init__(self) -> None:
+            self._items: list[dict[str, Any]] = []
+
+        def put(self, item: dict[str, Any]) -> None:
+            self._items.append(item)
+
+        def get(self, timeout: float | None = None) -> dict[str, Any]:
+            return self._items.pop(0)
+
+    class _FakeProc:
+        def __init__(self, target: Any, args: Any) -> None:
+            self.exitcode = 0
+            self._q, self._gpu, self._model_cfg, self._shard = args
+            captured_model_cfgs.append(dict(self._model_cfg))
+
+        def start(self) -> None:
+            self._q.put(
+                {
+                    "gpu_id": self._gpu,
+                    "policy_meta": {"path": self._model_cfg["model_path"]},
+                    "cases": [
+                        {
+                            "case_id": c["case_id"],
+                            "suite": c["suite"],
+                            "prompt_exact": "Pick up the red cube",
+                            "episode_seed": 1,
+                            "eval_seed": 0,
+                            "strict_success": True,
+                            "failure_mode": "none",
+                            "steps": 16,
+                            "chunks": 2,
+                            "ik_fallback_steps": 0,
+                            "wall_s": 0.5,
+                            "gpu_id": self._gpu,
+                            "tags": {"pose_regime": "home_exact"},
+                            "verdict_metrics": {},
+                            "telemetry": {
+                                "approach_10cm": True,
+                                "approach_5cm": True,
+                                "correct_target_contact_ever": True,
+                                "wrong_object_lift": False,
+                                "failure_bucket": "success",
+                            },
+                        }
+                        for c in self._shard
+                    ],
+                }
+            )
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    class _FakeCtx:
+        def Queue(self) -> _FakeQueue:
+            return _FakeQueue()
+
+        def Process(self, target: Any, args: Any) -> _FakeProc:
+            return _FakeProc(target, args)
+
+    monkeypatch.setattr(eval_mod.mp, "get_context", lambda name: _FakeCtx())
+    out_json = tmp_path / "report.json"
+    report = eval_mod.evaluate_single_model(
+        model_name="m_ftvr",
+        model_path=tmp_path / "ckpt",
+        merge_mode=None,
+        base_ckpt=None,
+        panel_path=tmp_path / "panel.json",
+        panel_data={"master_seed": 1},
+        panel_sha256="deadbeef",
+        cases=[{"case_id": "pick_id_000", "suite": "pick_id", "max_steps": 160}],
+        selected_suites=["pick_id"],
+        gpus=["0"],
+        args=custom,
+        output_path=out_json,
+    )
+    assert len(captured_model_cfgs) == 1
+    assert captured_model_cfgs[0]["isaac_rtx_cameras"] == "base"
+    assert captured_model_cfgs[0]["flow_time_wrist_route"] == "high_t"
+    assert captured_model_cfgs[0]["flow_time_wrist_tau"] == pytest.approx(0.75)
+
+    assert report["config"]["isaac_rtx_cameras"] == "base"
+    assert report["config"]["isaac_rtx"]["cameras"] == "base"
+    assert report["config"]["flow_time_wrist_route"] == "high_t"
+    assert report["config"]["flow_time_wrist_tau"] == pytest.approx(0.75)
+
+
+

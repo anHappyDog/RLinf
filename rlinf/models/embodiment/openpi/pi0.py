@@ -22,6 +22,7 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -528,8 +529,10 @@ class Pi0(model.BaseModel):
         train: bool,
         rng: torch.Generator | None = None,
         drop_wrist: torch.Tensor | None = None,
+        time: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Build AE-only prefix key mask with dropped wrist tokens, or None if inactive."""
+        self._last_wrist_drop_metrics = None
         if not prefix_layout.wrist_slices:
             return None
         B = prefix_mask.shape[0]
@@ -543,16 +546,67 @@ class Pi0(model.BaseModel):
                 )
             return prefix_layout.apply_wrist_drop(prefix_mask, drop_mask)
 
-        prob = float(self.car_drop_cfg.wrist_token_drop_prob)
-        if not (self.training and train and prob > 0.0):
-            return None
-        if rng is not None:
-            rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
-                device=prefix_mask.device
+        raw_mode = getattr(self.car_drop_cfg, "flow_time_wrist_drop_mode", "none")
+        if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
+            raise ValueError(
+                "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+                f"got {raw_mode!r}"
             )
+        mode = raw_mode.strip().lower()
+        if mode not in ("none", "high_t", "low_t"):
+            raise ValueError(
+                "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+                f"got {raw_mode!r}"
+            )
+
+        prob = float(getattr(self.car_drop_cfg, "wrist_token_drop_prob", 0.0))
+        if not (self.training and train):
+            return None
+
+        if mode in ("high_t", "low_t"):
+            if time is None:
+                raise ValueError(
+                    f"flow_time_wrist_drop_mode={mode!r} requires a non-None time tensor"
+                )
+            t_f32 = time.to(device=prefix_mask.device, dtype=torch.float32)
+            if t_f32.shape != (B,):
+                raise ValueError(
+                    f"Expected time shape ({B},), got {tuple(t_f32.shape)}"
+                )
+            tau = float(getattr(self.car_drop_cfg, "flow_time_wrist_drop_tau", 0.6303))
+            drop_mask = (t_f32 >= tau) if mode == "high_t" else (t_f32 < tau)
+        elif prob > 0.0:
+            if rng is not None:
+                rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
+                    device=prefix_mask.device
+                )
+            else:
+                rand_vals = torch.rand((B,), device=prefix_mask.device)
+            drop_mask = rand_vals < prob
         else:
-            rand_vals = torch.rand((B,), device=prefix_mask.device)
-        return prefix_layout.apply_wrist_drop(prefix_mask, rand_vals < prob)
+            return None
+
+        if prefix_layout.ext_slices:
+            has_ext = torch.cat(
+                [prefix_mask[:, sl] for sl in prefix_layout.ext_slices], dim=1
+            ).any(dim=1)
+        else:
+            has_ext = torch.zeros((B,), dtype=torch.bool, device=prefix_mask.device)
+        drop_mask = drop_mask & has_ext
+
+        drop_f = drop_mask.to(dtype=torch.float32)
+        metrics: dict[str, torch.Tensor] = {"wrist_drop_frac": drop_f.mean().detach()}
+        if time is not None:
+            t_metric = time.to(device=prefix_mask.device, dtype=torch.float32)
+            if t_metric.shape != (B,):
+                raise ValueError(
+                    f"Expected time shape ({B},), got {tuple(t_metric.shape)}"
+                )
+            metrics["wrist_drop_t_mean"] = (
+                (t_metric * drop_f).sum() / drop_f.sum().clamp_min(1.0)
+            ).detach()
+        self._last_wrist_drop_metrics = metrics
+        return prefix_layout.apply_wrist_drop(prefix_mask, drop_mask)
 
     def _maybe_prepare_packed_prefix(
         self,
@@ -664,6 +718,7 @@ class Pi0(model.BaseModel):
                 train=train,
                 rng=rng,
                 drop_wrist=drop_wrist,
+                time=time,
             )
             suffix_out_act = self.run_suffix(
                 observation,
@@ -685,6 +740,7 @@ class Pi0(model.BaseModel):
                 train=train,
                 rng=rng,
                 drop_wrist=drop_wrist,
+                time=time,
             )
             suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
             packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
@@ -721,8 +777,15 @@ class Pi0(model.BaseModel):
         return torch.square(v_t - u_t)
 
     def build_prefix_cache(
-        self, observation: model.Observation, *, compact: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor, tuple]:
+        self,
+        observation: model.Observation,
+        *,
+        compact: bool = False,
+        return_wrist_drop_mask: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, tuple]
+        | tuple[torch.Tensor, torch.Tensor, tuple, torch.Tensor]
+    ):
         """Embed prefix tokens and run one LLM pass to build the KV cache.
 
         The caller is responsible for preprocessing the observation (image
@@ -736,17 +799,45 @@ class Pi0(model.BaseModel):
         increment RoPE positions nor participate in attention, the resulting
         KV cache and subsequent suffix outputs are mathematically identical.
 
+        When ``return_wrist_drop_mask=True``, also computes and returns a
+        fourth element ``wrist_dropped_mask`` (with wrist prefix keys masked
+        for every sample that has at least one valid external-camera token,
+        compacted with the exact same column mask when ``compact=True``).
+
         Returns:
             prefix_out:  (B, prefix_len, paligemma_width) paligemma-side hidden states.
             prefix_mask: (B, prefix_len) bool mask of valid prefix positions.
             kv_cache:    per-layer KV cache to feed into subsequent suffix passes.
+            wrist_dropped_mask: (B, prefix_len) bool mask, only when
+                ``return_wrist_drop_mask=True``.
         """
-        prefix_tokens, prefix_mask = self.embed_prefix(observation)
+        if return_wrist_drop_mask:
+            prefix_tokens, prefix_mask, prefix_layout = (
+                self.embed_prefix_with_layout(observation)
+            )
+            B = prefix_mask.shape[0]
+            if prefix_layout.ext_slices:
+                has_ext = torch.cat(
+                    [prefix_mask[:, sl] for sl in prefix_layout.ext_slices], dim=1
+                ).any(dim=1)
+            else:
+                has_ext = torch.zeros(
+                    (B,), dtype=torch.bool, device=prefix_mask.device
+                )
+            wrist_dropped_mask: torch.Tensor | None = prefix_layout.apply_wrist_drop(
+                prefix_mask, has_ext
+            )
+        else:
+            prefix_tokens, prefix_mask = self.embed_prefix(observation)
+            wrist_dropped_mask = None
+
         if compact and prefix_mask.shape[1] > 0:
             keep_cols = prefix_mask.any(dim=0)
             if bool(keep_cols.any()) and not bool(keep_cols.all()):
                 prefix_tokens = prefix_tokens[:, keep_cols, :]
                 prefix_mask = prefix_mask[:, keep_cols]
+                if wrist_dropped_mask is not None:
+                    wrist_dropped_mask = wrist_dropped_mask[:, keep_cols]
         attention = self.prepare_attention(prefix_mask)
         outputs, kv_cache = self.llm(
             [prefix_tokens, None],
@@ -754,6 +845,9 @@ class Pi0(model.BaseModel):
             mask=attention.mask,
             flash_attention_metadata=attention.flash_attention_metadata,
         )
+        if return_wrist_drop_mask:
+            assert wrist_dropped_mask is not None
+            return outputs[0], prefix_mask, kv_cache, wrist_dropped_mask
         return outputs[0], prefix_mask, kv_cache
 
     def prepare_attention(
@@ -919,6 +1013,7 @@ class Pi0(model.BaseModel):
         noise: torch.Tensor | None = None,
         rng: torch.Generator | None = None,
         physical_action_dim: int | None = None,
+        wrist_route: tuple[str, float] | None = None,
     ) -> torch.Tensor:
         """Sample actions using Euler ODE solver.
 
@@ -927,10 +1022,54 @@ class Pi0(model.BaseModel):
             num_steps: number of ODE solver steps
             noise: optional initial noise of shape (B, action_horizon, action_dim)
             rng: random generator
+            physical_action_dim: optional physical action dim for zero-padded FM
+            wrist_route: optional ``(mode, tau)`` flow-time wrist routing spec
+                (defaults to ``self.inference_wrist_route``).
 
         Returns:
             actions: (B, action_horizon, action_dim)
         """
+        route_spec = (
+            wrist_route
+            if wrist_route is not None
+            else getattr(self, "inference_wrist_route", ("none", 0.6303))
+        )
+        if not isinstance(route_spec, (tuple, list)) or len(route_spec) != 2:
+            raise ValueError(
+                f"Expected wrist_route=(mode, tau) 2-tuple, got {route_spec!r}"
+            )
+        raw_route_mode, raw_route_tau = route_spec
+        if isinstance(raw_route_mode, bool) or not isinstance(raw_route_mode, str):
+            raise ValueError(
+                "Expected wrist_route mode in ('none', 'high_t', 'low_t'), "
+                f"got {raw_route_mode!r}"
+            )
+        route_mode = raw_route_mode.strip().lower()
+        if route_mode not in ("none", "high_t", "low_t"):
+            raise ValueError(
+                "Expected wrist_route mode in ('none', 'high_t', 'low_t'), "
+                f"got {raw_route_mode!r}"
+            )
+        if isinstance(raw_route_tau, bool) or raw_route_tau is None:
+            raise ValueError(
+                f"Expected finite numeric wrist_route tau, got {raw_route_tau!r}"
+            )
+        try:
+            route_tau = float(raw_route_tau)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Expected finite numeric wrist_route tau, got {raw_route_tau!r}"
+            ) from exc
+        if not math.isfinite(route_tau):
+            raise ValueError(
+                f"Expected finite wrist_route tau, got {raw_route_tau!r}"
+            )
+        if route_mode != "none" and not (0.0 < route_tau < 1.0):
+            raise ValueError(
+                "Expected wrist_route tau in (0, 1) when "
+                f"mode={route_mode!r}, got {route_tau}"
+            )
+
         observation = model.preprocess_observation(
             observation, train=False, image_keys=self.image_keys
         )
@@ -944,8 +1083,23 @@ class Pi0(model.BaseModel):
                 B, self.action_horizon, self.action_dim, device=device, generator=rng
             )
 
-        _, prefix_mask, kv_cache = self.build_prefix_cache(observation, compact=True)
-        attention = self.prepare_suffix_attention(prefix_mask, noise.shape[1])
+        if route_mode == "none":
+            _, prefix_mask, kv_cache = self.build_prefix_cache(
+                observation, compact=True
+            )
+            attention_full = self.prepare_suffix_attention(prefix_mask, noise.shape[1])
+            attention_no_wrist = None
+        else:
+            _, prefix_mask, kv_cache, wrist_dropped_mask = self.build_prefix_cache(
+                observation, compact=True, return_wrist_drop_mask=True
+            )
+            attention_full = self.prepare_suffix_attention(prefix_mask, noise.shape[1])
+            attention_no_wrist = self.prepare_attention(
+                prefix_mask,
+                suffix_len=noise.shape[1] + int(not self.pi05),
+                cached=True,
+                suffix_prefix_mask=wrist_dropped_mask,
+            )
 
         padding_noise = (
             None if physical_action_dim is None else noise[..., physical_action_dim:]
@@ -956,8 +1110,20 @@ class Pi0(model.BaseModel):
         # Euler integration
         while t >= -dt / 2:
             t_tensor = torch.full((B,), t, device=device, dtype=torch.float32)
+            if attention_no_wrist is not None and (
+                (route_mode == "high_t" and t >= route_tau)
+                or (route_mode == "low_t" and t < route_tau)
+            ):
+                step_attention = attention_no_wrist
+            else:
+                step_attention = attention_full
             suffix_out_act = self.run_suffix(
-                observation, x_t, t_tensor, kv_cache, prefix_mask, attention=attention
+                observation,
+                x_t,
+                t_tensor,
+                kv_cache,
+                prefix_mask,
+                attention=step_attention,
             )
             v_t = self.velocity_from_suffix(suffix_out_act)
             x_t = x_t + dt * v_t
@@ -1001,6 +1167,8 @@ class Pi0(model.BaseModel):
             consft_tau=self._config.consft_tau,
         )
         self._last_consft_metrics: dict[str, torch.Tensor] | None = None
+        self._last_wrist_drop_metrics: dict[str, torch.Tensor] | None = None
+        self.inference_wrist_route: tuple[str, float] = ("none", 0.6303)
         self.ae_lowrank_cfg = ae_lowrank_cfg or AELowRankConfig()
         self._ae_refs: dict[str, Any] = {}
         self.car_drop_cfg = car_drop_cfg or CARDropConfig()
@@ -1384,6 +1552,8 @@ class Pi0(model.BaseModel):
             }
             if getattr(self, "_last_consft_metrics", None):
                 output.update(self._last_consft_metrics)
+            if getattr(self, "_last_wrist_drop_metrics", None):
+                output.update(self._last_wrist_drop_metrics)
             return output
 
         per_element_loss, prefix_output, prefix_mask = (

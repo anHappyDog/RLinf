@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import json
 import multiprocessing as mp
 import os
@@ -132,6 +133,21 @@ def _expected_camera_slots(cams: int) -> tuple[str, ...]:
     return ("base_0_rgb", "left_wrist_0_rgb")
 
 
+def _resolve_rtx_camera_slots(isaac_rtx_cameras: str, cams: int) -> tuple[str, ...]:
+    """Return camera slots rendered by Isaac RTX for a given ``--isaac-rtx-cameras`` mode."""
+    expected = _expected_camera_slots(cams)
+    mode = str(isaac_rtx_cameras)
+    if mode == "all":
+        return expected
+    if mode == "base":
+        return tuple(s for s in expected if s in ("base_0_rgb", "base_1_rgb"))
+    if mode == "wrist":
+        return ("left_wrist_0_rgb",)
+    raise ValueError(
+        f"Unknown isaac_rtx_cameras {isaac_rtx_cameras!r}; expected 'all', 'base', or 'wrist'"
+    )
+
+
 def _apply_rtx_rendered_batch(
     obs_slots: list[int],
     obs_list: list[dict[str, Any]],
@@ -145,12 +161,15 @@ def _apply_rtx_rendered_batch(
     save_video: bool,
     slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]],
 ) -> None:
-    """Populate ``obs['raw_images']`` from RTX renders, recording un-blacked video frames first."""
+    """Merge RTX renders into ``obs['raw_images']``, recording un-blacked video frames first."""
     render_w, render_h = int(render_size[0]), int(render_size[1])
     expected_slots = _expected_camera_slots(cams)
     for slot, obs, case_id, rendered in zip(
         obs_slots, obs_list, case_ids, rendered_batch, strict=True
     ):
+        existing_raw: dict[str, np.ndarray] = dict(obs.get("raw_images") or {})
+        existing_video: dict[str, np.ndarray] = obs.pop("video_images", None) or {}
+
         if save_video:
             entry = slot_video_frames.get(slot)
             if entry is None or entry[0] != case_id:
@@ -160,6 +179,10 @@ def _apply_rtx_rendered_batch(
             for cam_slot in expected_slots:
                 if cam_slot in rendered:
                     frame_dict[cam_slot] = rendered[cam_slot]
+                elif cam_slot in existing_video:
+                    frame_dict[cam_slot] = existing_video[cam_slot]
+                elif cam_slot in existing_raw:
+                    frame_dict[cam_slot] = existing_raw[cam_slot]
             if frame_dict:
                 entry[1].append(frame_dict)
 
@@ -171,12 +194,14 @@ def _apply_rtx_rendered_batch(
             )
             if is_blacked:
                 raw_images[cam_slot] = np.zeros((render_h, render_w, 3), dtype=np.uint8)
-            else:
-                if cam_slot not in rendered:
-                    raise RuntimeError(
-                        f"RTX renderer missing non-blacked camera {cam_slot!r} for case {case_id}"
-                    )
+            elif cam_slot in rendered:
                 raw_images[cam_slot] = rendered[cam_slot]
+            elif cam_slot in existing_raw:
+                raw_images[cam_slot] = existing_raw[cam_slot]
+            else:
+                raise RuntimeError(
+                    f"RTX renderer missing non-blacked camera {cam_slot!r} for case {case_id}"
+                )
         obs["raw_images"] = raw_images
 
 
@@ -211,7 +236,14 @@ def _env_child_main(
     """Isolated environment subprocess executing ``EpisodeSession`` on one physical GPU."""
     renderer = str(worker_cfg.get("renderer", "mujoco"))
     use_isaac_rtx = renderer == "isaac_rtx"
-    if use_isaac_rtx:
+    isaac_rtx_cameras = str(worker_cfg.get("isaac_rtx_cameras", "all") or "all")
+    needs_mujoco_egl = (not use_isaac_rtx) or (isaac_rtx_cameras != "all")
+    if needs_mujoco_egl:
+        os.environ["MUJOCO_GL"] = "egl"
+        os.environ["PYOPENGL_PLATFORM"] = "egl"
+        os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
+    else:
         for env_key in (
             "MUJOCO_GL",
             "PYOPENGL_PLATFORM",
@@ -219,11 +251,6 @@ def _env_child_main(
             "MUJOCO_EGL_DEVICE_ID",
         ):
             os.environ.pop(env_key, None)
-    else:
-        os.environ["MUJOCO_GL"] = "egl"
-        os.environ["PYOPENGL_PLATFORM"] = "egl"
-        os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
-        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -251,9 +278,14 @@ def _env_child_main(
                 with reconstruct_case_world(
                     case,
                     asset_overrides=asset_overrides,
-                    egl=not use_isaac_rtx,
+                    egl=needs_mujoco_egl,
                     verify=True,
                 ) as ctx:
+                    rtx_camera_slots = (
+                        _resolve_rtx_camera_slots(isaac_rtx_cameras, int(worker_cfg["cams"]))
+                        if use_isaac_rtx
+                        else None
+                    )
                     session = EpisodeSession(
                         world=ctx["world"],
                         scene=ctx["scene"],
@@ -275,6 +307,7 @@ def _env_child_main(
                         asset_cache_dir=isaac_asset_cache_dir if use_isaac_rtx else None,
                         scene_id=f"{case['case_id']}__{eval_seed}",
                         capture_real_for_video=bool(worker_cfg["save_video"]),
+                        rtx_camera_slots=rtx_camera_slots,
                     )
                     obs = session.get_observation()
                     gen = 0
@@ -342,6 +375,8 @@ def _gpu_worker_main(
     """Dedicated GPU worker: loads model -> applies @merge -> spawns env children -> runs batched loop."""
     renderer = str(model_cfg.get("renderer", "mujoco"))
     use_isaac_rtx = renderer == "isaac_rtx"
+    isaac_rtx_cameras = str(model_cfg.get("isaac_rtx_cameras", "all") or "all")
+    needs_mujoco_egl = (not use_isaac_rtx) or (isaac_rtx_cameras != "all")
     isaac_cache_dir = str(model_cfg.get("isaac_cache_dir") or "")
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(phys_gpu_id)
@@ -356,7 +391,12 @@ def _gpu_worker_main(
             sub_dir.mkdir(parents=True, exist_ok=True)
             os.environ[env_key] = str(sub_dir)
 
-    if use_isaac_rtx:
+    if needs_mujoco_egl:
+        os.environ["MUJOCO_GL"] = "egl"
+        os.environ["PYOPENGL_PLATFORM"] = "egl"
+        os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
+        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
+    else:
         for env_key in (
             "MUJOCO_GL",
             "PYOPENGL_PLATFORM",
@@ -364,11 +404,6 @@ def _gpu_worker_main(
             "MUJOCO_EGL_DEVICE_ID",
         ):
             os.environ.pop(env_key, None)
-    else:
-        os.environ["MUJOCO_GL"] = "egl"
-        os.environ["PYOPENGL_PLATFORM"] = "egl"
-        os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
-        os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
 
     import torch
 
@@ -382,16 +417,31 @@ def _gpu_worker_main(
     conns: list[Any] = []
     try:
         # 1. Load model to GPU and perform CPU base load + in-place @merge BEFORE spawning env children.
+        flow_time_wrist_route_mode = str(
+            model_cfg.get("flow_time_wrist_route", "none") or "none"
+        )
+        flow_time_wrist_tau = float(model_cfg.get("flow_time_wrist_tau", 0.6303))
+        policy_kwargs: dict[str, Any] = {
+            "device": "cuda:0",
+            "exec_chunk": int(model_cfg["exec_chunk"]),
+            "num_steps": int(model_cfg["num_steps"]),
+            "attention_backend": str(model_cfg["attention_backend"]),
+            "merge_mode": model_cfg["merge_mode"],
+            "base_ckpt": model_cfg["base_ckpt"],
+            "ref_assets_path": model_cfg["ref_assets_path"],
+            "torch_compile": bool(model_cfg.get("torch_compile", False)),
+        }
+        if (
+            flow_time_wrist_route_mode != "none"
+            or "flow_time_wrist_route" in inspect.signature(VlaSimPolicy.__init__).parameters
+        ):
+            policy_kwargs["flow_time_wrist_route"] = (
+                flow_time_wrist_route_mode,
+                flow_time_wrist_tau,
+            )
         policy = VlaSimPolicy(
             model_cfg["model_path"],
-            device="cuda:0",
-            exec_chunk=int(model_cfg["exec_chunk"]),
-            num_steps=int(model_cfg["num_steps"]),
-            attention_backend=str(model_cfg["attention_backend"]),
-            merge_mode=model_cfg["merge_mode"],
-            base_ckpt=model_cfg["base_ckpt"],
-            ref_assets_path=model_cfg["ref_assets_path"],
-            torch_compile=bool(model_cfg.get("torch_compile", False)),
+            **policy_kwargs,
         )
         policy_meta = policy.metadata
 
@@ -414,6 +464,7 @@ def _gpu_worker_main(
         )
         worker_cfg = {
             "renderer": renderer,
+            "isaac_rtx_cameras": isaac_rtx_cameras,
             "action_representation": policy.action_representation,
             "action_horizon": policy.action_horizon,
             "action_dim": policy.action_dim,
@@ -431,7 +482,7 @@ def _gpu_worker_main(
         ctx = mp.get_context("spawn")
         for _ in range(n_envs):
             parent_conn, child_conn = ctx.Pipe(duplex=True)
-            if not use_isaac_rtx:
+            if needs_mujoco_egl:
                 os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
                 os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
             p = ctx.Process(
@@ -933,6 +984,11 @@ def evaluate_single_model(
         asset_overrides["gripper_lut_path"] = str(args.gripper_lut)
 
     renderer = str(getattr(args, "renderer", "mujoco") or "mujoco")
+    isaac_rtx_cameras = str(getattr(args, "isaac_rtx_cameras", "all") or "all")
+    if isaac_rtx_cameras not in ("all", "base", "wrist"):
+        raise ValueError(
+            f"Invalid --isaac-rtx-cameras {isaac_rtx_cameras!r}; expected 'all', 'base', or 'wrist'"
+        )
     isaac_python = str(getattr(args, "isaac_python", "") or "")
     isaac_cache_dir = str(getattr(args, "isaac_cache_dir", "") or "")
     isaac_workcell_usd = str(getattr(args, "isaac_workcell_usd", "") or "")
@@ -941,6 +997,15 @@ def evaluate_single_model(
     isaac_slots_per_worker = int(getattr(args, "isaac_slots_per_worker", 0))
     isaac_aa_mode = str(getattr(args, "isaac_aa_mode", "auto") or "auto")
     torch_compile = bool(getattr(args, "torch_compile", False))
+    flow_time_wrist_route = str(
+        getattr(args, "flow_time_wrist_route", "none") or "none"
+    )
+    if flow_time_wrist_route not in ("none", "high_t", "low_t"):
+        raise ValueError(
+            f"Invalid --flow-time-wrist-route {flow_time_wrist_route!r}; "
+            "expected 'none', 'high_t', or 'low_t'"
+        )
+    flow_time_wrist_tau = float(getattr(args, "flow_time_wrist_tau", 0.6303))
 
     if renderer == "isaac_rtx":
         missing = [
@@ -982,6 +1047,7 @@ def evaluate_single_model(
         "video_dir": video_dir,
         "asset_overrides": asset_overrides or None,
         "renderer": renderer,
+        "isaac_rtx_cameras": isaac_rtx_cameras,
         "isaac_python": isaac_python,
         "isaac_cache_dir": isaac_cache_dir,
         "isaac_workcell_usd": isaac_workcell_usd,
@@ -990,6 +1056,8 @@ def evaluate_single_model(
         "isaac_slots_per_worker": isaac_slots_per_worker,
         "isaac_aa_mode": isaac_aa_mode,
         "torch_compile": torch_compile,
+        "flow_time_wrist_route": flow_time_wrist_route,
+        "flow_time_wrist_tau": flow_time_wrist_tau,
     }
 
     ctx = mp.get_context("spawn")
@@ -1065,6 +1133,7 @@ def evaluate_single_model(
 
     eval_config: dict[str, Any] = {
         "renderer": renderer,
+        "isaac_rtx_cameras": isaac_rtx_cameras,
         "cams": int(args.cams),
         "blackout_external": bool(args.blackout_external),
         "blackout_wrist": bool(args.blackout_wrist),
@@ -1074,12 +1143,15 @@ def evaluate_single_model(
         "num_steps": int(args.num_steps),
         "attention_backend": str(args.attention_backend),
         "torch_compile": torch_compile,
+        "flow_time_wrist_route": flow_time_wrist_route,
+        "flow_time_wrist_tau": flow_time_wrist_tau,
         "seed": int(args.seed),
         "gpus": [g for g, _ in active_pairs],
         "envs_per_gpu": int(args.envs_per_gpu),
     }
     if renderer == "isaac_rtx":
         eval_config["isaac_rtx"] = {
+            "cameras": isaac_rtx_cameras,
             "render_workers": isaac_render_workers,
             "slots_per_worker": isaac_slots_per_worker,
             "aa_mode": isaac_aa_mode,
@@ -1351,10 +1423,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable torch.compile on the OpenPI denoising model.",
     )
     p_run.add_argument(
+        "--flow-time-wrist-route",
+        choices=("none", "high_t", "low_t"),
+        default="none",
+        help="Optional flow-time wrist routing mode for VlaSimPolicy inference.",
+    )
+    p_run.add_argument(
+        "--flow-time-wrist-tau",
+        type=float,
+        default=0.6303,
+        help="Flow-time threshold tau for --flow-time-wrist-route.",
+    )
+    p_run.add_argument(
         "--renderer",
         choices=("mujoco", "isaac_rtx"),
         default="mujoco",
         help="Visual rendering backend (physics always runs in MuJoCo).",
+    )
+    p_run.add_argument(
+        "--isaac-rtx-cameras",
+        choices=("all", "base", "wrist"),
+        default="all",
+        help=(
+            "Which camera slots Isaac Sim RTX renders when --renderer=isaac_rtx "
+            "('all'=all slots, 'base'=external slots via RTX + wrist via EGL, "
+            "'wrist'=wrist slot via RTX + external slots via EGL)."
+        ),
     )
     p_run.add_argument(
         "--isaac-python",

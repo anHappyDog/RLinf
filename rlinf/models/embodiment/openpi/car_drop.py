@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import Any
 
 import torch
@@ -24,9 +25,11 @@ import torch
 
 @dataclasses.dataclass(frozen=True)
 class CARDropConfig:
-    """Opt-in WristDrop and Cross-Attention Routing (CAR) KL anchor settings."""
+    """Opt-in WristDrop and Cross-Attention Routing (CAR) anchor settings."""
 
     wrist_token_drop_prob: float = 0.0
+    flow_time_wrist_drop_mode: str = "none"
+    flow_time_wrist_drop_tau: float = 0.6303
     car_anchor_cache_path: str = ""
     car_weight: float = 0.0
     car_tok_weight: float = 0.0
@@ -36,7 +39,10 @@ class CARDropConfig:
 
     @property
     def wrist_drop_enabled(self) -> bool:
-        return self.wrist_token_drop_prob > 0.0
+        return (
+            self.wrist_token_drop_prob > 0.0
+            or self.flow_time_wrist_drop_mode != "none"
+        )
 
     @property
     def car_enabled(self) -> bool:
@@ -48,6 +54,42 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
     from omegaconf import OmegaConf
 
     drop_prob = float(OmegaConf.select(model_cfg, "wrist_token_drop_prob", default=0.0))
+    raw_mode = OmegaConf.select(
+        model_cfg, "flow_time_wrist_drop_mode", default="none"
+    )
+    if raw_mode is None:
+        flow_time_mode = "none"
+    elif isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
+        raise ValueError(
+            "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+            f"got {raw_mode!r}"
+        )
+    else:
+        flow_time_mode = raw_mode.strip().lower()
+    if flow_time_mode not in ("none", "high_t", "low_t"):
+        raise ValueError(
+            "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+            f"got {raw_mode!r}"
+        )
+
+    raw_tau = OmegaConf.select(
+        model_cfg, "flow_time_wrist_drop_tau", default=0.6303
+    )
+    if isinstance(raw_tau, bool) or raw_tau is None:
+        raise ValueError(
+            f"Expected finite numeric flow_time_wrist_drop_tau, got {raw_tau!r}"
+        )
+    try:
+        flow_time_tau = float(raw_tau)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Expected finite numeric flow_time_wrist_drop_tau, got {raw_tau!r}"
+        ) from exc
+    if not math.isfinite(flow_time_tau):
+        raise ValueError(
+            f"Expected finite flow_time_wrist_drop_tau, got {raw_tau!r}"
+        )
+
     cache_val = OmegaConf.select(model_cfg, "car_anchor_cache_path", default="")
     cache_path = "" if cache_val is None else str(cache_val)
     car_weight = float(OmegaConf.select(model_cfg, "car_weight", default=0.0))
@@ -60,6 +102,18 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
         raise ValueError(
             f"Expected wrist_token_drop_prob in [0, 1), got {drop_prob}"
         )
+    if flow_time_mode != "none":
+        if not (0.0 < flow_time_tau < 1.0):
+            raise ValueError(
+                "Expected flow_time_wrist_drop_tau in (0, 1) when "
+                f"flow_time_wrist_drop_mode={flow_time_mode!r}, got {flow_time_tau}"
+            )
+        if drop_prob != 0.0:
+            raise ValueError(
+                "wrist_token_drop_prob and flow_time_wrist_drop_mode are mutually "
+                f"exclusive; got wrist_token_drop_prob={drop_prob} and "
+                f"flow_time_wrist_drop_mode={flow_time_mode!r}"
+            )
     if car_weight < 0.0:
         raise ValueError(f"Expected car_weight >= 0, got {car_weight}")
     if car_tok_weight < 0.0:
@@ -75,6 +129,8 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
 
     return CARDropConfig(
         wrist_token_drop_prob=drop_prob,
+        flow_time_wrist_drop_mode=flow_time_mode,
+        flow_time_wrist_drop_tau=flow_time_tau,
         car_anchor_cache_path=cache_path,
         car_weight=car_weight,
         car_tok_weight=car_tok_weight,

@@ -656,6 +656,7 @@ class EpisodeSession:
         asset_cache_dir: str | Path | None = None,
         scene_id: str | None = None,
         capture_real_for_video: bool | None = None,
+        rtx_camera_slots: tuple[str, ...] | None = None,
     ) -> None:
         if not (1 <= int(exec_chunk) <= int(action_horizon)):
             raise ValueError(
@@ -686,6 +687,18 @@ class EpisodeSession:
         self.capture_real_for_video = (
             self.save_video if capture_real_for_video is None else bool(capture_real_for_video)
         )
+        valid_cam_slots = {"base_0_rgb", "left_wrist_0_rgb", "base_1_rgb"}
+        if rtx_camera_slots is not None:
+            rtx_tuple = tuple(str(s) for s in rtx_camera_slots)
+            unknown = [s for s in rtx_tuple if s not in valid_cam_slots]
+            if unknown:
+                raise ValueError(
+                    f"Unknown rtx_camera_slots entries: {unknown}; "
+                    f"expected subset of {sorted(valid_cam_slots)}"
+                )
+            self.rtx_camera_slots: tuple[str, ...] | None = rtx_tuple
+        else:
+            self.rtx_camera_slots = None
         self._sent_scene_manifest = False
 
         # Must be constructed AFTER apply_initial_state has already settled the world.
@@ -708,18 +721,55 @@ class EpisodeSession:
         if not self.render_observations:
             if self.cams not in (2, 3):
                 raise ValueError(f"Expected cams in (2, 3), got {self.cams}")
+            render_w, render_h = (
+                int(self.cfg.embodiment.render_size[0]),
+                int(self.cfg.embodiment.render_size[1]),
+            )
             state = np.concatenate(
                 [self.emb.get_arm_qpos(self.world), [self.emb.get_gripper_width(self.world)]]
             ).astype(np.float32)
             state_mask = np.ones(self.emb.arm_dof + 1, dtype=bool)
+
+            cam_slots: list[tuple[str, str]] = [
+                ("base_0_rgb", self.scene.primary_cam_name),
+                ("left_wrist_0_rgb", self.scene.wrist_cam_name),
+            ]
+            if self.cams == 3:
+                cam_slots.append(("base_1_rgb", self.scene.auxiliary_cam_name))
+
+            rtx_slot_set = (
+                {slot for slot, _ in cam_slots}
+                if self.rtx_camera_slots is None
+                else set(self.rtx_camera_slots)
+            )
+            want_video = bool(self.save_video or self.capture_real_for_video)
+            raw_images: dict[str, np.ndarray] = {}
+            video_images: dict[str, np.ndarray] = {}
             skip_slots: list[str] = []
-            if not (self.save_video or self.capture_real_for_video):
-                if self.blackout_external:
-                    skip_slots.append("base_0_rgb")
-                    if self.cams == 3:
-                        skip_slots.append("base_1_rgb")
-                if self.blackout_wrist:
-                    skip_slots.append("left_wrist_0_rgb")
+
+            for slot, cam_name in cam_slots:
+                is_ext = slot in ("base_0_rgb", "base_1_rgb")
+                is_blacked = (self.blackout_external and is_ext) or (
+                    self.blackout_wrist and slot == "left_wrist_0_rgb"
+                )
+                if slot in rtx_slot_set:
+                    if is_blacked and not want_video:
+                        skip_slots.append(slot)
+                    continue
+
+                # Non-RTX slot: rendered locally by the sim backend and skipped by Isaac RTX.
+                skip_slots.append(slot)
+                if is_blacked and not want_video:
+                    raw_images[slot] = np.zeros((render_h, render_w, 3), dtype=np.uint8)
+                    continue
+
+                real_rgb = self.world.render_rgb(cam_name, render_w, render_h)
+                if want_video:
+                    video_images[slot] = real_rgb
+                if is_blacked:
+                    raw_images[slot] = np.zeros((render_h, render_w, 3), dtype=np.uint8)
+                else:
+                    raw_images[slot] = real_rgb
 
             from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
                 extract_frame_pose_state,
@@ -748,16 +798,19 @@ class EpisodeSession:
                 cams=self.cams,
                 skip_camera_slots=tuple(skip_slots),
             )
-            return {
+            obs_out: dict[str, Any] = {
                 "state": state,
                 "state_mask": state_mask,
-                "raw_images": {},
+                "raw_images": raw_images,
                 "prompt": self.layout.prompt,
                 "render_state": {
                     "frame_state": frame_state,
                     "scene_manifest": scene_manifest,
                 },
             }
+            if video_images:
+                obs_out["video_images"] = video_images
+            return obs_out
 
         obs, vframes = capture_policy_observation(
             self.world,
