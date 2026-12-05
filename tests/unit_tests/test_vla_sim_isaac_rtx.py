@@ -2083,11 +2083,80 @@ def test_remote_tcp_server_ping_probe_stdin_eof_and_pool_roundtrip(
             assert int(base[0, 0, 1]) == (s % 2)
             assert int(base[0, 0, 2]) == 111
             assert int(wrist[0, 0, 2]) == 222
+
+        # Server-side RPC failure must propagate cleanly via RuntimeError
+        with pytest.raises(RuntimeError, match="injected remote tcp error"):
+            pool.render_batch(
+                [
+                    {
+                        "slot_idx": 0,
+                        "slot_id": 0,
+                        "scene_id": "FORCE_ERROR",
+                        "arm_qpos": [0.0] * 7,
+                        "gripper_driver_rad": 0.0,
+                        "geom_poses": [],
+                        "cameras": cam_spec,
+                    }
+                ]
+            )
     finally:
         pool.close()
 
     with pytest.raises(RuntimeError, match="already closed"):
         pool.render_batch([{"slot_idx": 0, "scene_id": "x", "cameras": {}}])
+
+    # Remote launch script must align cache env vars with seeded $WDIR/cache/{omni,cuda,warp}
+    from evaluations.vla_sim.renderers.isaac_rtx_client import _build_remote_launch_script
+
+    script = _build_remote_launch_script(
+        cache_dir=cache_dir,
+        worker_dir=cache_dir / "remote_gpu0" / "w0",
+        isaac_python=Path(sys.executable),
+        server_script=mock_tcp_script,
+        remote_host="127.0.0.1",
+        port=pool_port_base,
+        rgpu="0",
+        workcell_usd=tmp_path / "wc.usda",
+        robot_usd_dir=tmp_path / "robots",
+        render_size=(32, 24),
+        slots_per_worker=2,
+        aa_mode="dlaa",
+    )
+    assert 'export OMNI_CACHE_DIR="$WDIR/cache/omni"' in script
+    assert 'export CUDA_CACHE_PATH="$WDIR/cache/cuda"' in script
+    assert 'export WARP_CACHE_DIR="$WDIR/cache/warp"' in script
+
+    # probe_ok=False must fail fast during remote pool initialization and clean up
+    orig_wait_ready = IsaacRtxRendererPool._wait_for_workers_ready
+
+    def _unlink_probe_then_wait(self: IsaacRtxRendererPool) -> None:
+        assert self._asset_probe_path is not None
+        self._asset_probe_path.unlink(missing_ok=True)
+        orig_wait_ready(self)
+
+    monkeypatch.setattr(IsaacRtxRendererPool, "_wait_for_workers_ready", _unlink_probe_then_wait)
+    with pytest.raises(RuntimeError, match="failed shared-storage probe"):
+        IsaacRtxRendererPool(
+            phys_gpu_id="0",
+            isaac_python=sys.executable,
+            cache_dir=tmp_path / "remote_cache_probe_fail",
+            workcell_usd=tmp_path / "wc.usda",
+            robot_usd_dir=tmp_path / "robots",
+            render_size=(32, 24),
+            render_workers=1,
+            slots_per_worker=2,
+            aa_mode="dlaa",
+            envs_per_gpu=2,
+            startup_timeout_s=15.0,
+            rpc_timeout_s=15.0,
+            server_script=mock_tcp_script,
+            remote_ssh="dummy@localhost",
+            remote_ssh_port=22,
+            remote_host="127.0.0.1",
+            remote_gpus=("0",),
+            remote_port_base=_find_free_tcp_port_block(span=10),
+            asset_cache_dir=asset_cache_dir,
+        )
 
 
 def test_two_wave_pipeline_bit_exact_parity_empty_wave_and_exception_teardown():
@@ -2463,15 +2532,23 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
         out_path.write_bytes(b"MP4")
         videos_written.append(out_path)
 
+    cleanup_order: list[str] = []
+
     def _fake_dynamo_reset() -> None:
         nonlocal dynamo_resets
         dynamo_resets += 1
+        cleanup_order.append("dynamo_reset")
+
+    def _fake_empty_cache() -> None:
+        cleanup_order.append("empty_cache")
 
     monkeypatch.setattr(client_mod, "IsaacRtxRendererPool", _FakePool)
     monkeypatch.setattr(eval_mod, "_spawn_env_children", _fake_spawn_env_children)
     monkeypatch.setattr(policy_mod, "VlaSimPolicy", _FakePolicy)
     monkeypatch.setattr(eval_mod, "_write_diagnostic_video", _fake_write_video)
     monkeypatch.setattr(torch._dynamo, "reset", _fake_dynamo_reset)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _fake_empty_cache)
 
     job_q: pyqueue.Queue[Any] = pyqueue.Queue()
     result_q: pyqueue.Queue[Any] = pyqueue.Queue()
@@ -2540,6 +2617,11 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
     assert spawn_env_calls == 1
     assert rtx_close_calls == 1
     assert dynamo_resets == 2
+    assert cleanup_order[:4] == ["dynamo_reset", "empty_cache", "dynamo_reset", "empty_cache"]
+    with pytest.raises(ValueError, match="Duplicate GPU IDs"):
+        eval_mod.partition_remote_gpus(["1"], ["0", "00"])
+    with pytest.raises(ValueError, match="Non-integer GPU ID"):
+        eval_mod.partition_remote_gpus(["1"], ["gpu0"])
 
     # Distinct session_cfg and distinct video directories per checkpoint
     ckpt1_cfgs = [cfg for _, cfg in received_session_cfgs[:2]]

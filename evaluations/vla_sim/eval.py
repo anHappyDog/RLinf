@@ -106,11 +106,20 @@ def partition_remote_gpus(
     loc = [str(g).strip() for g in local_gpus if str(g).strip()]
     if not loc:
         raise ValueError("local_gpus must be non-empty")
-    rem = [str(g).strip() for g in remote_gpus if str(g).strip()]
-    if not rem:
+    raw_rem = [str(g).strip() for g in remote_gpus if str(g).strip()]
+    if not raw_rem:
         raise ValueError("--isaac-remote-gpus must be non-empty when remote rendering is enabled")
+    rem: list[str] = []
+    for g in raw_rem:
+        try:
+            gi = int(g)
+        except ValueError as exc:
+            raise ValueError(f"Non-integer GPU ID in --isaac-remote-gpus: {g!r}") from exc
+        if gi < 0:
+            raise ValueError(f"Negative GPU ID in --isaac-remote-gpus: {g!r}")
+        rem.append(str(gi))
     if len(set(rem)) != len(rem):
-        raise ValueError(f"Duplicate GPU IDs in --isaac-remote-gpus: {rem!r}")
+        raise ValueError(f"Duplicate GPU IDs in --isaac-remote-gpus: {raw_rem!r}")
     if len(rem) < len(loc):
         raise ValueError(
             f"--isaac-remote-gpus ({len(rem)} GPUs: {rem}) must provide at least one "
@@ -632,16 +641,23 @@ def _teardown_worker_resources(
             conn.close()
         except Exception:
             pass
-    for p in procs:
-        p.join(timeout=10.0)
-        if p.is_alive():
-            p.terminate()
-            p.join(timeout=5.0)
     if rtx_pool is not None:
         try:
             rtx_pool.close()
         except Exception:
             pass
+    join_deadline = time.monotonic() + 10.0
+    for p in procs:
+        remaining = max(0.05, join_deadline - time.monotonic())
+        p.join(timeout=remaining)
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+    term_deadline = time.monotonic() + 5.0
+    for p in procs:
+        if p.is_alive():
+            remaining = max(0.05, term_deadline - time.monotonic())
+            p.join(timeout=remaining)
     if video_executor is not None:
         for fut in video_futures:
             try:
@@ -1134,13 +1150,13 @@ def _persistent_gpu_worker_main(
                 if policy is not None:
                     del policy
                     policy = None
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
                 if bool(job_model_cfg.get("torch_compile", False)):
                     dynamo = getattr(torch, "_dynamo", None)
                     if dynamo is not None and hasattr(dynamo, "reset"):
                         dynamo.reset()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
     except Exception as exc:
         result_q.put(
             {
@@ -1820,8 +1836,11 @@ def evaluate_single_model(
         for _, p in gpu_procs:
             if p.is_alive():
                 p.terminate()
+        join_deadline = time.monotonic() + 40.0
         for _, p in gpu_procs:
-            p.join(timeout=10.0)
+            if p.is_alive():
+                remaining = max(0.1, join_deadline - time.monotonic())
+                p.join(timeout=remaining)
             if p.is_alive():
                 p.kill()
                 p.join(timeout=5.0)
@@ -1964,8 +1983,11 @@ def evaluate_models_persistent(
         for _, p in gpu_procs:
             if p.is_alive():
                 p.terminate()
+        join_deadline = time.monotonic() + 40.0
         for _, p in gpu_procs:
-            p.join(timeout=10.0)
+            if p.is_alive():
+                remaining = max(0.1, join_deadline - time.monotonic())
+                p.join(timeout=remaining)
             if p.is_alive():
                 p.kill()
                 p.join(timeout=5.0)
@@ -2397,7 +2419,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "generate-panel":
         return _cmd_generate_panel(args)
     if args.subcommand == "run":
-        return _cmd_run(args)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _raise_system_exit)
+        try:
+            return _cmd_run(args)
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     raise ValueError(f"Unknown subcommand: {args.subcommand!r}")
 
 

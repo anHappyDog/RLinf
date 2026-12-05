@@ -224,7 +224,7 @@ def _build_remote_launch_script(
         f"CACHE_ROOT={q(str(cache_dir))}",
         f"ISAAC_PY={q(str(isaac_python))}",
         'mkdir -p "$WDIR/home" "$WDIR/tmp" "$WDIR/cache" "$WDIR/config" "$WDIR/data" '
-        '"$WDIR/omni" "$WDIR/nv" "$WDIR/warp" "$WDIR/xdg-runtime" "$WDIR/kit-portable"',
+        '"$WDIR/xdg-runtime" "$WDIR/kit-portable"',
         'chmod 700 "$WDIR/xdg-runtime"',
         'SEED_ROOT=""',
         'for cand in "$CACHE_ROOT/shader_seed" "$CACHE_ROOT/gpu2"; do',
@@ -259,7 +259,8 @@ def _build_remote_launch_script(
         "    fi",
         "  fi",
         "fi",
-        'mkdir -p "$WDIR/cache" "$WDIR/kit-portable/cache"',
+        'mkdir -p "$WDIR/cache" "$WDIR/cache/omni" "$WDIR/cache/cuda" "$WDIR/cache/warp" '
+        '"$WDIR/kit-portable/cache"',
         'VENV_BIN="$(dirname "$ISAAC_PY")"',
         'VENV_ROOT="$(dirname "$VENV_BIN")"',
         'DEPS=""',
@@ -287,9 +288,9 @@ def _build_remote_launch_script(
         'export XDG_CONFIG_HOME="$WDIR/config"',
         'export XDG_DATA_HOME="$WDIR/data"',
         'export XDG_RUNTIME_DIR="$WDIR/xdg-runtime"',
-        'export OMNI_CACHE_DIR="$WDIR/omni"',
-        'export CUDA_CACHE_PATH="$WDIR/nv"',
-        'export WARP_CACHE_DIR="$WDIR/warp"',
+        'export OMNI_CACHE_DIR="$WDIR/cache/omni"',
+        'export CUDA_CACHE_PATH="$WDIR/cache/cuda"',
+        'export WARP_CACHE_DIR="$WDIR/cache/warp"',
         (
             f'exec "$ISAAC_PY" -u {q(str(server_script))} '
             f"--tcp-host {q(remote_host)} "
@@ -586,6 +587,7 @@ class IsaacRtxRendererPool:
                     "ServerAliveCountMax=3",
                     "-p",
                     str(self.remote_ssh_port),
+                    "--",
                     self.remote_ssh,
                     f"setsid -w bash -c {shlex.quote(remote_script)}",
                 ]
@@ -657,6 +659,12 @@ class IsaacRtxRendererPool:
                 header, _ = recv_message(sock)
                 if header.get("status") != "ok":
                     raise RuntimeError(f"Unexpected ping reply: {header!r}")
+                if header.get("pid") is not None:
+                    worker.remote_pid = int(header["pid"])
+                if header.get("pgid") is not None:
+                    worker.remote_pgid = int(header["pgid"])
+                elif worker.remote_pid is not None:
+                    worker.remote_pgid = worker.remote_pid
                 proto_ver = int(header.get("protocol_version", PROTOCOL_VERSION))
                 if proto_ver != PROTOCOL_VERSION:
                     raise RuntimeError(
@@ -668,12 +676,6 @@ class IsaacRtxRendererPool:
                         f"failed shared-storage probe for {self._asset_probe_path}; "
                         "verify asset_cache_dir is mounted and readable on the remote host."
                     )
-                if header.get("pid") is not None:
-                    worker.remote_pid = int(header["pid"])
-                if header.get("pgid") is not None:
-                    worker.remote_pgid = int(header["pgid"])
-                elif worker.remote_pid is not None:
-                    worker.remote_pgid = worker.remote_pid
                 sock.settimeout(self.rpc_timeout_s)
                 worker.sock = sock
                 return
@@ -798,6 +800,7 @@ class IsaacRtxRendererPool:
             "ConnectTimeout=10",
             "-p",
             str(self.remote_ssh_port),
+            "--",
             self.remote_ssh,
             signal_cmd,
         ]
@@ -832,6 +835,11 @@ class IsaacRtxRendererPool:
                             send_message(sock, {"op": "shutdown"})
                             recv_message(sock)
                         except Exception:
+                            pass
+                    else:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
                             pass
                     try:
                         sock.close()
