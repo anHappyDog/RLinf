@@ -589,7 +589,7 @@ def _create_rtx_pool(
     remote_gpus = tuple(
         str(g).strip() for g in (cfg.get("isaac_remote_gpus") or ()) if str(g).strip()
     )
-    raw_render_workers = int(cfg.get("isaac_render_workers", 2))
+    raw_render_workers = int(cfg.get("isaac_render_workers", 1))
     if remote_gpus:
         render_workers = max(1, raw_render_workers)
         total_workers = len(remote_gpus) * render_workers
@@ -1475,7 +1475,7 @@ def _resolve_run_settings(
     isaac_cache_dir = str(getattr(args, "isaac_cache_dir", "") or "")
     isaac_workcell_usd = str(getattr(args, "isaac_workcell_usd", "") or "")
     isaac_robot_usd_dir = str(getattr(args, "isaac_robot_usd_dir", "") or "")
-    isaac_render_workers = int(getattr(args, "isaac_render_workers", 2))
+    isaac_render_workers = int(getattr(args, "isaac_render_workers", 1))
     isaac_slots_per_worker = int(getattr(args, "isaac_slots_per_worker", 0))
     isaac_aa_mode = str(getattr(args, "isaac_aa_mode", "auto") or "auto")
     isaac_render_size = _resolve_isaac_render_size(
@@ -2322,8 +2322,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--isaac-render-workers",
         type=int,
-        default=2,
-        help="Number of parallel Isaac Sim RTX renderer subprocesses per GPU.",
+        default=1,
+        help="Number of parallel Isaac Sim RTX renderer subprocesses per GPU (default 1 avoids same-GPU Kit/Vulkan contention).",
     )
     p_run.add_argument(
         "--isaac-slots-per-worker",

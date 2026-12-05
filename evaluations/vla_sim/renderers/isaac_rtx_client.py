@@ -338,7 +338,7 @@ class IsaacRtxRendererPool:
         workcell_usd: str | Path,
         robot_usd_dir: str | Path,
         envs_per_gpu: int = 8,
-        render_workers: int = 2,
+        render_workers: int = 1,
         slots_per_worker: int = 0,
         render_size: tuple[int, int] = (624, 352),
         aa_mode: str = "auto",
@@ -440,11 +440,11 @@ class IsaacRtxRendererPool:
 
         aa_norm = str(aa_mode).lower()
         if aa_norm == "auto":
-            self.aa_mode = (
-                "dlaa"
-                if (self.render_workers * self.slots_per_worker >= self.envs_per_gpu)
-                else "fxaa"
-            )
+            # Default to FXAA (zero temporal history) rather than DLAA: Isaac Sim 4.5
+            # DLAA maintains a multi-frame temporal ring across multi-camera Hydra slots
+            # that causes 1-chunk stale/ghosted frames at n_renders=3, whereas FXAA is
+            # single-frame fresh and faster.
+            self.aa_mode = "fxaa"
         elif aa_norm in ("dlaa", "fxaa", "none"):
             self.aa_mode = aa_norm
         else:

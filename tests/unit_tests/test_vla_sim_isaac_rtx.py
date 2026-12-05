@@ -727,6 +727,37 @@ def test_report_aggregation_new_metrics_and_cli_flags():
     assert args.isaac_aa_mode == "fxaa"
     assert args.torch_compile is True
 
+    # Verify zero-lag safe defaults when RTX flags are omitted
+    default_args = parser.parse_args(
+        [
+            "run",
+            "--model",
+            "/tmp/fake_ckpt",
+            "--panel",
+            "/tmp/fake_panel.json",
+            "--output",
+            "/tmp/out.json",
+            "--renderer",
+            "isaac_rtx",
+        ]
+    )
+    assert default_args.isaac_render_workers == 1
+    assert default_args.isaac_aa_mode == "auto"
+
+    from evaluations.vla_sim.renderers.isaac_rtx_client import IsaacRtxRendererPool
+    from evaluations.vla_sim.renderers.isaac_rtx_server import _compute_render_ticks
+
+    pool_sig = inspect.signature(IsaacRtxRendererPool.__init__)
+    assert pool_sig.parameters["render_workers"].default == 1
+    assert pool_sig.parameters["aa_mode"].default == "auto"
+    assert _compute_render_ticks("fxaa") == 3
+    assert _compute_render_ticks("fxaa", any_scene_switched=True) == 3
+    assert _compute_render_ticks("fxaa", lazy_cam_created=True) == 4
+    assert _compute_render_ticks("none") == 3
+    assert _compute_render_ticks("dlaa") == 5
+    assert _compute_render_ticks("dlaa", any_scene_switched=True) == 6
+    assert _compute_render_ticks("dlaa", lazy_cam_created=True) == 6
+
     # Verify build_eval_report aggregates approach_5cm_rate and failure_bucket_breakdown safely
     cases = [
         {
@@ -916,7 +947,7 @@ def test_isaac_rtx_renderer_pool_parallel_fanout_order_error_and_shutdown(tmp_pa
         server_script=mock_script,
     )
     try:
-        assert pool.aa_mode == "dlaa"
+        assert pool.aa_mode == "fxaa"
         assert (cache_dir / "gpu0" / "w0").is_dir()
         assert (cache_dir / "gpu0" / "w1").is_dir()
 

@@ -179,6 +179,19 @@ class _WorkcellSlot:
     geom_prims: dict[int, Any] = field(default_factory=dict)
 
 
+def _compute_render_ticks(
+    aa_mode: str,
+    *,
+    any_scene_switched: bool = False,
+    lazy_cam_created: bool = False,
+) -> int:
+    """Return synchronous ``world.render()`` tick count needed for zero-lag readback."""
+    mode = str(aa_mode).lower()
+    if mode == "dlaa":
+        return 6 if (any_scene_switched or lazy_cam_created) else 5
+    return 4 if lazy_cam_created else 3
+
+
 class MultiSlotIsaacRtxRenderer:
     """Multi-slot Isaac Sim 4.5 RTX renderer hosting ``S`` spatially separated workcells."""
 
@@ -189,7 +202,7 @@ class MultiSlotIsaacRtxRenderer:
         robot_usd_dir: Path,
         render_size: tuple[int, int] = (624, 352),
         slots_per_worker: int = 4,
-        aa_mode: str = "dlaa",
+        aa_mode: str = "fxaa",
         warmup_frames: int = 4,
     ) -> None:
         import carb
@@ -653,11 +666,15 @@ class MultiSlotIsaacRtxRenderer:
                 slot.robot.set_joint_velocities(zeros, joint_indices=indices)
 
             # Isaac Sim 4.5 Camera/Replicator rgb annotator has a 3-tick pipeline depth
-            # (USD write -> Hydra sync -> RTX render -> annotator readback): 1 or 2 ticks
-            # return 1-2 call stale frames, whereas 3 ticks synchronously flushes the exact
-            # current pose/scene (MAD < 1.0 RGB level) in ~21 ms; add 1 extra tick on DLAA
-            # scene switch or lazy camera creation to clear temporal AA history.
-            n_renders = 4 if ((self.aa_mode == "dlaa" and any_scene_switched) or lazy_cam_created) else 3
+            # (USD write -> Hydra sync -> RTX render -> annotator readback). With FXAA/none
+            # (no temporal ring), 3 ticks synchronously flushes the exact current pose/scene
+            # (4 ticks on lazy camera creation). Explicit DLAA keeps a multi-frame temporal
+            # history across multi-camera slots and requires extra ticks to flush ghosting.
+            n_renders = _compute_render_ticks(
+                self.aa_mode,
+                any_scene_switched=any_scene_switched,
+                lazy_cam_created=lazy_cam_created,
+            )
             for _ in range(n_renders):
                 self.world.render()
 
@@ -898,7 +915,7 @@ def _parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--render-width", type=int, default=624)
     parser.add_argument("--render-height", type=int, default=352)
     parser.add_argument("--slots-per-worker", type=int, default=4)
-    parser.add_argument("--aa-mode", choices=("dlaa", "fxaa", "none"), default="dlaa")
+    parser.add_argument("--aa-mode", choices=("dlaa", "fxaa", "none"), default="fxaa")
     parser.add_argument("--portable-root", type=str, default="")
     return parser.parse_known_args()
 
