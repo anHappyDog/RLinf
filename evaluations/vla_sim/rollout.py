@@ -657,6 +657,7 @@ class EpisodeSession:
         scene_id: str | None = None,
         capture_real_for_video: bool | None = None,
         rtx_camera_slots: tuple[str, ...] | None = None,
+        rtx_render_size: tuple[int, int] | None = None,
     ) -> None:
         if not (1 <= int(exec_chunk) <= int(action_horizon)):
             raise ValueError(
@@ -699,6 +700,15 @@ class EpisodeSession:
             self.rtx_camera_slots: tuple[str, ...] | None = rtx_tuple
         else:
             self.rtx_camera_slots = None
+        if rtx_render_size is not None:
+            rw, rh = int(rtx_render_size[0]), int(rtx_render_size[1])
+            if rw <= 0 or rh <= 0:
+                raise ValueError(
+                    f"Expected positive rtx_render_size=(width, height), got {rtx_render_size!r}"
+                )
+            self.rtx_render_size: tuple[int, int] | None = (rw, rh)
+        else:
+            self.rtx_render_size = None
         self._sent_scene_manifest = False
 
         # Must be constructed AFTER apply_initial_state has already settled the world.
@@ -789,12 +799,13 @@ class EpisodeSession:
                 )
                 self._sent_scene_manifest = True
 
+            effective_rtx_size = self.rtx_render_size or self.cfg.embodiment.render_size
             frame_state = extract_frame_pose_state(
                 self.world,
                 self.scene,
                 self.emb,
                 scene_id=self.scene_id,
-                render_size=self.cfg.embodiment.render_size,
+                render_size=effective_rtx_size,
                 cams=self.cams,
                 skip_camera_slots=tuple(skip_slots),
             )

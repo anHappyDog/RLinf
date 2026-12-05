@@ -12,11 +12,12 @@ import inspect
 import json
 import multiprocessing as mp
 import os
+import signal
 import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Queue
@@ -58,6 +59,74 @@ def parse_gpu_list(raw: str) -> list[str]:
     return gpus
 
 
+def _raise_system_exit(signum: int, _frame: Any) -> None:
+    """Convert SIGTERM into SystemExit so worker finally blocks always execute."""
+    raise SystemExit(128 + int(signum))
+
+
+def _resolve_isaac_render_size(width: int, height: int) -> tuple[int, int] | None:
+    """Validate and resolve optional custom RTX render resolution (both 0 or both > 0)."""
+    w, h = int(width), int(height)
+    if w < 0 or h < 0:
+        raise ValueError(
+            f"--isaac-render-width and --isaac-render-height must be >= 0, got ({w}, {h})"
+        )
+    if (w == 0) != (h == 0):
+        raise ValueError(
+            "--isaac-render-width and --isaac-render-height must both be 0 or both be > 0, "
+            f"got ({w}, {h})"
+        )
+    return (w, h) if w > 0 else None
+
+
+def _resolve_pipeline_waves(
+    pipeline_waves: int,
+    *,
+    renderer: str,
+    n_envs: int,
+) -> int:
+    """Resolve effective rollout pipeline wave count (1 or 2) from CLI knob and env count."""
+    waves = int(pipeline_waves)
+    if waves not in (0, 1, 2):
+        raise ValueError(f"Invalid --pipeline-waves {waves!r}; expected 0, 1, or 2")
+    if waves == 0:
+        resolved = 2 if (renderer == "isaac_rtx" and int(n_envs) >= 4) else 1
+    else:
+        resolved = waves
+    if int(n_envs) < 2:
+        resolved = 1
+    return resolved
+
+
+def partition_remote_gpus(
+    local_gpus: list[str] | tuple[str, ...],
+    remote_gpus: list[str] | tuple[str, ...],
+) -> list[tuple[str, ...]]:
+    """Partition remote GPUs into strictly disjoint contiguous slices across local GPUs."""
+    loc = [str(g).strip() for g in local_gpus if str(g).strip()]
+    if not loc:
+        raise ValueError("local_gpus must be non-empty")
+    rem = [str(g).strip() for g in remote_gpus if str(g).strip()]
+    if not rem:
+        raise ValueError("--isaac-remote-gpus must be non-empty when remote rendering is enabled")
+    if len(set(rem)) != len(rem):
+        raise ValueError(f"Duplicate GPU IDs in --isaac-remote-gpus: {rem!r}")
+    if len(rem) < len(loc):
+        raise ValueError(
+            f"--isaac-remote-gpus ({len(rem)} GPUs: {rem}) must provide at least one "
+            f"remote GPU per local GPU ({len(loc)} local GPUs: {loc})"
+        )
+    n_loc = len(loc)
+    base, extra = divmod(len(rem), n_loc)
+    slices: list[tuple[str, ...]] = []
+    offset = 0
+    for idx in range(n_loc):
+        size = base + (1 if idx >= n_loc - extra else 0)
+        slices.append(tuple(rem[offset : offset + size]))
+        offset += size
+    return slices
+
+
 def _git_repo_provenance(repo_dir: Path | None) -> dict[str, Any]:
     if repo_dir is None or not repo_dir.exists():
         return {"sha": None, "dirty": None}
@@ -94,6 +163,25 @@ def collect_git_provenance() -> dict[str, dict[str, Any]]:
     }
 
 
+def _resize_rgb_to_height(img: np.ndarray, target_h: int) -> np.ndarray:
+    """Proportionally resize an HxWx3 uint8 RGB frame to ``target_h`` pixels tall."""
+    cur_h, cur_w = int(img.shape[0]), int(img.shape[1])
+    if cur_h == int(target_h):
+        return img
+    new_w = max(1, int(round(cur_w * (float(target_h) / float(cur_h)))))
+    try:
+        from PIL import Image
+
+        return np.asarray(
+            Image.fromarray(img).resize((new_w, int(target_h)), Image.BILINEAR),
+            dtype=np.uint8,
+        )
+    except Exception:
+        import cv2
+
+        return cv2.resize(img, (new_w, int(target_h)), interpolation=cv2.INTER_LINEAR)
+
+
 def _write_diagnostic_video(frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4) -> None:
     if not frames:
         return
@@ -103,6 +191,9 @@ def _write_diagnostic_video(frames: list[dict[str, np.ndarray]], out_path: Path,
     for frame_dict in frames:
         imgs = [frame_dict[s] for s in slot_order if s in frame_dict]
         if imgs:
+            max_h = max(int(im.shape[0]) for im in imgs)
+            if any(int(im.shape[0]) != max_h for im in imgs):
+                imgs = [_resize_rgb_to_height(im, max_h) for im in imgs]
             stitched.append(np.concatenate(imgs, axis=1))
     if not stitched:
         return
@@ -259,9 +350,6 @@ def _env_child_main(
     from evaluations.vla_sim.rollout import EpisodeSession
 
     asset_overrides = worker_cfg.get("asset_overrides")
-    save_video_dir = (
-        Path(worker_cfg["video_dir"]) if worker_cfg.get("video_dir") else None
-    )
     isaac_asset_cache_dir = worker_cfg.get("isaac_asset_cache_dir")
 
     try:
@@ -274,6 +362,21 @@ def _env_child_main(
 
             case = msg["case"]
             eval_seed = int(msg["eval_seed"])
+            session_cfg = msg.get("session_cfg")
+            eff_cfg = (
+                {**worker_cfg, **session_cfg}
+                if isinstance(session_cfg, dict) and session_cfg
+                else worker_cfg
+            )
+            case_video_dir = (
+                Path(eff_cfg["video_dir"]) if eff_cfg.get("video_dir") else None
+            )
+            raw_rtx_size = eff_cfg.get("isaac_render_size")
+            rtx_render_size = (
+                (int(raw_rtx_size[0]), int(raw_rtx_size[1]))
+                if raw_rtx_size is not None
+                else None
+            )
             try:
                 with reconstruct_case_world(
                     case,
@@ -282,7 +385,7 @@ def _env_child_main(
                     verify=True,
                 ) as ctx:
                     rtx_camera_slots = (
-                        _resolve_rtx_camera_slots(isaac_rtx_cameras, int(worker_cfg["cams"]))
+                        _resolve_rtx_camera_slots(isaac_rtx_cameras, int(eff_cfg["cams"]))
                         if use_isaac_rtx
                         else None
                     )
@@ -292,22 +395,23 @@ def _env_child_main(
                         layout=ctx["layout"],
                         task=ctx["task"],
                         cfg=ctx["cfg"],
-                        action_representation=worker_cfg["action_representation"],
-                        action_horizon=int(worker_cfg["action_horizon"]),
-                        action_dim=int(worker_cfg["action_dim"]),
+                        action_representation=eff_cfg["action_representation"],
+                        action_horizon=int(eff_cfg["action_horizon"]),
+                        action_dim=int(eff_cfg["action_dim"]),
                         max_steps=int(case["max_steps"]),
-                        exec_chunk=int(worker_cfg["exec_chunk"]),
-                        controller=worker_cfg["controller"],
-                        max_joint_delta_rad=float(worker_cfg["max_joint_delta_rad"]),
-                        cams=int(worker_cfg["cams"]),
-                        blackout_external=bool(worker_cfg["blackout_external"]),
-                        blackout_wrist=bool(worker_cfg["blackout_wrist"]),
-                        save_video=bool(worker_cfg["save_video"]) and not use_isaac_rtx,
+                        exec_chunk=int(eff_cfg["exec_chunk"]),
+                        controller=eff_cfg["controller"],
+                        max_joint_delta_rad=float(eff_cfg["max_joint_delta_rad"]),
+                        cams=int(eff_cfg["cams"]),
+                        blackout_external=bool(eff_cfg["blackout_external"]),
+                        blackout_wrist=bool(eff_cfg["blackout_wrist"]),
+                        save_video=bool(eff_cfg["save_video"]) and not use_isaac_rtx,
                         render_observations=not use_isaac_rtx,
                         asset_cache_dir=isaac_asset_cache_dir if use_isaac_rtx else None,
                         scene_id=f"{case['case_id']}__{eval_seed}",
-                        capture_real_for_video=bool(worker_cfg["save_video"]),
+                        capture_real_for_video=bool(eff_cfg["save_video"]),
                         rtx_camera_slots=rtx_camera_slots,
+                        rtx_render_size=rtx_render_size if use_isaac_rtx else None,
                     )
                     obs = session.get_observation()
                     gen = 0
@@ -322,10 +426,10 @@ def _env_child_main(
                         gen += 1
                         if done:
                             assert res is not None
-                            if not use_isaac_rtx and save_video_dir is not None and res.video_frames:
+                            if not use_isaac_rtx and case_video_dir is not None and res.video_frames:
                                 _write_diagnostic_video(
                                     res.video_frames,
-                                    save_video_dir / f"{case['case_id']}.mp4",
+                                    case_video_dir / f"{case['case_id']}.mp4",
                                 )
                             case_record = {
                                 "case_id": case["case_id"],
@@ -366,18 +470,16 @@ def _env_child_main(
         conn.close()
 
 
-def _gpu_worker_main(
-    result_q: Any,
+def _configure_gpu_worker_env(
     phys_gpu_id: str,
-    model_cfg: dict[str, Any],
-    cases: list[dict[str, Any]],
-) -> None:
-    """Dedicated GPU worker: loads model -> applies @merge -> spawns env children -> runs batched loop."""
-    renderer = str(model_cfg.get("renderer", "mujoco"))
+    cfg: dict[str, Any],
+) -> tuple[str, bool, str, bool, str]:
+    """Configure CUDA, cache directories, and EGL environment variables for a GPU worker."""
+    renderer = str(cfg.get("renderer", "mujoco"))
     use_isaac_rtx = renderer == "isaac_rtx"
-    isaac_rtx_cameras = str(model_cfg.get("isaac_rtx_cameras", "all") or "all")
+    isaac_rtx_cameras = str(cfg.get("isaac_rtx_cameras", "all") or "all")
     needs_mujoco_egl = (not use_isaac_rtx) or (isaac_rtx_cameras != "all")
-    isaac_cache_dir = str(model_cfg.get("isaac_cache_dir") or "")
+    isaac_cache_dir = str(cfg.get("isaac_cache_dir") or "")
 
     os.environ["CUDA_VISIBLE_DEVICES"] = str(phys_gpu_id)
     if isaac_cache_dir:
@@ -405,11 +507,370 @@ def _gpu_worker_main(
         ):
             os.environ.pop(env_key, None)
 
-    import torch
+    return renderer, use_isaac_rtx, isaac_rtx_cameras, needs_mujoco_egl, isaac_cache_dir
 
+
+def _load_worker_policy(model_cfg: dict[str, Any]) -> Any:
+    """Load one ``VlaSimPolicy`` on ``cuda:0`` for the worker's pinned physical GPU."""
     from evaluations.vla_sim.policy import VlaSimPolicy
 
-    policy: VlaSimPolicy | None = None
+    flow_time_wrist_route_mode = str(
+        model_cfg.get("flow_time_wrist_route", "none") or "none"
+    )
+    flow_time_wrist_tau = float(model_cfg.get("flow_time_wrist_tau", 0.6303))
+    policy_kwargs: dict[str, Any] = {
+        "device": "cuda:0",
+        "exec_chunk": int(model_cfg["exec_chunk"]),
+        "num_steps": int(model_cfg["num_steps"]),
+        "attention_backend": str(model_cfg["attention_backend"]),
+        "merge_mode": model_cfg["merge_mode"],
+        "base_ckpt": model_cfg["base_ckpt"],
+        "ref_assets_path": model_cfg["ref_assets_path"],
+        "torch_compile": bool(model_cfg.get("torch_compile", False)),
+    }
+    if (
+        flow_time_wrist_route_mode != "none"
+        or "flow_time_wrist_route" in inspect.signature(VlaSimPolicy.__init__).parameters
+    ):
+        policy_kwargs["flow_time_wrist_route"] = (
+            flow_time_wrist_route_mode,
+            flow_time_wrist_tau,
+        )
+    return VlaSimPolicy(model_cfg["model_path"], **policy_kwargs)
+
+
+def _spawn_env_children(
+    phys_gpu_id: str,
+    n_envs: int,
+    worker_cfg: dict[str, Any],
+    *,
+    needs_mujoco_egl: bool,
+) -> tuple[list[Any], list[Any]]:
+    """Spawn ``n_envs`` isolated simulator subprocesses and return ``(procs, conns)``."""
+    procs: list[Any] = []
+    conns: list[Any] = []
+    ctx = mp.get_context("spawn")
+    for _ in range(int(n_envs)):
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        if needs_mujoco_egl:
+            os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
+            os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
+        p = ctx.Process(
+            target=_env_child_main,
+            args=(child_conn, phys_gpu_id, worker_cfg),
+        )
+        p.start()
+        child_conn.close()
+        procs.append(p)
+        conns.append(parent_conn)
+    return procs, conns
+
+
+def _create_rtx_pool(
+    phys_gpu_id: str,
+    cfg: dict[str, Any],
+    *,
+    n_envs: int,
+    default_render_size: tuple[int, int],
+    isaac_asset_cache_dir: str | None,
+) -> Any:
+    """Instantiate an ``IsaacRtxRendererPool`` for local UDS or remote TCP rendering."""
+    from evaluations.vla_sim.renderers.isaac_rtx_client import IsaacRtxRendererPool
+
+    remote_gpus = tuple(
+        str(g).strip() for g in (cfg.get("isaac_remote_gpus") or ()) if str(g).strip()
+    )
+    raw_render_workers = int(cfg.get("isaac_render_workers", 2))
+    if remote_gpus:
+        render_workers = max(1, raw_render_workers)
+        total_workers = len(remote_gpus) * render_workers
+    else:
+        render_workers = max(1, min(raw_render_workers, int(n_envs)))
+        total_workers = render_workers
+
+    raw_slots = int(cfg.get("isaac_slots_per_worker", 0))
+    slots_per_worker = (
+        max(1, (int(n_envs) + total_workers - 1) // total_workers)
+        if raw_slots <= 0
+        else raw_slots
+    )
+    return IsaacRtxRendererPool(
+        phys_gpu_id=phys_gpu_id,
+        isaac_python=str(cfg["isaac_python"]),
+        cache_dir=str(cfg.get("isaac_cache_dir") or ""),
+        workcell_usd=str(cfg["isaac_workcell_usd"]),
+        robot_usd_dir=str(cfg["isaac_robot_usd_dir"]),
+        render_size=default_render_size,
+        render_workers=render_workers,
+        slots_per_worker=slots_per_worker,
+        aa_mode=str(cfg.get("isaac_aa_mode", "auto")),
+        envs_per_gpu=int(n_envs),
+        remote_ssh=str(cfg.get("isaac_remote_ssh", "") or ""),
+        remote_ssh_port=int(cfg.get("isaac_remote_ssh_port", 22)),
+        remote_host=str(cfg.get("isaac_remote_host", "") or ""),
+        remote_gpus=remote_gpus,
+        remote_port_base=int(cfg.get("isaac_remote_port_base", 29200)),
+        asset_cache_dir=isaac_asset_cache_dir,
+    )
+
+
+def _teardown_worker_resources(
+    *,
+    conns: list[Any],
+    procs: list[Any],
+    rtx_pool: Any,
+    video_executor: ThreadPoolExecutor | None,
+    video_futures: list[Any],
+) -> None:
+    """Cleanly shut down env children, RTX renderer pool, and video writer executor."""
+    for conn in conns:
+        try:
+            conn.send({"cmd": "shutdown"})
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+    for p in procs:
+        p.join(timeout=10.0)
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5.0)
+    if rtx_pool is not None:
+        try:
+            rtx_pool.close()
+        except Exception:
+            pass
+    if video_executor is not None:
+        for fut in video_futures:
+            try:
+                fut.result()
+            except Exception:
+                pass
+        video_executor.shutdown(wait=True)
+
+
+def _run_worker_cases(
+    *,
+    cases: list[dict[str, Any]],
+    policy: Any,
+    conns: list[Any],
+    phys_gpu_id: str,
+    model_cfg: dict[str, Any],
+    rtx_pool: Any,
+    default_render_size: tuple[int, int],
+    video_dir_path: Path | None,
+    video_executor: ThreadPoolExecutor | None,
+    video_futures: list[Any],
+    slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]],
+    session_cfg: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Run all ``cases`` through warm env children with optional 2-wave async RTX/policy overlap."""
+    if not cases:
+        return []
+
+    renderer = str(model_cfg.get("renderer", "mujoco"))
+    use_isaac_rtx = renderer == "isaac_rtx"
+    save_video = bool(model_cfg.get("save_video", False))
+    cams = int(model_cfg["cams"])
+    blackout_external = bool(model_cfg["blackout_external"])
+    blackout_wrist = bool(model_cfg["blackout_wrist"])
+    eval_seed = int(model_cfg["eval_seed"])
+
+    # Longest-horizon-first local queue for balanced batched inference.
+    pending = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
+    n_slots = min(len(conns), len(pending))
+    effective_waves = _resolve_pipeline_waves(
+        int(model_cfg.get("pipeline_waves", 0)),
+        renderer=renderer,
+        n_envs=n_slots,
+    )
+    if effective_waves == 2:
+        half = n_slots // 2
+        wave_slots: list[list[int]] = [list(range(0, half)), list(range(half, n_slots))]
+    else:
+        wave_slots = [list(range(n_slots))]
+
+    wave_active: list[set[int]] = [set() for _ in wave_slots]
+    next_idx = 0
+    completed: list[dict[str, Any]] = []
+
+    def _dispatch(slot: int, wave_idx: int) -> None:
+        nonlocal next_idx
+        if next_idx < len(pending):
+            case = pending[next_idx]
+            next_idx += 1
+            start_msg: dict[str, Any] = {
+                "cmd": "start_case",
+                "case": case,
+                "eval_seed": eval_seed,
+            }
+            if session_cfg is not None:
+                start_msg["session_cfg"] = session_cfg
+            conns[slot].send(start_msg)
+            wave_active[wave_idx].add(slot)
+
+    def _collect_and_render_wave(
+        wave_idx: int,
+    ) -> tuple[list[int], list[dict[str, Any]], list[str], list[int]]:
+        obs_slots: list[int] = []
+        obs_list: list[dict[str, Any]] = []
+        case_ids: list[str] = []
+        generations: list[int] = []
+
+        for slot in sorted(wave_active[wave_idx]):
+            reply = conns[slot].recv()
+            status = reply.get("status")
+            if status == "obs":
+                obs_slots.append(slot)
+                obs_list.append(reply["obs"])
+                case_ids.append(str(reply["case_id"]))
+                generations.append(int(reply["gen"]))
+            elif status == "done":
+                if use_isaac_rtx and save_video:
+                    _pop_and_submit_slot_video(
+                        slot,
+                        slot_video_frames,
+                        video_dir=video_dir_path,
+                        video_executor=video_executor,
+                        video_futures=video_futures,
+                    )
+                completed.append(reply["result"])
+                wave_active[wave_idx].remove(slot)
+                _dispatch(slot, wave_idx)
+            elif status == "error":
+                raise RuntimeError(
+                    f"Env worker on GPU {phys_gpu_id} failed on case {reply.get('case_id')}: {reply.get('error')}"
+                )
+            else:
+                raise RuntimeError(f"Unexpected env reply status: {status!r}")
+
+        if obs_slots and use_isaac_rtx:
+            assert rtx_pool is not None
+            requests: list[dict[str, Any]] = []
+            batch_render_size = default_render_size
+            for slot, obs in zip(obs_slots, obs_list, strict=True):
+                rs = obs.pop("render_state")
+                fs = rs["frame_state"]
+                if "render_size" in fs:
+                    batch_render_size = (
+                        int(fs["render_size"][0]),
+                        int(fs["render_size"][1]),
+                    )
+                else:
+                    cams_meta = fs.get("cameras") or {}
+                    if cams_meta:
+                        first_cam = next(iter(cams_meta.values()))
+                        if "width" in first_cam and "height" in first_cam:
+                            batch_render_size = (
+                                int(first_cam["width"]),
+                                int(first_cam["height"]),
+                            )
+                req = dict(fs)
+                req["slot_idx"] = slot
+                req["slot_id"] = slot
+                manifest = rs.get("scene_manifest")
+                if manifest is not None:
+                    req["scene_manifest"] = manifest
+                requests.append(req)
+            rendered_batch = rtx_pool.render_batch(requests)
+            _apply_rtx_rendered_batch(
+                obs_slots,
+                obs_list,
+                case_ids,
+                rendered_batch,
+                cams=cams,
+                render_size=batch_render_size,
+                blackout_external=blackout_external,
+                blackout_wrist=blackout_wrist,
+                save_video=save_video,
+                slot_video_frames=slot_video_frames,
+            )
+
+        return obs_slots, obs_list, case_ids, generations
+
+    for w_idx, slots in enumerate(wave_slots):
+        for slot in slots:
+            _dispatch(slot, w_idx)
+
+    if effective_waves == 1:
+        while wave_active[0]:
+            obs_slots, obs_list, case_ids, generations = _collect_and_render_wave(0)
+            if obs_slots:
+                chunks = policy.predict_batch(
+                    obs_list, case_ids, generations, eval_seed=eval_seed
+                )
+                for idx, slot in enumerate(obs_slots):
+                    conns[slot].send({"cmd": "step_chunk", "action_chunk": chunks[idx]})
+        return completed
+
+    pipeline_executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        pending_fut: tuple[int, Future[Any]] | None = None
+        if wave_active[0]:
+            pending_fut = (0, pipeline_executor.submit(_collect_and_render_wave, 0))
+        elif wave_active[1]:
+            pending_fut = (1, pipeline_executor.submit(_collect_and_render_wave, 1))
+
+        while pending_fut is not None:
+            w, fut = pending_fut
+            pending_fut = None
+            obs_slots, obs_list, case_ids, generations = fut.result()
+            other = 1 - w
+
+            if obs_slots:
+                if wave_active[other]:
+                    pending_fut = (
+                        other,
+                        pipeline_executor.submit(_collect_and_render_wave, other),
+                    )
+                chunks = policy.predict_batch(
+                    obs_list, case_ids, generations, eval_seed=eval_seed
+                )
+                for idx, slot in enumerate(obs_slots):
+                    conns[slot].send({"cmd": "step_chunk", "action_chunk": chunks[idx]})
+                if pending_fut is None and wave_active[w]:
+                    pending_fut = (
+                        w,
+                        pipeline_executor.submit(_collect_and_render_wave, w),
+                    )
+            else:
+                if wave_active[other]:
+                    pending_fut = (
+                        other,
+                        pipeline_executor.submit(_collect_and_render_wave, other),
+                    )
+                elif wave_active[w]:
+                    pending_fut = (
+                        w,
+                        pipeline_executor.submit(_collect_and_render_wave, w),
+                    )
+    finally:
+        pipeline_executor.shutdown(wait=True)
+
+    return completed
+
+
+def _gpu_worker_main(
+    result_q: Any,
+    phys_gpu_id: str,
+    model_cfg: dict[str, Any],
+    cases: list[dict[str, Any]],
+) -> None:
+    """Dedicated GPU worker: loads model -> applies @merge -> spawns env children -> runs batched loop."""
+    signal.signal(signal.SIGTERM, _raise_system_exit)
+    (
+        renderer,
+        use_isaac_rtx,
+        isaac_rtx_cameras,
+        needs_mujoco_egl,
+        isaac_cache_dir,
+    ) = _configure_gpu_worker_env(phys_gpu_id, model_cfg)
+
+    import torch
+
+    policy: Any = None
     rtx_pool: Any = None
     video_executor: ThreadPoolExecutor | None = None
     video_futures: list[Any] = []
@@ -417,32 +878,7 @@ def _gpu_worker_main(
     conns: list[Any] = []
     try:
         # 1. Load model to GPU and perform CPU base load + in-place @merge BEFORE spawning env children.
-        flow_time_wrist_route_mode = str(
-            model_cfg.get("flow_time_wrist_route", "none") or "none"
-        )
-        flow_time_wrist_tau = float(model_cfg.get("flow_time_wrist_tau", 0.6303))
-        policy_kwargs: dict[str, Any] = {
-            "device": "cuda:0",
-            "exec_chunk": int(model_cfg["exec_chunk"]),
-            "num_steps": int(model_cfg["num_steps"]),
-            "attention_backend": str(model_cfg["attention_backend"]),
-            "merge_mode": model_cfg["merge_mode"],
-            "base_ckpt": model_cfg["base_ckpt"],
-            "ref_assets_path": model_cfg["ref_assets_path"],
-            "torch_compile": bool(model_cfg.get("torch_compile", False)),
-        }
-        if (
-            flow_time_wrist_route_mode != "none"
-            or "flow_time_wrist_route" in inspect.signature(VlaSimPolicy.__init__).parameters
-        ):
-            policy_kwargs["flow_time_wrist_route"] = (
-                flow_time_wrist_route_mode,
-                flow_time_wrist_tau,
-            )
-        policy = VlaSimPolicy(
-            model_cfg["model_path"],
-            **policy_kwargs,
-        )
+        policy = _load_worker_policy(model_cfg)
         policy_meta = policy.metadata
 
         if not cases:
@@ -462,6 +898,12 @@ def _gpu_worker_main(
             if use_isaac_rtx and isaac_cache_dir
             else None
         )
+        raw_rtx_size = model_cfg.get("isaac_render_size")
+        default_render_size = (
+            (int(raw_rtx_size[0]), int(raw_rtx_size[1]))
+            if raw_rtx_size is not None
+            else (624, 352)
+        )
         worker_cfg = {
             "renderer": renderer,
             "isaac_rtx_cameras": isaac_rtx_cameras,
@@ -478,154 +920,42 @@ def _gpu_worker_main(
             "video_dir": model_cfg.get("video_dir"),
             "asset_overrides": model_cfg.get("asset_overrides"),
             "isaac_asset_cache_dir": isaac_asset_cache_dir,
+            "isaac_render_size": raw_rtx_size,
         }
-        ctx = mp.get_context("spawn")
-        for _ in range(n_envs):
-            parent_conn, child_conn = ctx.Pipe(duplex=True)
-            if needs_mujoco_egl:
-                os.environ["EGL_DEVICE_ID"] = str(phys_gpu_id)
-                os.environ["MUJOCO_EGL_DEVICE_ID"] = str(phys_gpu_id)
-            p = ctx.Process(
-                target=_env_child_main,
-                args=(child_conn, phys_gpu_id, worker_cfg),
-            )
-            p.start()
-            child_conn.close()
-            procs.append(p)
-            conns.append(parent_conn)
+        procs, conns = _spawn_env_children(
+            phys_gpu_id, n_envs, worker_cfg, needs_mujoco_egl=needs_mujoco_egl
+        )
 
-        default_render_size = (624, 352)
         save_video = bool(model_cfg["save_video"])
         video_dir_path = (
             Path(model_cfg["video_dir"]) if model_cfg.get("video_dir") else None
         )
         slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
         if use_isaac_rtx:
-            from evaluations.vla_sim.renderers.isaac_rtx_client import IsaacRtxRendererPool
-
-            render_workers = max(
-                1, min(int(model_cfg.get("isaac_render_workers", 2)), n_envs)
-            )
-            raw_slots = int(model_cfg.get("isaac_slots_per_worker", 0))
-            slots_per_worker = (
-                max(1, (n_envs + render_workers - 1) // render_workers)
-                if raw_slots <= 0
-                else raw_slots
-            )
-            rtx_pool = IsaacRtxRendererPool(
-                phys_gpu_id=phys_gpu_id,
-                isaac_python=str(model_cfg["isaac_python"]),
-                cache_dir=isaac_cache_dir,
-                workcell_usd=str(model_cfg["isaac_workcell_usd"]),
-                robot_usd_dir=str(model_cfg["isaac_robot_usd_dir"]),
-                render_size=default_render_size,
-                render_workers=render_workers,
-                slots_per_worker=slots_per_worker,
-                aa_mode=str(model_cfg.get("isaac_aa_mode", "auto")),
-                envs_per_gpu=n_envs,
+            rtx_pool = _create_rtx_pool(
+                phys_gpu_id,
+                model_cfg,
+                n_envs=n_envs,
+                default_render_size=default_render_size,
+                isaac_asset_cache_dir=isaac_asset_cache_dir,
             )
             if save_video and video_dir_path is not None:
                 video_executor = ThreadPoolExecutor(max_workers=1)
 
-        # 3. Longest-horizon-first local queue for balanced batched inference.
-        pending = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
-        next_idx = 0
-        eval_seed = int(model_cfg["eval_seed"])
-        active_slots: set[int] = set()
-        completed: list[dict[str, Any]] = []
-
-        def _dispatch(slot: int) -> None:
-            nonlocal next_idx
-            if next_idx < len(pending):
-                case = pending[next_idx]
-                next_idx += 1
-                conns[slot].send({"cmd": "start_case", "case": case, "eval_seed": eval_seed})
-                active_slots.add(slot)
-
-        for slot in range(n_envs):
-            _dispatch(slot)
-
-        while active_slots:
-            obs_slots: list[int] = []
-            obs_list: list[dict[str, Any]] = []
-            case_ids: list[str] = []
-            generations: list[int] = []
-
-            for slot in sorted(active_slots):
-                reply = conns[slot].recv()
-                status = reply.get("status")
-                if status == "obs":
-                    obs_slots.append(slot)
-                    obs_list.append(reply["obs"])
-                    case_ids.append(str(reply["case_id"]))
-                    generations.append(int(reply["gen"]))
-                elif status == "done":
-                    if use_isaac_rtx and save_video:
-                        _pop_and_submit_slot_video(
-                            slot,
-                            slot_video_frames,
-                            video_dir=video_dir_path,
-                            video_executor=video_executor,
-                            video_futures=video_futures,
-                        )
-                    completed.append(reply["result"])
-                    active_slots.remove(slot)
-                    _dispatch(slot)
-                elif status == "error":
-                    raise RuntimeError(
-                        f"Env worker on GPU {phys_gpu_id} failed on case {reply.get('case_id')}: {reply.get('error')}"
-                    )
-                else:
-                    raise RuntimeError(f"Unexpected env reply status: {status!r}")
-
-            if obs_slots:
-                if use_isaac_rtx:
-                    assert rtx_pool is not None
-                    requests: list[dict[str, Any]] = []
-                    batch_render_size = default_render_size
-                    for slot, obs in zip(obs_slots, obs_list, strict=True):
-                        rs = obs.pop("render_state")
-                        fs = rs["frame_state"]
-                        if "render_size" in fs:
-                            batch_render_size = (
-                                int(fs["render_size"][0]),
-                                int(fs["render_size"][1]),
-                            )
-                        else:
-                            cams_meta = fs.get("cameras") or {}
-                            if cams_meta:
-                                first_cam = next(iter(cams_meta.values()))
-                                if "width" in first_cam and "height" in first_cam:
-                                    batch_render_size = (
-                                        int(first_cam["width"]),
-                                        int(first_cam["height"]),
-                                    )
-                        req = dict(fs)
-                        req["slot_idx"] = slot
-                        req["slot_id"] = slot
-                        manifest = rs.get("scene_manifest")
-                        if manifest is not None:
-                            req["scene_manifest"] = manifest
-                        requests.append(req)
-                    rendered_batch = rtx_pool.render_batch(requests)
-                    _apply_rtx_rendered_batch(
-                        obs_slots,
-                        obs_list,
-                        case_ids,
-                        rendered_batch,
-                        cams=int(model_cfg["cams"]),
-                        render_size=batch_render_size,
-                        blackout_external=bool(model_cfg["blackout_external"]),
-                        blackout_wrist=bool(model_cfg["blackout_wrist"]),
-                        save_video=save_video,
-                        slot_video_frames=slot_video_frames,
-                    )
-
-                chunks = policy.predict_batch(
-                    obs_list, case_ids, generations, eval_seed=eval_seed
-                )
-                for idx, slot in enumerate(obs_slots):
-                    conns[slot].send({"cmd": "step_chunk", "action_chunk": chunks[idx]})
+        completed = _run_worker_cases(
+            cases=cases,
+            policy=policy,
+            conns=conns,
+            phys_gpu_id=phys_gpu_id,
+            model_cfg=model_cfg,
+            rtx_pool=rtx_pool,
+            default_render_size=default_render_size,
+            video_dir_path=video_dir_path,
+            video_executor=video_executor,
+            video_futures=video_futures,
+            slot_video_frames=slot_video_frames,
+            session_cfg=None,
+        )
 
         for fut in video_futures:
             fut.result()
@@ -645,32 +975,188 @@ def _gpu_worker_main(
             }
         )
     finally:
-        for conn in conns:
+        _teardown_worker_resources(
+            conns=conns,
+            procs=procs,
+            rtx_pool=rtx_pool,
+            video_executor=video_executor,
+            video_futures=video_futures,
+        )
+        if policy is not None:
+            del policy
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _persistent_gpu_worker_main(
+    job_q: Any,
+    result_q: Any,
+    phys_gpu_id: str,
+    base_cfg: dict[str, Any],
+) -> None:
+    """Persistent GPU worker reusing warm env children & Isaac RTX pool across checkpoints."""
+    signal.signal(signal.SIGTERM, _raise_system_exit)
+    (
+        renderer,
+        use_isaac_rtx,
+        isaac_rtx_cameras,
+        needs_mujoco_egl,
+        isaac_cache_dir,
+    ) = _configure_gpu_worker_env(phys_gpu_id, base_cfg)
+
+    import torch
+
+    policy: Any = None
+    rtx_pool: Any = None
+    video_executor: ThreadPoolExecutor | None = None
+    video_futures: list[Any] = []
+    procs: list[Any] = []
+    conns: list[Any] = []
+    current_job_id: Any = None
+    try:
+        n_envs = max(1, int(base_cfg["envs_per_gpu"]))
+        isaac_asset_cache_dir = (
+            str(Path(isaac_cache_dir) / "asset_cache")
+            if use_isaac_rtx and isaac_cache_dir
+            else None
+        )
+        raw_rtx_size = base_cfg.get("isaac_render_size")
+        default_render_size = (
+            (int(raw_rtx_size[0]), int(raw_rtx_size[1]))
+            if raw_rtx_size is not None
+            else (624, 352)
+        )
+        worker_cfg = {
+            "renderer": renderer,
+            "isaac_rtx_cameras": isaac_rtx_cameras,
+            "action_representation": "absolute",
+            "action_horizon": int(base_cfg["exec_chunk"]),
+            "action_dim": 8,
+            "exec_chunk": int(base_cfg["exec_chunk"]),
+            "controller": str(base_cfg["controller"]),
+            "max_joint_delta_rad": float(base_cfg["max_joint_delta_rad"]),
+            "cams": int(base_cfg["cams"]),
+            "blackout_external": bool(base_cfg["blackout_external"]),
+            "blackout_wrist": bool(base_cfg["blackout_wrist"]),
+            "save_video": bool(base_cfg.get("save_video", False)),
+            "video_dir": None,
+            "asset_overrides": base_cfg.get("asset_overrides"),
+            "isaac_asset_cache_dir": isaac_asset_cache_dir,
+            "isaac_render_size": raw_rtx_size,
+        }
+        procs, conns = _spawn_env_children(
+            phys_gpu_id, n_envs, worker_cfg, needs_mujoco_egl=needs_mujoco_egl
+        )
+
+        if use_isaac_rtx:
+            rtx_pool = _create_rtx_pool(
+                phys_gpu_id,
+                base_cfg,
+                n_envs=n_envs,
+                default_render_size=default_render_size,
+                isaac_asset_cache_dir=isaac_asset_cache_dir,
+            )
+
+        slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
+
+        while True:
+            job = job_q.get()
+            if job is None:
+                break
+            current_job_id = job.get("job_id")
+            job_model_cfg = dict(base_cfg)
+            job_model_cfg.update(job["model_cfg"])
+            job_cases = job["cases"]
+            video_futures = []
             try:
-                conn.send({"cmd": "shutdown"})
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception:
-                pass
-        for p in procs:
-            p.join(timeout=10.0)
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5.0)
-        if rtx_pool is not None:
-            try:
-                rtx_pool.close()
-            except Exception:
-                pass
-        if video_executor is not None:
-            for fut in video_futures:
-                try:
-                    fut.result()
-                except Exception:
-                    pass
-            video_executor.shutdown(wait=True)
+                policy = _load_worker_policy(job_model_cfg)
+                policy_meta = policy.metadata
+
+                if not job_cases:
+                    completed: list[dict[str, Any]] = []
+                else:
+                    save_video = bool(job_model_cfg.get("save_video", False))
+                    video_dir_path = (
+                        Path(job_model_cfg["video_dir"])
+                        if job_model_cfg.get("video_dir")
+                        else None
+                    )
+                    if (
+                        use_isaac_rtx
+                        and save_video
+                        and video_dir_path is not None
+                        and video_executor is None
+                    ):
+                        video_executor = ThreadPoolExecutor(max_workers=1)
+                    session_cfg = {
+                        "action_representation": policy.action_representation,
+                        "action_horizon": int(policy.action_horizon),
+                        "action_dim": int(policy.action_dim),
+                        "video_dir": job_model_cfg.get("video_dir"),
+                        "blackout_external": bool(job_model_cfg["blackout_external"]),
+                        "blackout_wrist": bool(job_model_cfg["blackout_wrist"]),
+                        "save_video": save_video,
+                    }
+                    completed = _run_worker_cases(
+                        cases=job_cases,
+                        policy=policy,
+                        conns=conns,
+                        phys_gpu_id=phys_gpu_id,
+                        model_cfg=job_model_cfg,
+                        rtx_pool=rtx_pool,
+                        default_render_size=default_render_size,
+                        video_dir_path=video_dir_path,
+                        video_executor=video_executor,
+                        video_futures=video_futures,
+                        slot_video_frames=slot_video_frames,
+                        session_cfg=session_cfg,
+                    )
+                    for fut in video_futures:
+                        fut.result()
+
+                result_q.put(
+                    {
+                        "gpu_id": phys_gpu_id,
+                        "job_id": current_job_id,
+                        "policy_meta": policy_meta,
+                        "cases": completed,
+                    }
+                )
+            finally:
+                for fut in video_futures:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+                video_futures.clear()
+                slot_video_frames.clear()
+                if policy is not None:
+                    del policy
+                    policy = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if bool(job_model_cfg.get("torch_compile", False)):
+                    dynamo = getattr(torch, "_dynamo", None)
+                    if dynamo is not None and hasattr(dynamo, "reset"):
+                        dynamo.reset()
+    except Exception as exc:
+        result_q.put(
+            {
+                "gpu_id": phys_gpu_id,
+                "job_id": current_job_id,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        )
+    finally:
+        _teardown_worker_resources(
+            conns=conns,
+            procs=procs,
+            rtx_pool=rtx_pool,
+            video_executor=video_executor,
+            video_futures=video_futures,
+        )
         if policy is not None:
             del policy
         gc.collect()
@@ -946,32 +1432,12 @@ def _filter_panel_cases(
     return filtered, selected_suites
 
 
-def evaluate_single_model(
-    *,
-    model_name: str,
-    model_path: Path,
-    merge_mode: str | None,
-    base_ckpt: Path | None,
-    panel_path: Path,
-    panel_data: dict[str, Any],
-    panel_sha256: str,
-    cases: list[dict[str, Any]],
-    selected_suites: list[str],
-    gpus: list[str],
+def _resolve_run_settings(
     args: argparse.Namespace,
-    output_path: Path,
+    gpus: list[str],
 ) -> dict[str, Any]:
-    """Evaluate one model across one or more physical GPUs and write JSON report."""
-    t0 = time.monotonic()
-    # Sort descending by max_steps for round-robin sharding across GPUs (prevents long-tail stragglers).
-    sorted_cases = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
-    shards: list[list[dict[str, Any]]] = [[] for _ in gpus]
-    for idx, case in enumerate(sorted_cases):
-        shards[idx % len(gpus)].append(case)
-
-    active_pairs = [(gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard]
-    if not active_pairs:
-        active_pairs = [(gpus[0], [])]
+    """Validate and resolve shared runtime knobs before spawning any GPU workers."""
+    from evaluations.vla_sim.policy import normalize_flow_time_wrist_route
 
     asset_overrides: dict[str, Any] = {}
     if getattr(args, "assets_json", None):
@@ -996,16 +1462,37 @@ def evaluate_single_model(
     isaac_render_workers = int(getattr(args, "isaac_render_workers", 2))
     isaac_slots_per_worker = int(getattr(args, "isaac_slots_per_worker", 0))
     isaac_aa_mode = str(getattr(args, "isaac_aa_mode", "auto") or "auto")
-    torch_compile = bool(getattr(args, "torch_compile", False))
-    flow_time_wrist_route = str(
-        getattr(args, "flow_time_wrist_route", "none") or "none"
+    isaac_render_size = _resolve_isaac_render_size(
+        int(getattr(args, "isaac_render_width", 0) or 0),
+        int(getattr(args, "isaac_render_height", 0) or 0),
     )
-    if flow_time_wrist_route not in ("none", "high_t", "low_t"):
-        raise ValueError(
-            f"Invalid --flow-time-wrist-route {flow_time_wrist_route!r}; "
-            "expected 'none', 'high_t', or 'low_t'"
-        )
-    flow_time_wrist_tau = float(getattr(args, "flow_time_wrist_tau", 0.6303))
+    torch_compile = bool(getattr(args, "torch_compile", False))
+
+    raw_route = str(getattr(args, "flow_time_wrist_route", "none") or "none")
+    raw_tau = getattr(args, "flow_time_wrist_tau", 0.6303)
+    flow_time_wrist_route, flow_time_wrist_tau = normalize_flow_time_wrist_route(
+        (raw_route, raw_tau)
+    )
+
+    pipeline_waves_arg = int(getattr(args, "pipeline_waves", 0) or 0)
+    envs_per_gpu = int(getattr(args, "envs_per_gpu", 8))
+    resolved_pipeline_waves = _resolve_pipeline_waves(
+        pipeline_waves_arg,
+        renderer=renderer,
+        n_envs=envs_per_gpu,
+    )
+
+    remote_ssh = str(getattr(args, "isaac_remote_ssh", "") or "").strip()
+    remote_ssh_port = int(getattr(args, "isaac_remote_ssh_port", 22) or 22)
+    remote_host = str(getattr(args, "isaac_remote_host", "") or "").strip()
+    raw_remote_gpus = str(getattr(args, "isaac_remote_gpus", "") or "").strip()
+    remote_port_base = int(getattr(args, "isaac_remote_port_base", 29200) or 29200)
+    remote_gpus_list = (
+        [g.strip() for g in raw_remote_gpus.split(",") if g.strip()]
+        if raw_remote_gpus
+        else []
+    )
+    remote_gpu_map: dict[str, tuple[str, ...]] = {}
 
     if renderer == "isaac_rtx":
         missing = [
@@ -1022,13 +1509,159 @@ def evaluate_single_model(
             raise ValueError(
                 f"--renderer isaac_rtx requires non-empty {', '.join(missing)}"
             )
+        any_remote = bool(remote_ssh or remote_host or remote_gpus_list)
+        if any_remote:
+            missing_remote = [
+                name
+                for name, val in (
+                    ("--isaac-remote-ssh", remote_ssh),
+                    ("--isaac-remote-host", remote_host),
+                    ("--isaac-remote-gpus", remote_gpus_list),
+                )
+                if not val
+            ]
+            if missing_remote:
+                raise ValueError(
+                    f"Remote Isaac RTX mode requires non-empty {', '.join(missing_remote)}"
+                )
+            if remote_ssh_port <= 0:
+                raise ValueError(f"--isaac-remote-ssh-port must be > 0, got {remote_ssh_port}")
+            if remote_port_base <= 0:
+                raise ValueError(f"--isaac-remote-port-base must be > 0, got {remote_port_base}")
+            slices = partition_remote_gpus(gpus, remote_gpus_list)
+            remote_gpu_map = {
+                g: sl for g, sl in zip(gpus, slices, strict=True)
+            }
 
-    video_dir = (
-        str(output_path.parent / f"{output_path.stem}_videos")
-        if args.save_video
-        else None
-    )
-    model_cfg = {
+    return {
+        "asset_overrides": asset_overrides or None,
+        "renderer": renderer,
+        "isaac_rtx_cameras": isaac_rtx_cameras,
+        "isaac_python": isaac_python,
+        "isaac_cache_dir": isaac_cache_dir,
+        "isaac_workcell_usd": isaac_workcell_usd,
+        "isaac_robot_usd_dir": isaac_robot_usd_dir,
+        "isaac_render_workers": isaac_render_workers,
+        "isaac_slots_per_worker": isaac_slots_per_worker,
+        "isaac_aa_mode": isaac_aa_mode,
+        "isaac_render_size": isaac_render_size,
+        "torch_compile": torch_compile,
+        "flow_time_wrist_route": flow_time_wrist_route,
+        "flow_time_wrist_tau": flow_time_wrist_tau,
+        "pipeline_waves_arg": pipeline_waves_arg,
+        "resolved_pipeline_waves": resolved_pipeline_waves,
+        "isaac_remote_ssh": remote_ssh,
+        "isaac_remote_ssh_port": remote_ssh_port,
+        "isaac_remote_host": remote_host,
+        "isaac_remote_gpus": tuple(remote_gpus_list),
+        "isaac_remote_port_base": remote_port_base,
+        "remote_gpu_map": remote_gpu_map,
+    }
+
+
+def _build_eval_config(
+    *,
+    args: argparse.Namespace,
+    settings: dict[str, Any],
+    active_gpus: list[str],
+    persistent_workers: bool,
+) -> dict[str, Any]:
+    eval_config: dict[str, Any] = {
+        "renderer": settings["renderer"],
+        "isaac_rtx_cameras": settings["isaac_rtx_cameras"],
+        "cams": int(args.cams),
+        "blackout_external": bool(args.blackout_external),
+        "blackout_wrist": bool(args.blackout_wrist),
+        "controller": str(args.controller),
+        "max_joint_delta_rad": float(args.max_joint_delta_rad),
+        "exec_chunk": int(args.exec_chunk),
+        "num_steps": int(args.num_steps),
+        "attention_backend": str(args.attention_backend),
+        "torch_compile": settings["torch_compile"],
+        "flow_time_wrist_route": settings["flow_time_wrist_route"],
+        "flow_time_wrist_tau": settings["flow_time_wrist_tau"],
+        "seed": int(args.seed),
+        "gpus": list(active_gpus),
+        "envs_per_gpu": int(args.envs_per_gpu),
+        "pipeline_waves": settings["resolved_pipeline_waves"],
+        "persistent_workers": bool(persistent_workers),
+    }
+    if settings["renderer"] == "isaac_rtx":
+        isaac_rtx_cfg: dict[str, Any] = {
+            "cameras": settings["isaac_rtx_cameras"],
+            "render_workers": settings["isaac_render_workers"],
+            "slots_per_worker": settings["isaac_slots_per_worker"],
+            "aa_mode": settings["isaac_aa_mode"],
+            "workcell_usd": settings["isaac_workcell_usd"],
+            "render_size": (
+                list(settings["isaac_render_size"])
+                if settings["isaac_render_size"] is not None
+                else None
+            ),
+        }
+        if settings["isaac_remote_gpus"]:
+            remote_gpu_map = settings["remote_gpu_map"]
+            isaac_rtx_cfg["remote"] = {
+                "ssh": settings["isaac_remote_ssh"],
+                "ssh_port": settings["isaac_remote_ssh_port"],
+                "host": settings["isaac_remote_host"],
+                "gpus": list(settings["isaac_remote_gpus"]),
+                "port_base": settings["isaac_remote_port_base"],
+                "gpu_partition": {
+                    g: list(remote_gpu_map.get(g, ())) for g in active_gpus
+                },
+            }
+        eval_config["isaac_rtx"] = isaac_rtx_cfg
+    return eval_config
+
+
+def _collect_worker_outputs(
+    result_q: Any,
+    gpu_procs: list[tuple[str, Any]],
+) -> list[dict[str, Any]]:
+    """Wait for one result message per worker process, failing fast on premature exit."""
+    worker_outputs: list[dict[str, Any]] = []
+    reported_gpus: set[str] = set()
+    expected = len(gpu_procs)
+    while len(worker_outputs) < expected:
+        try:
+            wout = result_q.get(timeout=5.0)
+        except Empty:
+            # Drain any message that landed right before checking exit status.
+            drained = False
+            while True:
+                try:
+                    wout = result_q.get_nowait()
+                except Empty:
+                    break
+                worker_outputs.append(wout)
+                reported_gpus.add(str(wout.get("gpu_id")))
+                drained = True
+            if drained:
+                continue
+            for gpu_id, p in gpu_procs:
+                if gpu_id not in reported_gpus and not p.is_alive():
+                    raise RuntimeError(
+                        f"GPU {gpu_id} worker exited prematurely with exitcode={p.exitcode} "
+                        "before reporting results"
+                    )
+            continue
+        worker_outputs.append(wout)
+        reported_gpus.add(str(wout.get("gpu_id")))
+    return worker_outputs
+
+
+def _make_worker_model_cfg(
+    *,
+    model_path: Path,
+    merge_mode: str | None,
+    base_ckpt: Path | None,
+    args: argparse.Namespace,
+    settings: dict[str, Any],
+    video_dir: str | None,
+    assigned_remote_gpus: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    return {
         "model_path": str(model_path),
         "merge_mode": merge_mode,
         "base_ckpt": str(base_ckpt) if base_ckpt is not None else None,
@@ -1045,78 +1678,42 @@ def evaluate_single_model(
         "eval_seed": int(args.seed),
         "save_video": bool(args.save_video),
         "video_dir": video_dir,
-        "asset_overrides": asset_overrides or None,
-        "renderer": renderer,
-        "isaac_rtx_cameras": isaac_rtx_cameras,
-        "isaac_python": isaac_python,
-        "isaac_cache_dir": isaac_cache_dir,
-        "isaac_workcell_usd": isaac_workcell_usd,
-        "isaac_robot_usd_dir": isaac_robot_usd_dir,
-        "isaac_render_workers": isaac_render_workers,
-        "isaac_slots_per_worker": isaac_slots_per_worker,
-        "isaac_aa_mode": isaac_aa_mode,
-        "torch_compile": torch_compile,
-        "flow_time_wrist_route": flow_time_wrist_route,
-        "flow_time_wrist_tau": flow_time_wrist_tau,
+        "asset_overrides": settings["asset_overrides"],
+        "renderer": settings["renderer"],
+        "isaac_rtx_cameras": settings["isaac_rtx_cameras"],
+        "isaac_python": settings["isaac_python"],
+        "isaac_cache_dir": settings["isaac_cache_dir"],
+        "isaac_workcell_usd": settings["isaac_workcell_usd"],
+        "isaac_robot_usd_dir": settings["isaac_robot_usd_dir"],
+        "isaac_render_workers": settings["isaac_render_workers"],
+        "isaac_slots_per_worker": settings["isaac_slots_per_worker"],
+        "isaac_aa_mode": settings["isaac_aa_mode"],
+        "isaac_render_size": settings["isaac_render_size"],
+        "torch_compile": settings["torch_compile"],
+        "flow_time_wrist_route": settings["flow_time_wrist_route"],
+        "flow_time_wrist_tau": settings["flow_time_wrist_tau"],
+        "pipeline_waves": settings["pipeline_waves_arg"],
+        "isaac_remote_ssh": settings["isaac_remote_ssh"],
+        "isaac_remote_ssh_port": settings["isaac_remote_ssh_port"],
+        "isaac_remote_host": settings["isaac_remote_host"],
+        "isaac_remote_gpus": assigned_remote_gpus,
+        "isaac_remote_port_base": settings["isaac_remote_port_base"],
     }
 
-    ctx = mp.get_context("spawn")
-    result_q: Any = ctx.Queue()
-    gpu_procs: list[tuple[str, Any]] = []
-    worker_outputs: list[dict[str, Any]] = []
-    try:
-        for gpu_id, shard in active_pairs:
-            p = ctx.Process(
-                target=_gpu_worker_main,
-                args=(result_q, gpu_id, model_cfg, shard),
-            )
-            p.start()
-            gpu_procs.append((gpu_id, p))
 
-        reported_gpus: set[str] = set()
-        expected = len(gpu_procs)
-        while len(worker_outputs) < expected:
-            try:
-                wout = result_q.get(timeout=5.0)
-            except Empty:
-                # Drain any message that landed right before checking exit status.
-                drained = False
-                while True:
-                    try:
-                        wout = result_q.get_nowait()
-                    except Empty:
-                        break
-                    worker_outputs.append(wout)
-                    reported_gpus.add(str(wout.get("gpu_id")))
-                    drained = True
-                if drained:
-                    continue
-                for gpu_id, p in gpu_procs:
-                    if gpu_id not in reported_gpus and not p.is_alive():
-                        raise RuntimeError(
-                            f"GPU {gpu_id} worker exited prematurely with exitcode={p.exitcode} "
-                            "before reporting results"
-                        )
-                continue
-            worker_outputs.append(wout)
-            reported_gpus.add(str(wout.get("gpu_id")))
-
-        for gpu_id, p in gpu_procs:
-            p.join()
-            if p.exitcode != 0:
-                raise RuntimeError(
-                    f"GPU {gpu_id} worker exited with non-zero code {p.exitcode}"
-                )
-    finally:
-        for _, p in gpu_procs:
-            if p.is_alive():
-                p.terminate()
-        for _, p in gpu_procs:
-            p.join(timeout=10.0)
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=5.0)
-
+def _finalize_model_report(
+    *,
+    model_name: str,
+    worker_outputs: list[dict[str, Any]],
+    cases: list[dict[str, Any]],
+    panel_path: Path,
+    panel_data: dict[str, Any],
+    panel_sha256: str,
+    selected_suites: list[str],
+    eval_config: dict[str, Any],
+    wall_s: float,
+    output_path: Path,
+) -> dict[str, Any]:
     policy_meta: dict[str, Any] | None = None
     by_case_id: dict[str, dict[str, Any]] = {}
     for wout in worker_outputs:
@@ -1129,34 +1726,6 @@ def evaluate_single_model(
 
     assert policy_meta is not None
     ordered_results = [by_case_id[str(c["case_id"])] for c in cases]
-    wall_s = time.monotonic() - t0
-
-    eval_config: dict[str, Any] = {
-        "renderer": renderer,
-        "isaac_rtx_cameras": isaac_rtx_cameras,
-        "cams": int(args.cams),
-        "blackout_external": bool(args.blackout_external),
-        "blackout_wrist": bool(args.blackout_wrist),
-        "controller": str(args.controller),
-        "max_joint_delta_rad": float(args.max_joint_delta_rad),
-        "exec_chunk": int(args.exec_chunk),
-        "num_steps": int(args.num_steps),
-        "attention_backend": str(args.attention_backend),
-        "torch_compile": torch_compile,
-        "flow_time_wrist_route": flow_time_wrist_route,
-        "flow_time_wrist_tau": flow_time_wrist_tau,
-        "seed": int(args.seed),
-        "gpus": [g for g, _ in active_pairs],
-        "envs_per_gpu": int(args.envs_per_gpu),
-    }
-    if renderer == "isaac_rtx":
-        eval_config["isaac_rtx"] = {
-            "cameras": isaac_rtx_cameras,
-            "render_workers": isaac_render_workers,
-            "slots_per_worker": isaac_slots_per_worker,
-            "aa_mode": isaac_aa_mode,
-            "workcell_usd": isaac_workcell_usd,
-        }
     report = build_eval_report(
         model_name=model_name,
         policy_meta=policy_meta,
@@ -1179,6 +1748,229 @@ def evaluate_single_model(
         flush=True,
     )
     return report
+
+
+def evaluate_single_model(
+    *,
+    model_name: str,
+    model_path: Path,
+    merge_mode: str | None,
+    base_ckpt: Path | None,
+    panel_path: Path,
+    panel_data: dict[str, Any],
+    panel_sha256: str,
+    cases: list[dict[str, Any]],
+    selected_suites: list[str],
+    gpus: list[str],
+    args: argparse.Namespace,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Evaluate one model across one or more physical GPUs and write JSON report."""
+    t0 = time.monotonic()
+    settings = _resolve_run_settings(args, gpus)
+
+    # Sort descending by max_steps for round-robin sharding across GPUs (prevents long-tail stragglers).
+    sorted_cases = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
+    shards: list[list[dict[str, Any]]] = [[] for _ in gpus]
+    for idx, case in enumerate(sorted_cases):
+        shards[idx % len(gpus)].append(case)
+
+    active_pairs = [(gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard]
+    if not active_pairs:
+        active_pairs = [(gpus[0], [])]
+
+    video_dir = (
+        str(output_path.parent / f"{output_path.stem}_videos")
+        if args.save_video
+        else None
+    )
+
+    ctx = mp.get_context("spawn")
+    result_q: Any = ctx.Queue()
+    gpu_procs: list[tuple[str, Any]] = []
+    worker_outputs: list[dict[str, Any]] = []
+    remote_gpu_map = settings["remote_gpu_map"]
+    try:
+        for gpu_id, shard in active_pairs:
+            gpu_model_cfg = _make_worker_model_cfg(
+                model_path=model_path,
+                merge_mode=merge_mode,
+                base_ckpt=base_ckpt,
+                args=args,
+                settings=settings,
+                video_dir=video_dir,
+                assigned_remote_gpus=remote_gpu_map.get(gpu_id, ()),
+            )
+            p = ctx.Process(
+                target=_gpu_worker_main,
+                args=(result_q, gpu_id, gpu_model_cfg, shard),
+            )
+            p.start()
+            gpu_procs.append((gpu_id, p))
+
+        worker_outputs = _collect_worker_outputs(result_q, gpu_procs)
+
+        for gpu_id, p in gpu_procs:
+            p.join()
+            if p.exitcode != 0:
+                raise RuntimeError(
+                    f"GPU {gpu_id} worker exited with non-zero code {p.exitcode}"
+                )
+    finally:
+        for _, p in gpu_procs:
+            if p.is_alive():
+                p.terminate()
+        for _, p in gpu_procs:
+            p.join(timeout=10.0)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5.0)
+
+    wall_s = time.monotonic() - t0
+    eval_config = _build_eval_config(
+        args=args,
+        settings=settings,
+        active_gpus=[g for g, _ in active_pairs],
+        persistent_workers=False,
+    )
+    return _finalize_model_report(
+        model_name=model_name,
+        worker_outputs=worker_outputs,
+        cases=cases,
+        panel_path=panel_path,
+        panel_data=panel_data,
+        panel_sha256=panel_sha256,
+        selected_suites=selected_suites,
+        eval_config=eval_config,
+        wall_s=wall_s,
+        output_path=output_path,
+    )
+
+
+def evaluate_models_persistent(
+    *,
+    specs: list[Any],
+    base_ckpt: Path | None,
+    panel_path: Path,
+    panel_data: dict[str, Any],
+    panel_sha256: str,
+    cases: list[dict[str, Any]],
+    selected_suites: list[str],
+    gpus: list[str],
+    args: argparse.Namespace,
+    out_dir: Path,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate multiple checkpoints sequentially over one warm persistent GPU worker pool."""
+    if not specs:
+        return {}
+    settings = _resolve_run_settings(args, gpus)
+
+    sorted_cases = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
+    shards: list[list[dict[str, Any]]] = [[] for _ in gpus]
+    for idx, case in enumerate(sorted_cases):
+        shards[idx % len(gpus)].append(case)
+
+    active_pairs = [(gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard]
+    if not active_pairs:
+        active_pairs = [(gpus[0], [])]
+    active_gpus = [g for g, _ in active_pairs]
+
+    ctx = mp.get_context("spawn")
+    result_q: Any = ctx.Queue()
+    job_queues: list[Any] = []
+    gpu_procs: list[tuple[str, Any]] = []
+    remote_gpu_map = settings["remote_gpu_map"]
+    reports: dict[str, dict[str, Any]] = {}
+
+    eval_config = _build_eval_config(
+        args=args,
+        settings=settings,
+        active_gpus=active_gpus,
+        persistent_workers=True,
+    )
+
+    try:
+        for gpu_id, shard in active_pairs:
+            worker_envs = max(1, min(int(args.envs_per_gpu), max(len(shard), 1)))
+            base_cfg = _make_worker_model_cfg(
+                model_path=specs[0].path,
+                merge_mode=specs[0].merge_mode,
+                base_ckpt=base_ckpt,
+                args=args,
+                settings=settings,
+                video_dir=None,
+                assigned_remote_gpus=remote_gpu_map.get(gpu_id, ()),
+            )
+            base_cfg["envs_per_gpu"] = worker_envs
+            job_q = ctx.Queue()
+            p = ctx.Process(
+                target=_persistent_gpu_worker_main,
+                args=(job_q, result_q, gpu_id, base_cfg),
+            )
+            p.start()
+            job_queues.append(job_q)
+            gpu_procs.append((gpu_id, p))
+
+        for spec in specs:
+            t0 = time.monotonic()
+            out_json = out_dir / f"{spec.name}.json"
+            video_dir = (
+                str(out_json.parent / f"{out_json.stem}_videos")
+                if args.save_video
+                else None
+            )
+            for (gpu_id, shard), job_q in zip(active_pairs, job_queues, strict=True):
+                job_model_cfg = _make_worker_model_cfg(
+                    model_path=spec.path,
+                    merge_mode=spec.merge_mode,
+                    base_ckpt=base_ckpt,
+                    args=args,
+                    settings=settings,
+                    video_dir=video_dir,
+                    assigned_remote_gpus=remote_gpu_map.get(gpu_id, ()),
+                )
+                job_q.put(
+                    {
+                        "job_id": spec.name,
+                        "model_cfg": job_model_cfg,
+                        "cases": shard,
+                    }
+                )
+
+            worker_outputs = _collect_worker_outputs(result_q, gpu_procs)
+            wall_s = time.monotonic() - t0
+            reports[spec.name] = _finalize_model_report(
+                model_name=spec.name,
+                worker_outputs=worker_outputs,
+                cases=cases,
+                panel_path=panel_path,
+                panel_data=panel_data,
+                panel_sha256=panel_sha256,
+                selected_suites=selected_suites,
+                eval_config=eval_config,
+                wall_s=wall_s,
+                output_path=out_json,
+            )
+
+        for job_q in job_queues:
+            job_q.put(None)
+        for gpu_id, p in gpu_procs:
+            p.join()
+            if p.exitcode != 0:
+                raise RuntimeError(
+                    f"GPU {gpu_id} persistent worker exited with non-zero code {p.exitcode}"
+                )
+    finally:
+        for _, p in gpu_procs:
+            if p.is_alive():
+                p.terminate()
+        for _, p in gpu_procs:
+            p.join(timeout=10.0)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5.0)
+
+    return reports
 
 
 def _parse_suite_counts_arg(raw: str | None) -> dict[str, int] | None:
@@ -1287,41 +2079,76 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if dups:
         raise ValueError(f"Duplicate checkpoint names in --ckpts: {sorted(set(dups))}")
 
-    gpu_queue: Queue[str] = Queue()
-    for g in gpus:
-        gpu_queue.put(g)
-
-    def _run_spec(spec: Any) -> tuple[str, dict[str, Any]]:
+    reports: dict[str, dict[str, Any]] = {}
+    pending_specs: list[Any] = []
+    for spec in specs:
         out_json = out_dir / f"{spec.name}.json"
         if args.skip_existing and out_json.is_file() and out_json.stat().st_size > 0:
             print(f"[{now_utc()}] [vla_sim] Skipping {spec.name} (existing {out_json})", flush=True)
-            return spec.name, json.loads(out_json.read_text(encoding="utf-8"))
-        gpu = gpu_queue.get()
-        try:
-            rep = evaluate_single_model(
-                model_name=spec.name,
-                model_path=spec.path,
-                merge_mode=spec.merge_mode,
+            reports[spec.name] = json.loads(out_json.read_text(encoding="utf-8"))
+        else:
+            pending_specs.append(spec)
+
+    if pending_specs:
+        renderer = str(getattr(args, "renderer", "mujoco") or "mujoco")
+        persistent_flag = getattr(args, "persistent_workers", None)
+        if persistent_flag is None:
+            use_persistent = renderer == "isaac_rtx" and len(pending_specs) > 1
+        else:
+            use_persistent = bool(persistent_flag)
+
+        if use_persistent:
+            persistent_reports = evaluate_models_persistent(
+                specs=pending_specs,
                 base_ckpt=args.base_ckpt,
                 panel_path=panel_path,
                 panel_data=panel_data,
                 panel_sha256=panel_sha,
                 cases=cases,
                 selected_suites=selected_suites,
-                gpus=[gpu],
+                gpus=gpus,
                 args=args,
-                output_path=out_json,
+                out_dir=out_dir,
             )
-            return spec.name, rep
-        finally:
-            gpu_queue.put(gpu)
+            reports.update(persistent_reports)
+        else:
+            settings = _resolve_run_settings(args, gpus)
+            remote_gpu_map = settings["remote_gpu_map"]
+            gpu_queue: Queue[str] = Queue()
+            for g in gpus:
+                gpu_queue.put(g)
 
-    reports: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=max(1, min(len(gpus), len(specs)))) as pool:
-        futs = [pool.submit(_run_spec, spec) for spec in specs]
-        for fut in futs:
-            name, rep = fut.result()
-            reports[name] = rep
+            def _run_spec(spec: Any) -> tuple[str, dict[str, Any]]:
+                out_json = out_dir / f"{spec.name}.json"
+                gpu = gpu_queue.get()
+                try:
+                    spec_args = args
+                    if remote_gpu_map:
+                        spec_args = argparse.Namespace(**vars(args))
+                        spec_args.isaac_remote_gpus = ",".join(remote_gpu_map[gpu])
+                    rep = evaluate_single_model(
+                        model_name=spec.name,
+                        model_path=spec.path,
+                        merge_mode=spec.merge_mode,
+                        base_ckpt=args.base_ckpt,
+                        panel_path=panel_path,
+                        panel_data=panel_data,
+                        panel_sha256=panel_sha,
+                        cases=cases,
+                        selected_suites=selected_suites,
+                        gpus=[gpu],
+                        args=spec_args,
+                        output_path=out_json,
+                    )
+                    return spec.name, rep
+                finally:
+                    gpu_queue.put(gpu)
+
+            with ThreadPoolExecutor(max_workers=max(1, min(len(gpus), len(pending_specs)))) as pool:
+                futs = [pool.submit(_run_spec, spec) for spec in pending_specs]
+                for fut in futs:
+                    name, rep = fut.result()
+                    reports[name] = rep
 
     summary = {
         "schema_version": SCHEMA_VERSION,
@@ -1487,6 +2314,68 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "dlaa", "fxaa"),
         default="auto",
         help="Anti-aliasing mode for Isaac Sim RTX renderer.",
+    )
+    p_run.add_argument(
+        "--isaac-render-width",
+        type=int,
+        default=0,
+        help="Optional custom Isaac RTX render width in pixels (0 = use embodiment default; pair with --isaac-render-height).",
+    )
+    p_run.add_argument(
+        "--isaac-render-height",
+        type=int,
+        default=0,
+        help="Optional custom Isaac RTX render height in pixels (0 = use embodiment default; pair with --isaac-render-width).",
+    )
+    p_run.add_argument(
+        "--pipeline-waves",
+        type=int,
+        choices=(0, 1, 2),
+        default=0,
+        help="Rollout async pipeline waves (0=auto: 2 for isaac_rtx with envs_per_gpu>=4 else 1; 1=serial; 2=2-wave overlap).",
+    )
+    p_run.add_argument(
+        "--persistent-workers",
+        action="store_true",
+        default=None,
+        help=(
+            "Reuse warm GPU workers, env children, and Isaac RTX renderers across --ckpts "
+            "(default: auto-enabled for isaac_rtx when >1 pending checkpoint)."
+        ),
+    )
+    p_run.add_argument(
+        "--no-persistent-workers",
+        action="store_false",
+        dest="persistent_workers",
+        default=argparse.SUPPRESS,
+        help="Disable persistent multi-checkpoint worker reuse for --ckpts.",
+    )
+    p_run.add_argument(
+        "--isaac-remote-ssh",
+        default="",
+        help="Optional SSH destination (e.g. 'user@host') for launching remote Isaac Sim RTX workers.",
+    )
+    p_run.add_argument(
+        "--isaac-remote-ssh-port",
+        type=int,
+        default=22,
+        help="SSH port for --isaac-remote-ssh (default: 22).",
+    )
+    p_run.add_argument(
+        "--isaac-remote-host",
+        default="",
+        help="Direct LAN IP or hostname for TCP connections to remote Isaac Sim RTX workers.",
+    )
+    p_run.add_argument(
+        "--isaac-remote-gpus",
+        default="",
+        help="Comma-separated physical GPU IDs on the remote render host (disjointly partitioned across local --gpus).",
+    )
+    p_run.add_argument(
+        "--isaac-remote-port-base",
+        type=int,
+        default=29200,
+        help="Base TCP port on the remote render host (default: 29200).",
     )
     p_run.add_argument("--seed", type=int, default=0, help="Evaluation RNG seed for deterministic ODE noise.")
     p_run.add_argument("--gpus", default="0", help="Comma-separated physical GPU IDs (e.g. '0,1,2,3').")

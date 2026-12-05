@@ -5,7 +5,7 @@
 """Standalone multi-slot Isaac Sim 4.5 RTX renderer worker process.
 
 Executed by ``--isaac-python`` (Python 3.10 Isaac Sim environment) and controlled by
-``IsaacRtxRendererPool`` over a Linux abstract Unix domain socket.
+``IsaacRtxRendererPool`` over a Linux abstract Unix domain socket or direct TCP.
 """
 
 from __future__ import annotations
@@ -16,11 +16,13 @@ import math
 import os
 import socket
 import sys
+import threading
+import time
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -673,71 +675,211 @@ class MultiSlotIsaacRtxRenderer:
         return [res if res is not None else {} for res in results]
 
 
-def _serve_forever(renderer: MultiSlotIsaacRtxRenderer, socket_addr: str) -> None:
-    is_abstract = socket_addr.startswith("\0")
-    if not is_abstract:
-        sock_path = Path(socket_addr)
-        sock_path.parent.mkdir(parents=True, exist_ok=True)
-        if sock_path.exists():
-            sock_path.unlink()
+def _validate_transport_args(socket_addr: str, tcp_host: str, tcp_port: int) -> None:
+    """Validate that exactly one of UDS (--socket-addr) or TCP (--tcp-host + --tcp-port) is set."""
+    port = int(tcp_port)
+    if port < 0 or port > 65535:
+        raise ValueError(f"--tcp-port must be in [0, 65535], got {tcp_port}")
+    use_uds = bool(socket_addr)
+    use_tcp = port > 0
+    if use_uds == use_tcp:
+        raise ValueError(
+            "Exactly one of --socket-addr or (--tcp-host + --tcp-port > 0) must be specified "
+            f"(got socket_addr={socket_addr!r}, tcp_host={tcp_host!r}, tcp_port={tcp_port!r})"
+        )
+    if use_tcp and not str(tcp_host).strip():
+        raise ValueError("--tcp-host must be non-empty when --tcp-port > 0")
 
-    server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+def _start_stdin_eof_watchdog(
+    shutdown_event: threading.Event,
+    eof_callbacks: list[Callable[[], None]],
+    callbacks_lock: threading.Lock,
+    grace_s: float = 3.0,
+) -> threading.Thread:
+    """Start a daemon thread that shuts down the server when stdin reaches EOF."""
+
+    def _watch() -> None:
+        try:
+            stdin_buf = sys.stdin.buffer
+            while True:
+                chunk = stdin_buf.read(1)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+        shutdown_event.set()
+        with callbacks_lock:
+            callbacks = list(eof_callbacks)
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
+        time.sleep(max(0.0, float(grace_s)))
+        os._exit(0)
+
+    thread = threading.Thread(target=_watch, name="stdin_eof_watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
+def _serve_forever(
+    renderer: MultiSlotIsaacRtxRenderer,
+    socket_addr: str = "",
+    *,
+    tcp_host: str = "",
+    tcp_port: int = 0,
+    exit_on_stdin_eof: bool = False,
+    shutdown_event: threading.Event | None = None,
+    eof_callbacks: list[Callable[[], None]] | None = None,
+    callbacks_lock: threading.Lock | None = None,
+) -> None:
+    _validate_transport_args(socket_addr, tcp_host, tcp_port)
+
+    if shutdown_event is None:
+        shutdown_event = threading.Event()
+    if callbacks_lock is None:
+        callbacks_lock = threading.Lock()
+    if eof_callbacks is None:
+        eof_callbacks = []
+        if exit_on_stdin_eof:
+            _start_stdin_eof_watchdog(shutdown_event, eof_callbacks, callbacks_lock)
+
+    if shutdown_event.is_set():
+        return
+
+    use_tcp = int(tcp_port) > 0
+    is_abstract = (not use_tcp) and socket_addr.startswith("\0")
+    if use_tcp:
+        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    else:
+        if not is_abstract:
+            sock_path = Path(socket_addr)
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+            if sock_path.exists():
+                sock_path.unlink()
+        server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    conn_lock = threading.Lock()
+    active_conn: list[socket.socket | None] = [None]
+
+    def _unblock_sockets() -> None:
+        with conn_lock:
+            conn_ref = active_conn[0]
+        if conn_ref is not None:
+            try:
+                conn_ref.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn_ref.close()
+            except OSError:
+                pass
+        try:
+            server_sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            server_sock.close()
+        except OSError:
+            pass
+
+    with callbacks_lock:
+        eof_callbacks.append(_unblock_sockets)
+
     try:
-        server_sock.bind(socket_addr)
+        if shutdown_event.is_set():
+            return
+        if use_tcp:
+            server_sock.bind((str(tcp_host).strip(), int(tcp_port)))
+        else:
+            server_sock.bind(socket_addr)
         server_sock.listen(8)
+        server_sock.settimeout(0.5)
+
         shutdown_requested = False
-        while not shutdown_requested:
-            conn, _ = server_sock.accept()
-            with conn:
-                while not shutdown_requested:
-                    try:
-                        header, _ = recv_message(conn)
-                    except ConnectionError:
-                        break
-                    op = str(header.get("op", ""))
-                    if op == "ping":
-                        send_message(
-                            conn,
-                            {
+        while not shutdown_requested and not shutdown_event.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if shutdown_event.is_set():
+                    break
+                raise
+            conn.settimeout(None)
+            if use_tcp:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with conn_lock:
+                active_conn[0] = conn
+            try:
+                with conn:
+                    while not shutdown_requested and not shutdown_event.is_set():
+                        try:
+                            header, _ = recv_message(conn)
+                        except (ConnectionError, OSError):
+                            break
+                        op = str(header.get("op", ""))
+                        if op == "ping":
+                            reply: dict[str, Any] = {
                                 "status": "ok",
                                 "protocol_version": PROTOCOL_VERSION,
                                 "slots_per_worker": renderer.slots_per_worker,
                                 "aa_mode": renderer.aa_mode,
                                 "render_size": list(renderer.render_size),
-                            },
-                        )
-                    elif op == "render_batch":
-                        try:
-                            items = header.get("items", [])
-                            batch_frames = renderer.render_batch(items)
-                            items_meta, payload = pack_rgb_batch(batch_frames)
+                                "pid": os.getpid(),
+                                "pgid": os.getpgrp(),
+                            }
+                            probe_path = header.get("asset_probe_path")
+                            if probe_path is not None:
+                                reply["probe_ok"] = os.path.isfile(str(probe_path))
+                            send_message(conn, reply)
+                        elif op == "render_batch":
+                            try:
+                                items = header.get("items", [])
+                                batch_frames = renderer.render_batch(items)
+                                items_meta, payload = pack_rgb_batch(batch_frames)
+                                send_message(
+                                    conn,
+                                    {"status": "ok", "items_meta": items_meta},
+                                    payload,
+                                )
+                            except Exception as exc:
+                                tb = traceback.format_exc()
+                                print(tb, file=sys.stderr, flush=True)
+                                send_message(
+                                    conn,
+                                    {
+                                        "status": "error",
+                                        "error": f"{type(exc).__name__}: {exc}",
+                                        "traceback": tb,
+                                    },
+                                )
+                        elif op == "shutdown":
+                            send_message(conn, {"status": "ok"})
+                            shutdown_requested = True
+                        else:
                             send_message(
                                 conn,
-                                {"status": "ok", "items_meta": items_meta},
-                                payload,
+                                {"status": "error", "error": f"Unknown op: {op!r}"},
                             )
-                        except Exception as exc:
-                            tb = traceback.format_exc()
-                            print(tb, file=sys.stderr, flush=True)
-                            send_message(
-                                conn,
-                                {
-                                    "status": "error",
-                                    "error": f"{type(exc).__name__}: {exc}",
-                                    "traceback": tb,
-                                },
-                            )
-                    elif op == "shutdown":
-                        send_message(conn, {"status": "ok"})
-                        shutdown_requested = True
-                    else:
-                        send_message(
-                            conn,
-                            {"status": "error", "error": f"Unknown op: {op!r}"},
-                        )
+            finally:
+                with conn_lock:
+                    if active_conn[0] is conn:
+                        active_conn[0] = None
     finally:
-        server_sock.close()
-        if not is_abstract and os.path.exists(socket_addr):
+        with callbacks_lock:
+            try:
+                eof_callbacks.remove(_unblock_sockets)
+            except ValueError:
+                pass
+        try:
+            server_sock.close()
+        except OSError:
+            pass
+        if (not use_tcp) and (not is_abstract) and socket_addr and os.path.exists(socket_addr):
             try:
                 os.unlink(socket_addr)
             except OSError:
@@ -746,7 +888,10 @@ def _serve_forever(renderer: MultiSlotIsaacRtxRenderer, socket_addr: str) -> Non
 
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(description="Multi-slot Isaac Sim 4.5 RTX renderer server.")
-    parser.add_argument("--socket-addr", required=True, type=str)
+    parser.add_argument("--socket-addr", default="", type=str)
+    parser.add_argument("--tcp-host", default="", type=str)
+    parser.add_argument("--tcp-port", type=int, default=0)
+    parser.add_argument("--exit-on-stdin-eof", action="store_true")
     parser.add_argument("--phys-gpu-id", type=int, default=0)
     parser.add_argument("--workcell-usd", required=True, type=Path)
     parser.add_argument("--robot-usd-dir", required=True, type=Path)
@@ -760,6 +905,13 @@ def _parse_args() -> tuple[argparse.Namespace, list[str]]:
 
 def main() -> None:
     args, kit_args = _parse_args()
+    _validate_transport_args(args.socket_addr, args.tcp_host, args.tcp_port)
+
+    shutdown_event = threading.Event()
+    eof_callbacks: list[Callable[[], None]] = []
+    callbacks_lock = threading.Lock()
+    if args.exit_on_stdin_eof:
+        _start_stdin_eof_watchdog(shutdown_event, eof_callbacks, callbacks_lock)
 
     # Sanitize sys.argv before SimulationApp initializes Kit so custom server CLI flags
     # do not leak into Kit while --portable-root is explicitly forwarded to Kit.
@@ -783,6 +935,8 @@ def main() -> None:
         }
     )
     try:
+        if shutdown_event.is_set():
+            return
         renderer = MultiSlotIsaacRtxRenderer(
             workcell_usd=args.workcell_usd,
             robot_usd_dir=args.robot_usd_dir,
@@ -790,8 +944,17 @@ def main() -> None:
             slots_per_worker=args.slots_per_worker,
             aa_mode=args.aa_mode,
         )
-        socket_addr = decode_cli_socket_address(args.socket_addr)
-        _serve_forever(renderer, socket_addr)
+        socket_addr = decode_cli_socket_address(args.socket_addr) if args.socket_addr else ""
+        _serve_forever(
+            renderer,
+            socket_addr,
+            tcp_host=args.tcp_host,
+            tcp_port=args.tcp_port,
+            exit_on_stdin_eof=args.exit_on_stdin_eof,
+            shutdown_event=shutdown_event,
+            eof_callbacks=eof_callbacks,
+            callbacks_lock=callbacks_lock,
+        )
     except Exception:
         traceback.print_exc()
         sys.stderr.flush()
