@@ -17,6 +17,8 @@
 import hashlib
 import json
 import mmap
+import os
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -102,6 +104,21 @@ def build_manifest_indexes(root: str | Path) -> None:
         (directory / "metadata.json").write_text(json.dumps(metadata))
 
 
+def _verify_file_stat(path: Path, expected: list[int], retries: int = 3) -> bool:
+    """Verify [st_size, st_mtime_ns], refreshing via open+fstat on FS metadata lag."""
+    stat = path.stat()
+    if [stat.st_size, stat.st_mtime_ns] == expected:
+        return True
+    for attempt in range(retries):
+        with path.open("rb") as stream:
+            fstat = os.fstat(stream.fileno())
+        if [fstat.st_size, fstat.st_mtime_ns] == expected:
+            return True
+        if attempt + 1 < retries:
+            time.sleep(0.05 * (attempt + 1))
+    return False
+
+
 class ManifestIndex(Sequence):
     """Episode rows and anchors mapped read-only; pickle contains only the directory."""
 
@@ -110,8 +127,7 @@ class ManifestIndex(Sequence):
         self.metadata = json.loads((self.directory / "metadata.json").read_text())
         root = self.directory.parent
         for name, expected in self.metadata["files"].items():
-            stat = (root / name).stat()
-            if [stat.st_size, stat.st_mtime_ns] != expected:
+            if not _verify_file_stat(root / name, expected):
                 raise ValueError(
                     f"Prepared manifest changed: {name}; rebuild manifest indexes"
                 )
