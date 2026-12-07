@@ -34,6 +34,10 @@ from rlinf.models.embodiment.openpi.checkpoint import (
 )
 from rlinf.models.embodiment.openpi.modules.utils import set_torch_compile
 from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
+from rlinf.models.embodiment.openpi.vl_consistency import (
+    VLConsistencyConfig,
+    build_vl_consistency_config,
+)
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -140,6 +144,14 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     if isinstance(consft_tau, bool):
         raise ValueError(f"consft_tau must be a finite number >= 0.0, got bool {consft_tau!r}")
     pi0_kwargs["consft_tau"] = float(consft_tau)
+    consft_self_norm = model_cfg.get("consft_self_norm", False)
+    if consft_self_norm is None:
+        consft_self_norm = False
+    if not isinstance(consft_self_norm, bool):
+        raise ValueError(
+            f"consft_self_norm must be a bool, got {consft_self_norm!r}"
+        )
+    pi0_kwargs["consft_self_norm"] = consft_self_norm
 
     pi0_config = Pi0Config(**pi0_kwargs)
     rlt_cfg = build_rlt_config(model_cfg)
@@ -156,6 +168,13 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     )
     car_drop_cfg = (
         build_car_drop_config(model_cfg) if task == "sft" else CARDropConfig()
+    )
+    vl_consistency_cfg = (
+        build_vl_consistency_config(
+            model_cfg, default_base_ckpt_path=str(model_path)
+        )
+        if task == "sft"
+        else VLConsistencyConfig()
     )
 
     from rlinf.models.embodiment.openpi.qtarget import (
@@ -181,6 +200,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             rlt_cfg=rlt_cfg,
             ae_lowrank_cfg=ae_lowrank_cfg,
             car_drop_cfg=car_drop_cfg,
+            vl_consistency_cfg=vl_consistency_cfg,
             qtarget_assets=qtarget_assets,
             use_wrist_image=model_cfg.get("use_wrist_image", True),
             gripper_geometry_path=OmegaConf.select(
@@ -196,6 +216,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             rlt_cfg=rlt_cfg,
             ae_lowrank_cfg=ae_lowrank_cfg,
             car_drop_cfg=car_drop_cfg,
+            vl_consistency_cfg=vl_consistency_cfg,
         )
     elif task == "eval":
         from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval

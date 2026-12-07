@@ -1,0 +1,463 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for deep-layer V_pre consistency, pretrained VL anchor, and SN-ConSFT."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from rlinf.models.embodiment.openpi.modules import gemma, model
+from rlinf.models.embodiment.openpi.pi0 import Pi0
+from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+from rlinf.models.embodiment.openpi.vl_consistency import (
+    VLConsistencyConfig,
+    apply_rtx_appearance_aug,
+    build_vl_consistency_config,
+    compute_prefix_base_direction_loss,
+    compute_prefix_v_consistency_loss,
+    compute_time_weighted_velocity_consistency_loss,
+)
+
+
+def _tiny_gemma_configs(depth: int = 4) -> list[gemma.Config]:
+    return [
+        gemma.Config(
+            width=32,
+            depth=depth,
+            mlp_dim=64,
+            num_heads=4,
+            num_kv_heads=1,
+            head_dim=8,
+        ),
+        gemma.Config(
+            width=16,
+            depth=depth,
+            mlp_dim=32,
+            num_heads=4,
+            num_kv_heads=1,
+            head_dim=8,
+        ),
+    ]
+
+
+class _TinyImg(torch.nn.Module):
+    def __init__(self, width: int, num_patches: int = 4):
+        super().__init__()
+        self.proj = torch.nn.Linear(3, width)
+        self.num_patches = num_patches
+
+    def forward(self, imgs: torch.Tensor):
+        # imgs: (N, H, W, 3) -> average pool into num_patches tokens
+        pooled = (
+            imgs.mean(dim=(1, 2), keepdim=False)
+            .unsqueeze(1)
+            .expand(-1, self.num_patches, -1)
+        )
+        return self.proj(pooled), {}
+
+
+def _make_tiny_pi0(
+    *,
+    depth: int = 4,
+    consft_tau: float = 0.0,
+    consft_self_norm: bool = False,
+    vl_cfg: VLConsistencyConfig | None = None,
+) -> Pi0:
+    policy = Pi0.__new__(Pi0)
+    torch.nn.Module.__init__(policy)
+    cfg = Pi0Config(
+        dtype="float32",
+        attention_backend="eager",
+        action_dim=6,
+        action_horizon=3,
+        max_token_len=8,
+        pi05=True,
+        discrete_state_input=True,
+        consft_tau=consft_tau,
+        consft_self_norm=consft_self_norm,
+    )
+    policy.action_dim = cfg.action_dim
+    policy.action_horizon = cfg.action_horizon
+    policy.max_token_len = cfg.max_token_len
+    policy.image_keys = ("base_0_rgb", "left_wrist_0_rgb")
+    policy.pi05 = True
+    policy.pcd = False
+    policy.embed_dtype = torch.float32
+    policy._config = cfg
+
+    gemma_cfgs = _tiny_gemma_configs(depth=depth)
+    policy.llm = gemma.Module(
+        configs=gemma_cfgs,
+        embed_dtype="float32",
+        adarms=[False, True],
+        use_gradient_checkpointing=False,
+    )
+    policy.img = _TinyImg(width=gemma_cfgs[0].width, num_patches=4)
+    ae_w = gemma_cfgs[1].width
+    policy.action_in_proj = torch.nn.Linear(cfg.action_dim, ae_w)
+    policy.time_mlp_in = torch.nn.Linear(ae_w, ae_w)
+    policy.time_mlp_out = torch.nn.Linear(ae_w, ae_w)
+    policy.action_out_proj = torch.nn.Linear(ae_w, cfg.action_dim)
+    policy._init_rlinf_runtime(
+        num_steps=4,
+        action_env_dim=4,
+        action_chunk=3,
+        config_name="",
+        state_indices=None,
+        rlt_cfg=None,
+        ae_lowrank_cfg=None,
+        car_drop_cfg=None,
+        vl_consistency_cfg=vl_cfg,
+    )
+    return policy
+
+
+def _make_tiny_batch(batch_size: int = 2, h: int = 16, w: int = 16) -> dict:
+    torch.manual_seed(42)
+    obs = model.Observation(
+        images={
+            "base_0_rgb": torch.rand(batch_size, h, w, 3) * 2.0 - 1.0,
+            "left_wrist_0_rgb": torch.rand(batch_size, h, w, 3) * 2.0 - 1.0,
+        },
+        image_masks={
+            "base_0_rgb": torch.ones(batch_size, dtype=torch.bool),
+            "left_wrist_0_rgb": torch.ones(batch_size, dtype=torch.bool),
+        },
+        state=torch.zeros(batch_size, 6),
+        tokenized_prompt=torch.randint(1, 50, (batch_size, 8), dtype=torch.long),
+        tokenized_prompt_mask=torch.tensor(
+            [[True, True, True, True, True, False, False, False]] * batch_size
+        ),
+    )
+    actions = torch.randn(batch_size, 3, 6)
+    return {"observation": obs, "actions": actions}
+
+
+def test_build_vl_consistency_config_defaults_and_validation():
+    default_cfg = build_vl_consistency_config(OmegaConf.create({}))
+    assert not default_cfg.enabled
+    assert not default_cfg.aug_enabled
+    assert not default_cfg.base_anchor_enabled
+    assert not default_cfg.needs_prefix_kv
+    assert default_cfg.target_layers(18) == {12, 13, 14, 15, 16, 17}
+
+    p1 = build_vl_consistency_config(
+        OmegaConf.create({"base_v_anchor_weight": 0.5, "base_k_anchor_weight": 0.25}),
+        default_base_ckpt_path="/models/pi05_base",
+    )
+    assert p1.base_anchor_enabled and p1.needs_prefix_kv and not p1.aug_enabled
+    assert p1.base_v_anchor_ckpt_path == "/models/pi05_base"
+
+    with pytest.raises(ValueError, match="vl_align_start_layer"):
+        build_vl_consistency_config(
+            OmegaConf.create({"vl_align_start_layer": 15, "vl_align_end_layer": 12})
+        )
+    with pytest.raises(ValueError, match="aug_v_weight"):
+        build_vl_consistency_config(OmegaConf.create({"aug_v_weight": -0.1}))
+    with pytest.raises(ValueError, match="aug_v_weight"):
+        build_vl_consistency_config(OmegaConf.create({"aug_v_weight": True}))
+    with pytest.raises(ValueError, match="aug_strength"):
+        build_vl_consistency_config(
+            OmegaConf.create({"aug_v_weight": 0.25, "aug_strength": 0.0})
+        )
+    with pytest.raises(ValueError, match="aug_act_low_t_cutoff"):
+        build_vl_consistency_config(OmegaConf.create({"aug_act_low_t_cutoff": 0.0}))
+    with pytest.raises(ValueError, match="aug_act_low_t_boost"):
+        build_vl_consistency_config(OmegaConf.create({"aug_act_low_t_boost": 0.5}))
+    with pytest.raises(ValueError, match="consft_self_norm"):
+        Pi0Config(consft_self_norm="yes")  # type: ignore[arg-type]
+
+
+def test_consft_self_norm_preserves_unit_mean_weight_and_stop_grad():
+    policy = Pi0.__new__(Pi0)
+    torch.nn.Module.__init__(policy)
+    cfg = Pi0Config(consft_tau=0.5, consft_self_norm=True)
+    policy._config = cfg
+    policy.config = SimpleNamespace(
+        consft_tau=cfg.consft_tau, consft_self_norm=cfg.consft_self_norm
+    )
+    policy.action_chunk = None
+    policy.action_env_dim = None
+    policy._last_consft_metrics = None
+
+    sample_l = torch.tensor(
+        [0.2, 1.0, 2.0, 3.0], dtype=torch.float64, requires_grad=True
+    )
+    per_elem = sample_l[:, None, None].expand(4, 2, 3)
+    loss = policy._reduce_sft_loss(per_elem, False, None, train=True)
+    loss.backward()
+
+    raw_w = torch.exp(-sample_l.detach() / 0.5)
+    norm_w = raw_w / raw_w.mean()
+    expected = (norm_w * sample_l.detach()).mean()
+    torch.testing.assert_close(loss, expected, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(sample_l.grad, norm_w / 4.0, rtol=1e-12, atol=1e-12)
+    assert policy._last_consft_metrics is not None
+    torch.testing.assert_close(
+        policy._last_consft_metrics["consft_mean_weight"], raw_w.mean()
+    )
+
+
+def test_apply_rtx_appearance_aug_range_shape_and_determinism():
+    imgs = {
+        "base_0_rgb": torch.rand(3, 32, 32, 3) * 2.0 - 1.0,
+        "left_wrist_0_rgb": torch.rand(3, 32, 32, 3) * 2.0 - 1.0,
+    }
+    g1 = torch.Generator().manual_seed(123)
+    g2 = torch.Generator().manual_seed(123)
+    out1 = apply_rtx_appearance_aug(imgs, strength=1.0, rng=g1)
+    out2 = apply_rtx_appearance_aug(imgs, strength=1.0, rng=g2)
+
+    for k in imgs:
+        assert out1[k].shape == imgs[k].shape
+        assert out1[k].dtype == imgs[k].dtype
+        assert float(out1[k].min()) >= -1.0 - 1e-6
+        assert float(out1[k].max()) <= 1.0 + 1e-6
+        torch.testing.assert_close(out1[k], out2[k], rtol=0.0, atol=0.0)
+        assert not torch.allclose(out1[k], imgs[k])
+
+
+def test_gemma_return_prefix_kv_matches_kv_cache_and_grad_checkpointing():
+    torch.manual_seed(0)
+    mod = gemma.Module(
+        configs=_tiny_gemma_configs(depth=4),
+        embed_dtype="float32",
+        adarms=[False, True],
+        use_gradient_checkpointing=False,
+    )
+    B, P, S = 2, 6, 3
+    p_tok = torch.randn(B, P, 32, requires_grad=True)
+    s_tok = torch.randn(B, S, 16, requires_grad=True)
+    cond = torch.randn(B, 16)
+    pos = torch.arange(P + S).unsqueeze(0).expand(B, -1)
+    mask = torch.ones(B, P + S, P + S, dtype=torch.bool)
+
+    out_ref, kv_ref = mod(
+        [p_tok, s_tok],
+        positions=pos,
+        mask=mask,
+        adarms_cond=[None, cond],
+        return_prefix=False,
+    )
+    out_kv, _, prefix_kv = mod(
+        [p_tok, s_tok],
+        positions=pos,
+        mask=mask,
+        adarms_cond=[None, cond],
+        return_prefix=False,
+        return_prefix_kv_layers={2, 3},
+    )
+    torch.testing.assert_close(out_kv[1], out_ref[1], rtol=0.0, atol=0.0)
+    assert set(prefix_kv.keys()) == {2, 3}
+    for lyr in (2, 3):
+        torch.testing.assert_close(prefix_kv[lyr][0], kv_ref[lyr][0][:, :P])
+        torch.testing.assert_close(prefix_kv[lyr][1], kv_ref[lyr][1][:, :P])
+
+    # Also verify gradient checkpointing returns identical K/V and supports backward.
+    mod.gradient_checkpointing = True
+    mod.train()
+    out_gc, _, prefix_kv_gc = mod(
+        [p_tok, s_tok],
+        positions=pos,
+        mask=mask,
+        adarms_cond=[None, cond],
+        return_prefix=False,
+        return_prefix_kv_layers={2, 3},
+    )
+    torch.testing.assert_close(out_gc[1], out_ref[1])
+    for lyr in (2, 3):
+        torch.testing.assert_close(prefix_kv_gc[lyr][1], kv_ref[lyr][1][:, :P])
+    loss = out_gc[1].square().mean() + prefix_kv_gc[3][1].square().mean()
+    loss.backward()
+    assert p_tok.grad is not None and torch.isfinite(p_tok.grad).all()
+
+
+def test_prefix_v_and_velocity_loss_formulas_and_stop_grad():
+    vc = torch.tensor([[[[1.0, 0.0]], [[0.0, 2.0]]]], requires_grad=True)
+    va = torch.tensor([[[[0.0, 1.0]], [[0.0, 1.0]]]], requires_grad=True)
+    loss, metrics = compute_prefix_v_consistency_loss(
+        {12: (vc, vc)}, {12: (va, va)}, {12}, rel_mse_weight=0.5, eps=1e-8
+    )
+    # Token 0: cos=0 -> 1-cos=1.0, rel_mse = (1+1)/1 = 2.0 -> elem = 2.0
+    # Token 1: cos=1 -> 1-cos=0.0, rel_mse = 1/4 = 0.25 -> elem = 0.125
+    expected = torch.tensor((2.0 + 0.125) / 2.0)
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-5)
+    loss.backward()
+    assert vc.grad is None  # stop_grad on clean view!
+    assert va.grad is not None and va.grad.abs().sum() > 0
+
+    # Base direction loss: pure cosine (invariant to amplitude scaling!).
+    v_base = torch.tensor([[[[1.0, 0.0]], [[0.0, 1.0]]]])
+    v_scaled = (v_base * 7.5).clone().requires_grad_(True)
+    base_loss, base_metrics = compute_prefix_base_direction_loss(
+        {12: (v_scaled, v_scaled)},
+        {12: (v_base, v_base)},
+        {12},
+        v_weight=0.5,
+        k_weight=0.25,
+    )
+    torch.testing.assert_close(base_loss, torch.tensor(0.0), atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(
+        base_metrics["vl/v_base_cos"], torch.tensor(1.0), atol=1e-6, rtol=0.0
+    )
+
+    # Time-weighted velocity consistency loss: verify boost & stop_grad on v_clean.
+    v_cl = torch.zeros(2, 3, 4, requires_grad=True)
+    v_au = (
+        torch.tensor([1.0, 2.0])
+        .view(2, 1, 1)
+        .expand(2, 3, 4)
+        .clone()
+        .requires_grad_(True)
+    )
+    t = torch.tensor([0.3, 0.9])
+    act_loss = compute_time_weighted_velocity_consistency_loss(
+        v_au, v_cl, t, low_t_cutoff=0.7, low_t_boost=2.0
+    )
+    # raw_w = [2, 1], norm_w = [4/3, 2/3], sample_losses = [1, 4] -> mean = (4/3 + 8/3)/2 = 2.0
+    torch.testing.assert_close(act_loss, torch.tensor(2.0), rtol=1e-6, atol=1e-6)
+    act_loss.backward()
+    assert v_cl.grad is None
+    assert v_au.grad is not None
+
+
+@pytest.mark.parametrize("mode", ["P1", "P2", "P3"])
+def test_pi0_sft_forward_p1_p2_p3_end_to_end_and_teacher_isolation(
+    mode: str, monkeypatch
+):
+    monkeypatch.setattr(model, "IMAGE_RESOLUTION", (16, 16))
+    if mode == "P1":
+        vl_cfg = VLConsistencyConfig(
+            vl_align_start_layer=2,
+            vl_align_end_layer=3,
+            base_v_anchor_weight=0.5,
+            base_k_anchor_weight=0.25,
+        )
+    elif mode == "P2":
+        vl_cfg = VLConsistencyConfig(
+            vl_align_start_layer=2,
+            vl_align_end_layer=3,
+            aug_v_weight=0.25,
+            aug_act_weight=0.5,
+            aug_fm_weight=0.5,
+            aug_strength=1.0,
+        )
+    else:
+        vl_cfg = VLConsistencyConfig(
+            vl_align_start_layer=2,
+            vl_align_end_layer=3,
+            aug_v_weight=0.25,
+            aug_act_weight=0.5,
+            aug_fm_weight=0.5,
+            aug_strength=1.0,
+            base_v_anchor_weight=0.5,
+            base_k_anchor_weight=0.25,
+        )
+
+    policy = _make_tiny_pi0(
+        depth=4, consft_tau=0.5, consft_self_norm=True, vl_cfg=vl_cfg
+    )
+    param_names_before = set(policy.state_dict().keys())
+
+    if vl_cfg.base_anchor_enabled:
+        teacher = _make_tiny_pi0(depth=4)
+        teacher.load_state_dict(policy.state_dict())
+        teacher.requires_grad_(False).eval()
+        policy._vl_teacher_box["model"] = teacher
+
+    # Teacher MUST NOT appear in student's state_dict or named_parameters!
+    assert set(policy.state_dict().keys()) == param_names_before
+    assert not any("teacher" in n for n, _ in policy.named_parameters())
+
+    batch = _make_tiny_batch(batch_size=2, h=16, w=16)
+    noise = torch.randn(2, 3, 6)
+    time = torch.tensor([0.35, 0.85])
+    out = policy.sft_forward(
+        data=batch,
+        use_action_chunk_loss=True,
+        train=True,
+        noise=noise,
+        time=time,
+        return_loss_statistics=True,
+    )
+    assert isinstance(out, dict)
+    assert torch.isfinite(out["loss"])
+    assert "vl/clean_fm_loss" in out
+    if vl_cfg.aug_enabled:
+        assert "vl/v_aug_loss" in out and "vl/v_aug_cos" in out
+        assert "vl/act_aug_loss" in out and "vl/fm_aug_loss" in out
+    if vl_cfg.base_anchor_enabled:
+        assert "vl/v_base_loss" in out and "vl/v_base_cos" in out
+        assert "vl/k_base_cos" in out
+
+    out["loss"].backward()
+    assert policy.img.proj.weight.grad is not None
+    assert policy.action_out_proj.weight.grad is not None
+    if vl_cfg.base_anchor_enabled:
+        assert all(p.grad is None for p in policy._vl_teacher_box["model"].parameters())
+
+    # Eval mode (train=False) disables VL consistency cleanly.
+    with torch.no_grad():
+        eval_out = policy.sft_forward(
+            data=batch,
+            use_action_chunk_loss=True,
+            train=False,
+            noise=noise,
+            time=time,
+            return_loss_statistics=True,
+        )
+    assert "vl/v_aug_loss" not in eval_out and "vl/v_base_loss" not in eval_out
+
+
+def test_guards_rlt_kv_cache_and_masked_camera_skip():
+    # 1. Masked-out camera is untouched by apply_rtx_appearance_aug.
+    imgs = {
+        "base_0_rgb": torch.rand(2, 16, 16, 3) * 2.0 - 1.0,
+        "right_wrist_0_rgb": torch.zeros(2, 16, 16, 3),
+    }
+    masks = {
+        "base_0_rgb": torch.ones(2, dtype=torch.bool),
+        "right_wrist_0_rgb": torch.zeros(2, dtype=torch.bool),
+    }
+    out = apply_rtx_appearance_aug(imgs, strength=1.0, image_masks=masks)
+    torch.testing.assert_close(out["right_wrist_0_rgb"], imgs["right_wrist_0_rgb"])
+
+    # 2. use_rlt=True with vl_consistency enabled raises NotImplementedError.
+    policy = _make_tiny_pi0(
+        depth=4,
+        vl_cfg=VLConsistencyConfig(
+            vl_align_start_layer=2, vl_align_end_layer=3, aug_v_weight=0.25
+        ),
+    )
+    policy.rlt_cfg = SimpleNamespace(use_rlt=True)
+    with pytest.raises(NotImplementedError, match="RLT"):
+        policy.sft_forward(data=_make_tiny_batch(), train=True)
+
+    # 3. Unpacked Attention.forward rejects return_prefix_kv alongside kv_cache.
+    attn = gemma.Attention(_tiny_gemma_configs(depth=1))
+    x0 = torch.randn(1, 4, 32)
+    dummy_kv = (torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+    with pytest.raises(ValueError, match="kv_cache"):
+        attn(
+            [x0, None],
+            positions=torch.arange(4).unsqueeze(0),
+            attn_mask=torch.ones(1, 1, 4, 6, dtype=torch.bool),
+            kv_cache=dummy_kv,
+            return_prefix_kv=True,
+        )

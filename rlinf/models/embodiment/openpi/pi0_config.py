@@ -40,8 +40,13 @@ class Pi0Config:
     discrete_state_input: bool | None = None
     pcd: bool = False
     consft_tau: float = 0.0
+    consft_self_norm: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.consft_self_norm, bool):
+            raise ValueError(
+                f"consft_self_norm must be a bool, got {self.consft_self_norm!r}"
+            )
         if (
             isinstance(self.consft_tau, bool)
             or not math.isfinite(self.consft_tau)

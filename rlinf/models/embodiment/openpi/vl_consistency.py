@@ -1,0 +1,452 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deep-layer V_pre consistency and pretrained VL channel anchoring for Pi0/Pi0.5.
+
+Implements two complementary, zero-inference-overhead training regularizers
+targeted at the causal late-layer prefix Value bottleneck (default L12..17):
+
+1. Cross-appearance consistency (P2): pairs each preprocessed batch with a
+   geometrically-aligned appearance-perturbed view (multi-scale random conv mix,
+   2D smooth illumination/contact shadow, and global exposure/gamma/contrast
+   shift), aligning deep prefix Value vectors ``V_pre`` across all valid prefix
+   tokens (external, wrist, and language+state) plus Action Expert flow velocity.
+2. Pretrained VL direction anchor (P1): anchors clean-view deep prefix ``V_pre``
+   (and optionally ``K_pre``) directions via pure cosine similarity to a frozen
+   reference checkpoint without constraining token norms/amplitudes.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+
+@dataclasses.dataclass(frozen=True)
+class VLConsistencyConfig:
+    """Opt-in deep prefix KV consistency & pretrained direction anchor config."""
+
+    vl_align_start_layer: int = 12
+    vl_align_end_layer: int = 17
+    aug_v_weight: float = 0.0
+    aug_v_rel_mse_weight: float = 0.5
+    aug_act_weight: float = 0.0
+    aug_act_low_t_cutoff: float = 0.7
+    aug_act_low_t_boost: float = 2.0
+    aug_fm_weight: float = 0.0
+    aug_strength: float = 1.0
+    base_v_anchor_weight: float = 0.0
+    base_k_anchor_weight: float = 0.0
+    base_v_anchor_ckpt_path: str = ""
+
+    @property
+    def aug_enabled(self) -> bool:
+        return (
+            self.aug_v_weight > 0.0
+            or self.aug_act_weight > 0.0
+            or self.aug_fm_weight > 0.0
+        )
+
+    @property
+    def base_anchor_enabled(self) -> bool:
+        return self.base_v_anchor_weight > 0.0 or self.base_k_anchor_weight > 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self.aug_enabled or self.base_anchor_enabled
+
+    @property
+    def needs_prefix_kv(self) -> bool:
+        return self.aug_v_weight > 0.0 or self.base_anchor_enabled
+
+    def target_layers(self, num_layers: int) -> set[int]:
+        if not (0 <= self.vl_align_start_layer <= self.vl_align_end_layer < num_layers):
+            raise ValueError(
+                "Expected 0 <= vl_align_start_layer <= vl_align_end_layer < "
+                f"{num_layers}, got [{self.vl_align_start_layer}, {self.vl_align_end_layer}]"
+            )
+        return set(range(self.vl_align_start_layer, self.vl_align_end_layer + 1))
+
+
+def _parse_nonneg_float(cfg: Any, name: str, default: float) -> float:
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.select(cfg, name, default=default)
+    if raw is None:
+        return float(default)
+    if isinstance(raw, bool):
+        raise ValueError(f"Expected finite non-negative float for {name}, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"Expected finite non-negative float for {name}, got {raw!r}")
+    return val
+
+
+def _parse_int(cfg: Any, name: str, default: int) -> int:
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.select(cfg, name, default=default)
+    if raw is None:
+        return int(default)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"Expected int for {name}, got {raw!r}")
+    return int(raw)
+
+
+def build_vl_consistency_config(
+    model_cfg: Any, *, default_base_ckpt_path: str = ""
+) -> VLConsistencyConfig:
+    """Read and validate VL consistency options from ``actor.model.openpi``."""
+    from omegaconf import OmegaConf
+
+    start_layer = _parse_int(model_cfg, "vl_align_start_layer", 12)
+    end_layer = _parse_int(model_cfg, "vl_align_end_layer", 17)
+    if start_layer < 0 or end_layer < start_layer:
+        raise ValueError(
+            "Expected 0 <= vl_align_start_layer <= vl_align_end_layer, "
+            f"got [{start_layer}, {end_layer}]"
+        )
+
+    aug_v_weight = _parse_nonneg_float(model_cfg, "aug_v_weight", 0.0)
+    aug_v_rel_mse_weight = _parse_nonneg_float(model_cfg, "aug_v_rel_mse_weight", 0.5)
+    aug_act_weight = _parse_nonneg_float(model_cfg, "aug_act_weight", 0.0)
+    aug_act_low_t_cutoff = _parse_nonneg_float(model_cfg, "aug_act_low_t_cutoff", 0.7)
+    aug_act_low_t_boost = _parse_nonneg_float(model_cfg, "aug_act_low_t_boost", 2.0)
+    aug_fm_weight = _parse_nonneg_float(model_cfg, "aug_fm_weight", 0.0)
+    aug_strength = _parse_nonneg_float(model_cfg, "aug_strength", 1.0)
+    base_v_anchor_weight = _parse_nonneg_float(model_cfg, "base_v_anchor_weight", 0.0)
+    base_k_anchor_weight = _parse_nonneg_float(model_cfg, "base_k_anchor_weight", 0.0)
+
+    if not (0.0 < aug_act_low_t_cutoff <= 1.0):
+        raise ValueError(
+            f"Expected aug_act_low_t_cutoff in (0, 1], got {aug_act_low_t_cutoff}"
+        )
+    if aug_act_low_t_boost < 1.0:
+        raise ValueError(
+            f"Expected aug_act_low_t_boost >= 1.0, got {aug_act_low_t_boost}"
+        )
+    if (aug_v_weight > 0.0 or aug_act_weight > 0.0 or aug_fm_weight > 0.0) and (
+        aug_strength <= 0.0
+    ):
+        raise ValueError(
+            f"Expected aug_strength > 0 when aug consistency is enabled, got {aug_strength}"
+        )
+
+    raw_ckpt = OmegaConf.select(model_cfg, "base_v_anchor_ckpt_path", default="")
+    ckpt_path = "" if raw_ckpt is None else str(raw_ckpt).strip()
+    if not ckpt_path and (base_v_anchor_weight > 0.0 or base_k_anchor_weight > 0.0):
+        ckpt_path = str(default_base_ckpt_path).strip()
+
+    return VLConsistencyConfig(
+        vl_align_start_layer=start_layer,
+        vl_align_end_layer=end_layer,
+        aug_v_weight=aug_v_weight,
+        aug_v_rel_mse_weight=aug_v_rel_mse_weight,
+        aug_act_weight=aug_act_weight,
+        aug_act_low_t_cutoff=aug_act_low_t_cutoff,
+        aug_act_low_t_boost=aug_act_low_t_boost,
+        aug_fm_weight=aug_fm_weight,
+        aug_strength=aug_strength,
+        base_v_anchor_weight=base_v_anchor_weight,
+        base_k_anchor_weight=base_k_anchor_weight,
+        base_v_anchor_ckpt_path=ckpt_path,
+    )
+
+
+def _rand_uniform(
+    shape: tuple[int, ...],
+    low: float,
+    high: float,
+    *,
+    device: torch.device,
+    rng: torch.Generator | None,
+) -> torch.Tensor:
+    rng_device = rng.device if rng is not None else device
+    u = torch.rand(shape, generator=rng, device=rng_device, dtype=torch.float32)
+    return u.to(device=device) * (high - low) + low
+
+
+def _rand_normal(
+    shape: tuple[int, ...],
+    *,
+    device: torch.device,
+    rng: torch.Generator | None,
+) -> torch.Tensor:
+    rng_device = rng.device if rng is not None else device
+    z = torch.randn(shape, generator=rng, device=rng_device, dtype=torch.float32)
+    return z.to(device=device)
+
+
+@torch.no_grad()
+def apply_rtx_appearance_aug(
+    images: dict[str, torch.Tensor],
+    *,
+    strength: float = 1.0,
+    rng: torch.Generator | None = None,
+    image_masks: dict[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Apply geometry-preserving RTX-subspace appearance perturbations.
+
+    Each camera image tensor ``(B, H, W, C)`` in ``[-1, 1]`` is transformed
+    independently per batch element and per camera without changing pixel
+    coordinates, preserving exact patch correspondence with the clean view:
+      1. Multi-scale per-sample 3x3 random conv texture/reflectance mixing;
+      2. 2D smooth illumination field + center-ROI elliptical shadow/specular blob;
+      3. Global gamma, exposure bias, contrast, and saturation shift.
+    """
+    if strength <= 0.0:
+        return {k: v.clone() for k, v in images.items()}
+
+    s = float(strength)
+    out: dict[str, torch.Tensor] = {}
+    for key, img in images.items():
+        if image_masks is not None and key in image_masks:
+            if not bool(image_masks[key].bool().any().item()):
+                out[key] = img.clone()
+                continue
+        if img.ndim != 4 or img.shape[-1] != 3:
+            raise ValueError(
+                f"Expected image {key!r} with shape (B, H, W, 3), got {tuple(img.shape)}"
+            )
+        orig_dtype = img.dtype
+        device = img.device
+        B, H, W, C = img.shape
+        x = (img.float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+
+        # 1. Per-sample 3x3 random conv mix with per-channel stat matching.
+        weight = _rand_normal((B * C, C, 3, 3), device=device, rng=rng) / math.sqrt(
+            float(C * 9)
+        )
+        y = F.conv2d(
+            x.reshape(1, B * C, H, W),
+            weight,
+            padding=1,
+            groups=B,
+        ).reshape(B, C, H, W)
+        x_mean = x.mean(dim=(-2, -1), keepdim=True)
+        x_std = x.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
+        y_mean = y.mean(dim=(-2, -1), keepdim=True)
+        y_std = y.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
+        y = (y - y_mean) / y_std * x_std + x_mean
+        alpha = _rand_uniform(
+            (B, 1, 1, 1),
+            min(0.12 * s, 0.55),
+            min(0.45 * s, 0.70),
+            device=device,
+            rng=rng,
+        )
+        x = ((1.0 - alpha) * x + alpha * y).clamp(0.0, 1.0)
+
+        # 2. 2D smooth spatial illumination gain/bias + center-ROI soft blob.
+        gain_coarse = 1.0 + _rand_uniform(
+            (B, 1, 4, 4), -0.35 * s, 0.35 * s, device=device, rng=rng
+        )
+        gain_map = F.interpolate(
+            gain_coarse, size=(H, W), mode="bilinear", align_corners=False
+        )
+        bias_coarse = _rand_uniform(
+            (B, 1, 4, 4), -0.09 * s, 0.09 * s, device=device, rng=rng
+        )
+        bias_map = F.interpolate(
+            bias_coarse, size=(H, W), mode="bilinear", align_corners=False
+        )
+        yy = torch.linspace(0.0, 1.0, H, device=device, dtype=torch.float32).view(
+            1, 1, H, 1
+        )
+        xx = torch.linspace(0.0, 1.0, W, device=device, dtype=torch.float32).view(
+            1, 1, 1, W
+        )
+        cy = _rand_uniform((B, 1, 1, 1), 0.25, 0.75, device=device, rng=rng)
+        cx = _rand_uniform((B, 1, 1, 1), 0.25, 0.75, device=device, rng=rng)
+        ry = _rand_uniform((B, 1, 1, 1), 0.14, 0.36, device=device, rng=rng)
+        rx = _rand_uniform((B, 1, 1, 1), 0.14, 0.36, device=device, rng=rng)
+        blob_amp = _rand_uniform(
+            (B, 1, 1, 1), -0.38 * s, 0.25 * s, device=device, rng=rng
+        )
+        blob = blob_amp * torch.exp(
+            -0.5 * (((yy - cy) / ry).square() + ((xx - cx) / rx).square())
+        )
+        shade_gain = (gain_map + blob).clamp(0.35, 1.75)
+        x = (x * shade_gain + bias_map).clamp(0.0, 1.0)
+
+        # 3. Global gamma, exposure bias, contrast, and saturation shift.
+        log_gamma = _rand_uniform(
+            (B, 1, 1, 1), -0.35 * s, 0.35 * s, device=device, rng=rng
+        )
+        x = x.clamp_min(1e-5).pow(torch.exp(log_gamma))
+        bright_bias = _rand_uniform(
+            (B, 1, 1, 1), -0.10 * s, 0.22 * s, device=device, rng=rng
+        )
+        x = (x + bright_bias).clamp(0.0, 1.0)
+        contrast = _rand_uniform(
+            (B, 1, 1, 1),
+            max(0.35, 1.0 - 0.35 * s),
+            1.0 + 0.25 * s,
+            device=device,
+            rng=rng,
+        )
+        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+        c_mean = gray.mean(dim=(-2, -1), keepdim=True)
+        x = (x * contrast + c_mean * (1.0 - contrast)).clamp(0.0, 1.0)
+        sat = _rand_uniform(
+            (B, 1, 1, 1),
+            max(0.25, 1.0 - 0.35 * s),
+            1.0 + 0.25 * s,
+            device=device,
+            rng=rng,
+        )
+        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+        x = (x * sat + gray * (1.0 - sat)).clamp(0.0, 1.0)
+
+        out[key] = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
+    return out
+
+
+def _masked_token_mean(
+    values: torch.Tensor, prefix_mask: torch.Tensor | None
+) -> torch.Tensor:
+    """Average ``(B, T, K)`` or packed ``(1, N_valid, K)`` over valid tokens."""
+    if prefix_mask is None:
+        return values.mean()
+    mask = prefix_mask.to(device=values.device, dtype=values.dtype).unsqueeze(-1)
+    denom = (mask.sum() * values.shape[-1]).clamp_min(1.0)
+    return (values * mask).sum() / denom
+
+
+def compute_prefix_v_consistency_loss(
+    clean_kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    aug_kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    layers: set[int],
+    *,
+    rel_mse_weight: float = 0.5,
+    prefix_mask: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Align augmented-view prefix ``V_pre`` to stop-grad clean-view ``V_pre``."""
+    layer_losses = []
+    layer_cos = []
+    layer_rel_mse = []
+    for lyr in sorted(layers):
+        v_clean = clean_kv_map[lyr][1].detach().float()
+        v_aug = aug_kv_map[lyr][1].float()
+        if v_clean.shape != v_aug.shape:
+            raise ValueError(
+                f"Layer {lyr} V_pre shape mismatch: clean={tuple(v_clean.shape)} "
+                f"vs aug={tuple(v_aug.shape)}"
+            )
+        cos = F.cosine_similarity(v_aug, v_clean, dim=-1, eps=eps)
+        cos_dist = 1.0 - cos
+        rel_mse = (v_aug - v_clean).square().sum(dim=-1) / (
+            v_clean.square().sum(dim=-1).clamp_min(eps)
+        )
+        elem = cos_dist + float(rel_mse_weight) * rel_mse
+        layer_losses.append(_masked_token_mean(elem, prefix_mask))
+        layer_cos.append(_masked_token_mean(cos.detach(), prefix_mask))
+        layer_rel_mse.append(_masked_token_mean(rel_mse.detach(), prefix_mask))
+
+    loss = torch.stack(layer_losses).mean()
+    metrics = {
+        "vl/v_aug_loss": loss.detach(),
+        "vl/v_aug_cos": torch.stack(layer_cos).mean().detach(),
+        "vl/v_aug_rel_mse": torch.stack(layer_rel_mse).mean().detach(),
+    }
+    return loss, metrics
+
+
+def compute_prefix_base_direction_loss(
+    clean_kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    base_kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    layers: set[int],
+    *,
+    v_weight: float,
+    k_weight: float = 0.0,
+    prefix_mask: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Pure cosine direction anchor against frozen pretrained prefix K/V."""
+    v_losses, v_cos_list = [], []
+    k_losses, k_cos_list = [], []
+    for lyr in sorted(layers):
+        k_clean, v_clean = clean_kv_map[lyr]
+        k_base, v_base = base_kv_map[lyr]
+        if v_weight > 0.0:
+            vc = v_clean.float()
+            vb = v_base.detach().float()
+            cos_v = F.cosine_similarity(vc, vb, dim=-1, eps=eps)
+            v_losses.append(_masked_token_mean(1.0 - cos_v, prefix_mask))
+            v_cos_list.append(_masked_token_mean(cos_v.detach(), prefix_mask))
+        if k_weight > 0.0:
+            kc = k_clean.float()
+            kb = k_base.detach().float()
+            cos_k = F.cosine_similarity(kc, kb, dim=-1, eps=eps)
+            k_losses.append(_masked_token_mean(1.0 - cos_k, prefix_mask))
+            k_cos_list.append(_masked_token_mean(cos_k.detach(), prefix_mask))
+
+    total = torch.zeros((), device=next(iter(clean_kv_map.values()))[1].device)
+    metrics: dict[str, torch.Tensor] = {}
+    if v_losses:
+        v_loss = torch.stack(v_losses).mean()
+        total = total + float(v_weight) * v_loss
+        metrics["vl/v_base_loss"] = v_loss.detach()
+        metrics["vl/v_base_cos"] = torch.stack(v_cos_list).mean().detach()
+    if k_losses:
+        k_loss = torch.stack(k_losses).mean()
+        total = total + float(k_weight) * k_loss
+        metrics["vl/k_base_loss"] = k_loss.detach()
+        metrics["vl/k_base_cos"] = torch.stack(k_cos_list).mean().detach()
+    return total, metrics
+
+
+def compute_time_weighted_velocity_consistency_loss(
+    v_aug: torch.Tensor,
+    v_clean: torch.Tensor,
+    time: torch.Tensor,
+    *,
+    low_t_cutoff: float = 0.7,
+    low_t_boost: float = 2.0,
+    use_action_chunk_loss: bool = False,
+    action_chunk: int | None = None,
+    action_env_dim: int | None = None,
+    action_loss_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stop-grad Action Expert velocity consistency with optional low-t emphasis."""
+    per_elem = torch.square(v_aug.float() - v_clean.detach().float())
+    mask = action_loss_mask
+    if mask is not None:
+        mask = torch.as_tensor(mask, device=per_elem.device, dtype=torch.bool)
+    if use_action_chunk_loss:
+        horizon = action_chunk if action_chunk is not None else per_elem.shape[1]
+        env_dim = action_env_dim if action_env_dim is not None else per_elem.shape[-1]
+        per_elem = per_elem[:, :horizon, :env_dim]
+        if mask is not None:
+            mask = mask[:, :horizon, :env_dim]
+
+    if mask is not None:
+        valid_counts = mask.sum(dim=(1, 2)).clamp_min(1)
+        sample_losses = per_elem.masked_fill(~mask, 0.0).sum(dim=(1, 2)) / valid_counts
+    else:
+        sample_losses = per_elem.mean(dim=(1, 2))
+
+    t = time.to(device=sample_losses.device, dtype=torch.float32)
+    raw_w = torch.where(
+        t <= float(low_t_cutoff),
+        torch.full_like(t, float(low_t_boost)),
+        torch.ones_like(t),
+    )
+    w_t = raw_w / raw_w.mean().clamp_min(1e-6)
+    return (w_t * sample_losses).mean()

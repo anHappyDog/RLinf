@@ -21,8 +21,10 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -52,6 +54,13 @@ from rlinf.models.embodiment.openpi.modules.flash_attention import (
 from rlinf.models.embodiment.openpi.modules.utils import _str_to_dtype
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+from rlinf.models.embodiment.openpi.vl_consistency import (
+    VLConsistencyConfig,
+    apply_rtx_appearance_aug,
+    compute_prefix_base_direction_loss,
+    compute_prefix_v_consistency_loss,
+    compute_time_weighted_velocity_consistency_loss,
+)
 
 
 def _read_full_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -189,6 +198,7 @@ class Pi0(model.BaseModel):
         rlt_cfg: OpenPiPytorchRLTConfig | None = None,
         ae_lowrank_cfg: AELowRankConfig | None = None,
         car_drop_cfg: CARDropConfig | None = None,
+        vl_consistency_cfg: VLConsistencyConfig | None = None,
     ):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.image_keys = model.IMAGE_KEYS
@@ -258,6 +268,7 @@ class Pi0(model.BaseModel):
             rlt_cfg=rlt_cfg,
             ae_lowrank_cfg=ae_lowrank_cfg,
             car_drop_cfg=car_drop_cfg,
+            vl_consistency_cfg=vl_consistency_cfg,
         )
         # PI0Pytorch.__init__ sets this globally so fp32 action/value heads
         # use TF32. OpenPI RL keeps this even though it un-compiles sample_actions.
@@ -1147,6 +1158,7 @@ class Pi0(model.BaseModel):
         rlt_cfg: OpenPiPytorchRLTConfig | None,
         ae_lowrank_cfg: AELowRankConfig | None = None,
         car_drop_cfg: CARDropConfig | None = None,
+        vl_consistency_cfg: VLConsistencyConfig | None = None,
     ) -> None:
         """Attach RLinf SFT knobs (num_steps, optional RLT) without a wrapper."""
         self.num_steps = num_steps
@@ -1165,14 +1177,19 @@ class Pi0(model.BaseModel):
             action_env_dim=self.action_env_dim,
             config_name=config_name,
             consft_tau=self._config.consft_tau,
+            consft_self_norm=self._config.consft_self_norm,
         )
         self._last_consft_metrics: dict[str, torch.Tensor] | None = None
         self._last_wrist_drop_metrics: dict[str, torch.Tensor] | None = None
+        self._last_vl_consistency_metrics: dict[str, torch.Tensor] | None = None
         self.inference_wrist_route: tuple[str, float] = ("none", 0.6303)
         self.ae_lowrank_cfg = ae_lowrank_cfg or AELowRankConfig()
         self._ae_refs: dict[str, Any] = {}
         self.car_drop_cfg = car_drop_cfg or CARDropConfig()
         self._car_cache: dict[str, Any] | None = None
+        self.vl_consistency_cfg = vl_consistency_cfg or VLConsistencyConfig()
+        # Keep frozen teacher out of nn.Module._modules so FSDP/optimizer/state_dict ignore it.
+        self._vl_teacher_box: dict[str, Any] = {}
         self.rlt_cfg = rlt_cfg or OpenPiPytorchRLTConfig()
         if self.rlt_cfg.use_rlt:
             from rlinf.models.embodiment.modules.rlt_token_transformer import (
@@ -1357,6 +1374,15 @@ class Pi0(model.BaseModel):
             return float(cfg.consft_tau)
         return 0.0
 
+    def _get_consft_self_norm(self) -> bool:
+        runtime_cfg = getattr(self, "config", None)
+        if runtime_cfg is not None and hasattr(runtime_cfg, "consft_self_norm"):
+            return bool(runtime_cfg.consft_self_norm)
+        cfg = getattr(self, "_config", None)
+        if cfg is not None and hasattr(cfg, "consft_self_norm"):
+            return bool(cfg.consft_self_norm)
+        return False
+
     def _reduce_sft_loss(
         self,
         per_element_loss: torch.Tensor,
@@ -1364,6 +1390,7 @@ class Pi0(model.BaseModel):
         action_loss_mask: torch.Tensor | None = None,
         *,
         train: bool = True,
+        record_metrics: bool = True,
     ) -> torch.Tensor:
         """Reduce flow-matching MSE, giving masked samples equal weight.
 
@@ -1372,7 +1399,8 @@ class Pi0(model.BaseModel):
         unexecuted horizon steps before the mean. An optional mask selects
         supervised elements within each sample. When ``train=True`` and
         ``consft_tau > 0.0``, applies ConSFT (arXiv:2605.08879) sample
-        reweighting ``mean_i(stop_grad(exp(-L_i / tau)) * L_i)``.
+        reweighting ``mean_i(stop_grad(exp(-L_i / tau)) * L_i)``, optionally
+        self-normalized to unit batch-mean weight when ``consft_self_norm=True``.
         """
         if action_loss_mask is not None:
             action_loss_mask = torch.as_tensor(
@@ -1414,19 +1442,378 @@ class Pi0(model.BaseModel):
         elif consft_tau > 0.0:
             sample_losses = per_element_loss.mean(dim=(1, 2))
         else:
-            self._last_consft_metrics = None
+            if record_metrics:
+                self._last_consft_metrics = None
             return per_element_loss.mean()
 
         if consft_tau > 0.0:
-            weights = torch.exp(-sample_losses.detach() / consft_tau)
-            self._last_consft_metrics = {
-                "consft_mean_weight": weights.mean(),
-                "raw_fm_loss": sample_losses.detach().mean(),
-            }
+            raw_weights = torch.exp(-sample_losses.detach() / consft_tau)
+            if self._get_consft_self_norm():
+                weights = raw_weights / raw_weights.mean().clamp_min(1e-6)
+            else:
+                weights = raw_weights
+            if record_metrics:
+                self._last_consft_metrics = {
+                    "consft_mean_weight": raw_weights.mean(),
+                    "raw_fm_loss": sample_losses.detach().mean(),
+                }
             return (weights * sample_losses).mean()
 
-        self._last_consft_metrics = None
+        if record_metrics:
+            self._last_consft_metrics = None
         return sample_losses.mean()
+
+    def _get_vl_teacher(self, device: torch.device) -> Pi0:
+        """Lazily load and cache a frozen reference Pi0 teacher off nn.Module."""
+        cached = self._vl_teacher_box.get("model")
+        if cached is not None:
+            if cached.device != device:
+                cached.to(device=device)
+            return cached
+
+        ckpt_str = self.vl_consistency_cfg.base_v_anchor_ckpt_path
+        if not ckpt_str:
+            raise ValueError(
+                "Pretrained VL anchor requires openpi.base_v_anchor_ckpt_path "
+                "(or a valid actor.model.model_path)."
+            )
+        from rlinf.models.embodiment.openpi import _apply_openpi_param_dtypes
+        from rlinf.models.embodiment.openpi.checkpoint import (
+            load_base_safetensors,
+            load_full_weights,
+            resolve_full_weights,
+            resolve_model_safetensors,
+        )
+
+        ckpt_path = Path(ckpt_str).expanduser()
+        full_weights_path = resolve_full_weights(ckpt_path)
+        safetensors_path = resolve_model_safetensors(ckpt_path)
+        if full_weights_path is None and safetensors_path is None:
+            raise FileNotFoundError(
+                f"VL teacher checkpoint not found at {ckpt_path}"
+            )
+
+        teacher_cfg = Pi0Config(
+            dtype=self._config.dtype,
+            attention_backend=self._config.attention_backend,
+            paligemma_variant=self._config.paligemma_variant,
+            action_expert_variant=self._config.action_expert_variant,
+            pointnet_variant=self._config.pointnet_variant,
+            action_dim=self.action_dim,
+            action_horizon=self.action_horizon,
+            max_token_len=self.max_token_len,
+            pi05=self.pi05,
+            discrete_state_input=self._config.discrete_state_input,
+            pcd=self.pcd,
+        )
+        teacher = Pi0(
+            teacher_cfg,
+            num_steps=self.num_steps,
+            action_env_dim=self.action_env_dim,
+            action_chunk=self.action_chunk,
+        )
+        teacher.image_keys = self.image_keys
+        _apply_openpi_param_dtypes(teacher, self.embed_dtype)
+        if full_weights_path is not None:
+            load_full_weights(teacher, full_weights_path, expect_rlt=False)
+        else:
+            assert safetensors_path is not None
+            load_base_safetensors(teacher, safetensors_path)
+        teacher.requires_grad_(False)
+        teacher.eval()
+        teacher.to(device=device)
+        self._vl_teacher_box["model"] = teacher
+        return teacher
+
+    @staticmethod
+    def _concat_observations(
+        obs_a: model.Observation, obs_b: model.Observation
+    ) -> model.Observation:
+        def _cat(a, b):
+            if a is None or b is None:
+                return None
+            return torch.cat((a, b), dim=0)
+
+        return model.Observation(
+            images={k: torch.cat((obs_a.images[k], obs_b.images[k]), dim=0) for k in obs_a.images},
+            image_masks={
+                k: torch.cat((obs_a.image_masks[k], obs_b.image_masks[k]), dim=0)
+                for k in obs_a.image_masks
+            },
+            state=torch.cat((obs_a.state, obs_b.state), dim=0),
+            tokenized_prompt=_cat(obs_a.tokenized_prompt, obs_b.tokenized_prompt),
+            tokenized_prompt_mask=_cat(
+                obs_a.tokenized_prompt_mask, obs_b.tokenized_prompt_mask
+            ),
+            token_ar_mask=_cat(obs_a.token_ar_mask, obs_b.token_ar_mask),
+            token_loss_mask=_cat(obs_a.token_loss_mask, obs_b.token_loss_mask),
+            pcd_xyz=_cat(obs_a.pcd_xyz, obs_b.pcd_xyz),
+        )
+
+    @staticmethod
+    def _split_prefix_kv_halves(
+        kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        *,
+        batch_size: int,
+        packed: bool,
+    ) -> tuple[
+        dict[int, tuple[torch.Tensor, torch.Tensor]],
+        dict[int, tuple[torch.Tensor, torch.Tensor]],
+    ]:
+        clean_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        aug_map: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for lyr, (k_t, v_t) in kv_map.items():
+            if packed:
+                n_half = k_t.shape[1] // 2
+                clean_map[lyr] = (k_t[:, :n_half], v_t[:, :n_half])
+                aug_map[lyr] = (k_t[:, n_half:], v_t[:, n_half:])
+            else:
+                clean_map[lyr] = (k_t[:batch_size], v_t[:batch_size])
+                aug_map[lyr] = (k_t[batch_size:], v_t[batch_size:])
+        return clean_map, aug_map
+
+    def _compute_vl_consistency_sft(
+        self,
+        observation: model.Observation,
+        actions: torch.Tensor,
+        *,
+        use_action_chunk_loss: bool,
+        action_loss_mask: torch.Tensor | None,
+        train: bool,
+        rng: torch.Generator | None = None,
+        noise: torch.Tensor | None = None,
+        time: torch.Tensor | None = None,
+        drop_wrist: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute SFT loss with deep-layer V_pre consistency and/or base anchor.
+
+        When ``cfg.aug_enabled`` is True, clean and appearance-perturbed views are
+        concatenated along the batch dimension into a single ``2B`` forward pass
+        through ``img`` and ``llm`` so every FSDP2 module executes once per step
+        (safe under ``gradient_checkpointing=True`` and halves FSDP collectives).
+        """
+        cfg = self.vl_consistency_cfg
+        if self._is_prefix_frozen() and cfg.needs_prefix_kv:
+            raise ValueError(
+                "VL consistency prefix KV alignment requires an unfrozen VLM prefix"
+            )
+
+        batch_size = actions.shape[0]
+        device = actions.device
+        clean_obs = model.preprocess_observation(
+            observation, train=train, image_keys=self.image_keys, rng=rng
+        )
+        clean_obs = model._observation_to_dtype(clean_obs, self.embed_dtype)
+        actions = actions.to(dtype=torch.float32)
+
+        if noise is None:
+            noise = torch.randn(
+                actions.shape, device=device, dtype=torch.float32, generator=rng
+            )
+        else:
+            noise = noise.to(dtype=torch.float32)
+        if time is None:
+            time = (
+                torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
+                .sample((batch_size,))
+                .to(device=device, dtype=torch.float32)
+            )
+            time = time * 0.999 + 0.001
+        else:
+            time = time.to(dtype=torch.float32)
+        time_expanded = time[:, None, None]
+        x_t = time_expanded * noise + (1.0 - time_expanded) * actions
+        u_t = noise - actions
+
+        suffix_tokens, adarms_cond = self.embed_suffix(clean_obs, x_t, time)
+        kv_layers = (
+            cfg.target_layers(len(self.llm.layers)) if cfg.needs_prefix_kv else None
+        )
+
+        if cfg.aug_enabled:
+            aug_images = apply_rtx_appearance_aug(
+                clean_obs.images,
+                strength=cfg.aug_strength,
+                rng=rng,
+                image_masks=clean_obs.image_masks,
+            )
+            aug_obs = dataclass_replace(clean_obs, images=aug_images)
+            fwd_obs = self._concat_observations(clean_obs, aug_obs)
+            fwd_suffix = torch.cat((suffix_tokens, suffix_tokens), dim=0)
+            fwd_adarms = (
+                torch.cat((adarms_cond, adarms_cond), dim=0)
+                if adarms_cond is not None
+                else None
+            )
+        else:
+            fwd_obs = clean_obs
+            fwd_suffix = suffix_tokens
+            fwd_adarms = adarms_cond
+
+        prefix_tokens, prefix_mask_fwd, prefix_layout = self.embed_prefix_with_layout(
+            fwd_obs
+        )
+        prefix_mask_clean = prefix_mask_fwd[:batch_size]
+        suffix_prefix_mask = self._resolve_wrist_drop_mask(
+            prefix_mask_clean,
+            prefix_layout,
+            train=train,
+            rng=rng,
+            drop_wrist=drop_wrist,
+            time=time,
+        )
+        fwd_suffix_prefix_mask = (
+            torch.cat((suffix_prefix_mask, suffix_prefix_mask), dim=0)
+            if (cfg.aug_enabled and suffix_prefix_mask is not None)
+            else suffix_prefix_mask
+        )
+
+        packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
+            prefix_tokens,
+            prefix_mask_fwd,
+            suffix_len=fwd_suffix.shape[1],
+            suffix_prefix_mask=fwd_suffix_prefix_mask,
+        )
+        if packed_meta is not None:
+            llm_out = self.llm(
+                [packed_prefix, fwd_suffix],
+                packed_prefix_metadata=packed_meta,
+                adarms_cond=[None, fwd_adarms],
+                return_prefix=False,
+                return_prefix_kv_layers=kv_layers,
+            )
+        else:
+            attn = self.prepare_attention(
+                prefix_mask_fwd,
+                suffix_len=fwd_suffix.shape[1],
+                suffix_prefix_mask=fwd_suffix_prefix_mask,
+            )
+            llm_out = self.llm(
+                [prefix_tokens, fwd_suffix],
+                positions=attn.positions,
+                mask=attn.mask,
+                flash_attention_metadata=attn.flash_attention_metadata,
+                adarms_cond=[None, fwd_adarms],
+                return_prefix=False,
+                return_prefix_kv_layers=kv_layers,
+            )
+
+        if kv_layers is not None:
+            (_, suffix_out_all), _, all_kv_map = llm_out
+        else:
+            (_, suffix_out_all), _ = llm_out
+            all_kv_map = None
+
+        v_all = self.velocity_from_suffix(suffix_out_all[:, -self.action_horizon :])
+        if cfg.aug_enabled:
+            v_clean, v_aug = v_all[:batch_size], v_all[batch_size:]
+            if all_kv_map is not None:
+                clean_kv_map, aug_kv_map = self._split_prefix_kv_halves(
+                    all_kv_map,
+                    batch_size=batch_size,
+                    packed=packed_meta is not None,
+                )
+            else:
+                clean_kv_map, aug_kv_map = None, None
+        else:
+            v_clean, v_aug = v_all, None
+            clean_kv_map, aug_kv_map = all_kv_map, None
+
+        per_elem_clean = torch.square(v_clean - u_t)
+        total_loss = self._reduce_sft_loss(
+            per_elem_clean,
+            use_action_chunk_loss,
+            action_loss_mask,
+            train=train,
+            record_metrics=True,
+        )
+        vl_metrics: dict[str, torch.Tensor] = {
+            "vl/clean_fm_loss": total_loss.detach(),
+        }
+        kv_mask = None if packed_meta is not None else prefix_mask_clean
+
+        if cfg.base_anchor_enabled:
+            assert clean_kv_map is not None and kv_layers is not None
+            teacher = self._get_vl_teacher(device)
+            with torch.no_grad():
+                t_prefix, t_mask, _ = teacher.embed_prefix_with_layout(clean_obs)
+                if packed_meta is not None:
+                    t_packed, t_packed_meta = teacher._maybe_prepare_packed_prefix(
+                        t_prefix, t_mask
+                    )
+                    assert t_packed is not None and t_packed_meta is not None
+                    _, _, base_kv_map = teacher.llm(
+                        [t_packed, None],
+                        packed_prefix_metadata=t_packed_meta,
+                        return_prefix=False,
+                        return_prefix_kv_layers=kv_layers,
+                    )
+                else:
+                    t_attn = teacher.prepare_attention(t_mask)
+                    _, _, base_kv_map = teacher.llm(
+                        [t_prefix, None],
+                        positions=t_attn.positions,
+                        mask=t_attn.mask,
+                        flash_attention_metadata=t_attn.flash_attention_metadata,
+                        return_prefix=False,
+                        return_prefix_kv_layers=kv_layers,
+                    )
+            base_loss, base_metrics = compute_prefix_base_direction_loss(
+                clean_kv_map,
+                base_kv_map,
+                kv_layers,
+                v_weight=cfg.base_v_anchor_weight,
+                k_weight=cfg.base_k_anchor_weight,
+                prefix_mask=kv_mask,
+            )
+            total_loss = total_loss + base_loss
+            vl_metrics.update(base_metrics)
+
+        if cfg.aug_enabled:
+            assert v_aug is not None
+            if cfg.aug_v_weight > 0.0:
+                assert (
+                    clean_kv_map is not None
+                    and aug_kv_map is not None
+                    and kv_layers is not None
+                )
+                v_aug_loss, v_aug_metrics = compute_prefix_v_consistency_loss(
+                    clean_kv_map,
+                    aug_kv_map,
+                    kv_layers,
+                    rel_mse_weight=cfg.aug_v_rel_mse_weight,
+                    prefix_mask=kv_mask,
+                )
+                total_loss = total_loss + float(cfg.aug_v_weight) * v_aug_loss
+                vl_metrics.update(v_aug_metrics)
+            if cfg.aug_act_weight > 0.0:
+                act_aug_loss = compute_time_weighted_velocity_consistency_loss(
+                    v_aug,
+                    v_clean,
+                    time,
+                    low_t_cutoff=cfg.aug_act_low_t_cutoff,
+                    low_t_boost=cfg.aug_act_low_t_boost,
+                    use_action_chunk_loss=use_action_chunk_loss,
+                    action_chunk=self.action_chunk,
+                    action_env_dim=self.action_env_dim,
+                    action_loss_mask=action_loss_mask,
+                )
+                total_loss = total_loss + float(cfg.aug_act_weight) * act_aug_loss
+                vl_metrics["vl/act_aug_loss"] = act_aug_loss.detach()
+            if cfg.aug_fm_weight > 0.0:
+                per_elem_aug = torch.square(v_aug - u_t)
+                aug_fm_loss = self._reduce_sft_loss(
+                    per_elem_aug,
+                    use_action_chunk_loss,
+                    action_loss_mask,
+                    train=train,
+                    record_metrics=False,
+                )
+                total_loss = total_loss + float(cfg.aug_fm_weight) * aug_fm_loss
+                vl_metrics["vl/fm_aug_loss"] = aug_fm_loss.detach()
+
+        self._last_vl_consistency_metrics = vl_metrics
+        return total_loss, per_elem_clean
 
     def _sft_forward_with_rlt_prefix(
         self,
@@ -1509,15 +1896,27 @@ class Pi0(model.BaseModel):
                 sample_kwargs["noise"] = noise
             if time is not None:
                 sample_kwargs["time"] = time
-            per_element_loss = self.compute_loss(
-                observation, actions, train=train, **sample_kwargs
-            )
-            loss = self._reduce_sft_loss(
-                per_element_loss,
-                use_action_chunk_loss,
-                action_loss_mask,
-                train=train,
-            )
+            vl_cfg = getattr(self, "vl_consistency_cfg", None)
+            if train and vl_cfg is not None and vl_cfg.enabled:
+                loss, per_element_loss = self._compute_vl_consistency_sft(
+                    observation,
+                    actions,
+                    use_action_chunk_loss=use_action_chunk_loss,
+                    action_loss_mask=action_loss_mask,
+                    train=train,
+                    **sample_kwargs,
+                )
+            else:
+                self._last_vl_consistency_metrics = None
+                per_element_loss = self.compute_loss(
+                    observation, actions, train=train, **sample_kwargs
+                )
+                loss = self._reduce_sft_loss(
+                    per_element_loss,
+                    use_action_chunk_loss,
+                    action_loss_mask,
+                    train=train,
+                )
             if not return_loss_statistics:
                 return loss
             with torch.no_grad():
@@ -1554,8 +1953,15 @@ class Pi0(model.BaseModel):
                 output.update(self._last_consft_metrics)
             if getattr(self, "_last_wrist_drop_metrics", None):
                 output.update(self._last_wrist_drop_metrics)
+            if getattr(self, "_last_vl_consistency_metrics", None):
+                output.update(self._last_vl_consistency_metrics)
             return output
 
+        vl_cfg = getattr(self, "vl_consistency_cfg", None)
+        if train and vl_cfg is not None and vl_cfg.enabled:
+            raise NotImplementedError(
+                "VL consistency is not supported together with RLT (use_rlt=True)."
+            )
         per_element_loss, prefix_output, prefix_mask = (
             self._sft_forward_with_rlt_prefix(observation, actions, train=train)
         )

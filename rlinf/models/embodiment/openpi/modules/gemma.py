@@ -327,12 +327,13 @@ class Attention(nn.Module):
         flash_attention_metadata: FlashAttentionMetadata | None = None,
         packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_attn_len: int | None = None,
+        return_prefix_kv: bool = False,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
             list[torch.Tensor | None],
-            tuple[torch.Tensor, torch.Tensor],
-            torch.Tensor,
+            tuple[torch.Tensor, torch.Tensor] | None,
+            torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         ]
     ):
         """Multi-expert attention forward.
@@ -356,6 +357,11 @@ class Attention(nn.Module):
             otherwise ``(outputs, new_kv_cache, prefix_attn_probs)``.
         """
         rope = _apply_rope_pytorch if self.pytorch_numerics else _apply_rope
+
+        if return_prefix_attn_len is not None and return_prefix_kv:
+            raise ValueError(
+                "return_prefix_attn_len and return_prefix_kv are mutually exclusive"
+            )
 
         if packed_prefix_metadata is not None:
             if kv_cache is not None or return_prefix_attn_len is not None:
@@ -397,7 +403,12 @@ class Attention(nn.Module):
                 out_s = self.o_proj[1](
                     enc_s.reshape(enc_s.shape[0], enc_s.shape[1], -1)
                 )
+                if return_prefix_kv:
+                    return [out_p, out_s], None, (k_p, v_p)
                 return [out_p, out_s], None
+
+            if return_prefix_kv:
+                return [out_p, None], None, (k_p, v_p)
 
             batch_size = packed_prefix_metadata.batch_size
             prefix_len = packed_prefix_metadata.prefix_length
@@ -541,6 +552,15 @@ class Attention(nn.Module):
 
         if prefix_attn_probs is not None:
             return outputs, new_kv_cache, prefix_attn_probs
+        if return_prefix_kv:
+            if kv_cache is not None:
+                raise ValueError("return_prefix_kv does not support kv_cache")
+            if xs[0] is None:
+                raise ValueError(
+                    "return_prefix_kv requires non-None prefix tokens xs[0]"
+                )
+            prefix_len = xs[0].shape[1]
+            return outputs, new_kv_cache, (k[:, :prefix_len], v[:, :prefix_len])
         return outputs, new_kv_cache
 
 
@@ -635,12 +655,13 @@ class Block(nn.Module):
         return_prefix_attn_len: int | None = None,
         skip_all_ffn: bool = False,
         packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
+        return_prefix_kv: bool = False,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
             list[torch.Tensor | None],
-            tuple[torch.Tensor, torch.Tensor],
-            torch.Tensor,
+            tuple[torch.Tensor, torch.Tensor] | None,
+            torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         ]
     ):
         """Forward pass.
@@ -675,6 +696,7 @@ class Block(nn.Module):
 
         # Attention
         prefix_attn: torch.Tensor | None = None
+        prefix_kv: tuple[torch.Tensor, torch.Tensor] | None = None
         if return_prefix_attn_len is not None:
             post_attn, kv_cache, prefix_attn = self.attn(
                 pre_attn,
@@ -684,6 +706,16 @@ class Block(nn.Module):
                 flash_attention_metadata=flash_attention_metadata,
                 packed_prefix_metadata=packed_prefix_metadata,
                 return_prefix_attn_len=return_prefix_attn_len,
+            )
+        elif return_prefix_kv:
+            post_attn, kv_cache, prefix_kv = self.attn(
+                pre_attn,
+                positions,
+                attn_mask,
+                kv_cache,
+                flash_attention_metadata=flash_attention_metadata,
+                packed_prefix_metadata=packed_prefix_metadata,
+                return_prefix_kv=True,
             )
         else:
             post_attn, kv_cache = self.attn(
@@ -698,6 +730,8 @@ class Block(nn.Module):
         if skip_all_ffn:
             if prefix_attn is not None:
                 return xs, kv_cache, prefix_attn
+            if prefix_kv is not None:
+                return xs, kv_cache, prefix_kv
             return xs, kv_cache
 
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
@@ -738,6 +772,8 @@ class Block(nn.Module):
 
         if prefix_attn is not None:
             return xs, kv_cache, prefix_attn
+        if prefix_kv is not None:
+            return xs, kv_cache, prefix_kv
         return xs, kv_cache
 
 
@@ -804,12 +840,14 @@ class Module(nn.Module):
         packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_attn_layers: set[int] | None = None,
         return_prefix_attn_only: bool = False,
+        return_prefix_kv_layers: set[int] | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
         | tuple[
             list[torch.Tensor | None],
             tuple[torch.Tensor, torch.Tensor],
-            dict[int, torch.Tensor],
+            dict[int, torch.Tensor]
+            | dict[int, tuple[torch.Tensor, torch.Tensor]],
         ]
     ):
         """Full transformer forward pass.
@@ -837,6 +875,10 @@ class Module(nn.Module):
         """
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
+        if return_prefix_attn_layers is not None and return_prefix_kv_layers is not None:
+            raise ValueError(
+                "return_prefix_attn_layers and return_prefix_kv_layers are mutually exclusive"
+            )
 
         if (
             sum(
@@ -903,6 +945,9 @@ class Module(nn.Module):
         prefix_attn_maps: dict[int, torch.Tensor] | None = (
             {} if return_prefix_attn_layers is not None else None
         )
+        prefix_kv_maps: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = (
+            {} if return_prefix_kv_layers is not None else None
+        )
         max_layer_idx = (
             max(return_prefix_attn_layers)
             if (return_prefix_attn_only and return_prefix_attn_layers)
@@ -919,6 +964,9 @@ class Module(nn.Module):
             want_attn = (
                 return_prefix_attn_layers is not None
                 and i in return_prefix_attn_layers
+            )
+            want_kv = (
+                return_prefix_kv_layers is not None and i in return_prefix_kv_layers
             )
             attn_prefix_len: int | None = None
             if want_attn:
@@ -950,9 +998,10 @@ class Module(nn.Module):
                     attn_prefix_len,
                     skip_all_ffn,
                     packed_prefix_metadata,
+                    want_kv,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
-            elif attn_prefix_len is not None or skip_all_ffn:
+            elif attn_prefix_len is not None or skip_all_ffn or want_kv:
                 layer_out = layer(
                     xs,
                     layer_kv,
@@ -965,6 +1014,7 @@ class Module(nn.Module):
                     attn_prefix_len,
                     skip_all_ffn,
                     packed_prefix_metadata,
+                    want_kv,
                 )
             else:
                 layer_out = layer(
@@ -984,6 +1034,10 @@ class Module(nn.Module):
                 xs, new_kv, prefix_attn = layer_out
                 assert prefix_attn_maps is not None
                 prefix_attn_maps[i] = prefix_attn
+            elif want_kv:
+                xs, new_kv, prefix_kv = layer_out
+                assert prefix_kv_maps is not None
+                prefix_kv_maps[i] = prefix_kv
             else:
                 xs, new_kv = layer_out
             new_layer_kv_caches.append(new_kv)
@@ -1008,6 +1062,8 @@ class Module(nn.Module):
 
         if prefix_attn_maps is not None:
             return outputs, kv_cache, prefix_attn_maps
+        if prefix_kv_maps is not None:
+            return outputs, kv_cache, prefix_kv_maps
         return outputs, kv_cache
 
 
