@@ -45,6 +45,8 @@ class VLConsistencyConfig:
     vl_align_end_layer: int = 17
     aug_v_weight: float = 0.0
     aug_v_rel_mse_weight: float = 0.5
+    aug_v_centered: bool = False
+    aug_v_var_weight: float = 0.25
     aug_act_weight: float = 0.0
     aug_act_low_t_cutoff: float = 0.7
     aug_act_low_t_boost: float = 2.0
@@ -124,6 +126,14 @@ def build_vl_consistency_config(
 
     aug_v_weight = _parse_nonneg_float(model_cfg, "aug_v_weight", 0.0)
     aug_v_rel_mse_weight = _parse_nonneg_float(model_cfg, "aug_v_rel_mse_weight", 0.5)
+    raw_centered = OmegaConf.select(model_cfg, "aug_v_centered", default=False)
+    if raw_centered is None:
+        aug_v_centered = False
+    elif isinstance(raw_centered, bool):
+        aug_v_centered = raw_centered
+    else:
+        raise ValueError(f"Expected bool for aug_v_centered, got {raw_centered!r}")
+    aug_v_var_weight = _parse_nonneg_float(model_cfg, "aug_v_var_weight", 0.25)
     aug_act_weight = _parse_nonneg_float(model_cfg, "aug_act_weight", 0.0)
     aug_act_low_t_cutoff = _parse_nonneg_float(model_cfg, "aug_act_low_t_cutoff", 0.7)
     aug_act_low_t_boost = _parse_nonneg_float(model_cfg, "aug_act_low_t_boost", 2.0)
@@ -157,6 +167,8 @@ def build_vl_consistency_config(
         vl_align_end_layer=end_layer,
         aug_v_weight=aug_v_weight,
         aug_v_rel_mse_weight=aug_v_rel_mse_weight,
+        aug_v_centered=aug_v_centered,
+        aug_v_var_weight=aug_v_var_weight,
         aug_act_weight=aug_act_weight,
         aug_act_low_t_cutoff=aug_act_low_t_cutoff,
         aug_act_low_t_boost=aug_act_low_t_boost,
@@ -207,7 +219,9 @@ def apply_rtx_appearance_aug(
     coordinates, preserving exact patch correspondence with the clean view:
       1. Multi-scale per-sample 3x3 random conv texture/reflectance mixing;
       2. 2D smooth illumination field + center-ROI elliptical shadow/specular blob;
-      3. Global gamma, exposure bias, contrast, and saturation shift.
+      3. Pixel-aligned optical MTF softening (double 3x3 box-Gaussian mix);
+      4. Global gamma, ambient black-level lift, soft-knee exposure rolloff,
+         contrast, and saturation shift.
     """
     if strength <= 0.0:
         return {k: v.clone() for k, v in images.items()}
@@ -284,19 +298,51 @@ def apply_rtx_appearance_aug(
         shade_gain = (gain_map + blob).clamp(0.35, 1.75)
         x = (x * shade_gain + bias_map).clamp(0.0, 1.0)
 
-        # 3. Global gamma, exposure bias, contrast, and saturation shift.
+        # 3. Optical MTF / anti-aliasing softening (preserves pixel alignment).
+        blur = F.avg_pool2d(
+            F.avg_pool2d(x, kernel_size=3, stride=1, padding=1),
+            kernel_size=3,
+            stride=1,
+            padding=1,
+        )
+        blur_alpha = _rand_uniform(
+            (B, 1, 1, 1),
+            0.0,
+            min(0.85 * s, 0.90),
+            device=device,
+            rng=rng,
+        )
+        x = (1.0 - blur_alpha) * x + blur_alpha * blur
+
+        # 4. Global gamma, ambient GI black-level lift, soft filmic rolloff, contrast, saturation.
         log_gamma = _rand_uniform(
-            (B, 1, 1, 1), -0.35 * s, 0.35 * s, device=device, rng=rng
+            (B, 1, 1, 1), -0.45 * s, 0.30 * s, device=device, rng=rng
         )
         x = x.clamp_min(1e-5).pow(torch.exp(log_gamma))
-        bright_bias = _rand_uniform(
-            (B, 1, 1, 1), -0.10 * s, 0.22 * s, device=device, rng=rng
+        black_lift = _rand_uniform(
+            (B, 1, 1, 1), 0.0, min(0.24 * s, 0.30), device=device, rng=rng
         )
-        x = (x + bright_bias).clamp(0.0, 1.0)
+        x = black_lift + (1.0 - black_lift) * x
+        exposure = _rand_uniform(
+            (B, 1, 1, 1),
+            max(0.65, 1.0 - 0.20 * s),
+            1.0 + 0.45 * s,
+            device=device,
+            rng=rng,
+        )
+        # Soft-knee highlight rolloff prevents unnatural hard highlight clipping.
+        x = x * exposure
+        knee = 0.80
+        over = (x - knee).clamp_min(0.0)
+        x = torch.where(
+            x > knee,
+            knee + (1.0 - knee) * torch.tanh(over / (1.0 - knee)),
+            x,
+        ).clamp(0.0, 1.0)
         contrast = _rand_uniform(
             (B, 1, 1, 1),
-            max(0.35, 1.0 - 0.35 * s),
-            1.0 + 0.25 * s,
+            max(0.45, 1.0 - 0.35 * s),
+            1.0 + 0.20 * s,
             device=device,
             rng=rng,
         )
@@ -305,8 +351,8 @@ def apply_rtx_appearance_aug(
         x = (x * contrast + c_mean * (1.0 - contrast)).clamp(0.0, 1.0)
         sat = _rand_uniform(
             (B, 1, 1, 1),
-            max(0.25, 1.0 - 0.35 * s),
-            1.0 + 0.25 * s,
+            max(0.30, 1.0 - 0.35 * s),
+            1.0 + 0.20 * s,
             device=device,
             rng=rng,
         )
@@ -328,19 +374,50 @@ def _masked_token_mean(
     return (values * mask).sum() / denom
 
 
+def _center_valid_tokens(
+    values: torch.Tensor,
+    prefix_mask: torch.Tensor | None,
+    *,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Subtract valid-token mean per KV head and return (centered, rms_std)."""
+    eps_sq = eps * eps
+    if prefix_mask is None:
+        mean = values.mean(dim=(0, 1), keepdim=True)
+        centered = values - mean
+        var = centered.square().mean(dim=(0, 1))
+        return centered, (var + eps_sq).sqrt()
+    mask = prefix_mask.to(device=values.device, dtype=values.dtype)[..., None, None]
+    denom = mask.sum(dim=(0, 1), keepdim=True).clamp_min(1.0)
+    mean = (values * mask).sum(dim=(0, 1), keepdim=True) / denom
+    centered = (values - mean) * mask
+    var = (
+        (centered.square().sum(dim=(0, 1), keepdim=True) / denom).squeeze(0).squeeze(0)
+    )
+    return centered, (var + eps_sq).sqrt()
+
+
 def compute_prefix_v_consistency_loss(
     clean_kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
     aug_kv_map: dict[int, tuple[torch.Tensor, torch.Tensor]],
     layers: set[int],
     *,
     rel_mse_weight: float = 0.5,
+    centered: bool = False,
+    var_weight: float = 0.25,
     prefix_mask: torch.Tensor | None = None,
     eps: float = 1e-6,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Align augmented-view prefix ``V_pre`` to stop-grad clean-view ``V_pre``."""
+    """Align augmented-view prefix ``V_pre`` to stop-grad clean-view ``V_pre``.
+
+    When ``centered=True``, subtracts the valid-token mean per KV head before
+    computing cosine/relative-MSE alignment and adds a variance-preservation
+    hinge so the encoder cannot cheat the loss via constant-mode inflation.
+    """
     layer_losses = []
     layer_cos = []
     layer_rel_mse = []
+    layer_std_ratio = []
     for lyr in sorted(layers):
         v_clean = clean_kv_map[lyr][1].detach().float()
         v_aug = aug_kv_map[lyr][1].float()
@@ -349,13 +426,26 @@ def compute_prefix_v_consistency_loss(
                 f"Layer {lyr} V_pre shape mismatch: clean={tuple(v_clean.shape)} "
                 f"vs aug={tuple(v_aug.shape)}"
             )
-        cos = F.cosine_similarity(v_aug, v_clean, dim=-1, eps=eps)
+        if centered:
+            vc_eval, std_clean = _center_valid_tokens(v_clean, prefix_mask, eps=eps)
+            va_eval, std_aug = _center_valid_tokens(v_aug, prefix_mask, eps=eps)
+            std_ratio = std_aug / std_clean.detach().clamp_min(eps)
+            var_hinge = F.relu(1.0 - std_ratio).mean()
+            layer_std_ratio.append(std_ratio.mean().detach())
+        else:
+            vc_eval = v_clean
+            va_eval = v_aug
+            var_hinge = None
+        cos = F.cosine_similarity(va_eval, vc_eval, dim=-1, eps=eps)
         cos_dist = 1.0 - cos
-        rel_mse = (v_aug - v_clean).square().sum(dim=-1) / (
-            v_clean.square().sum(dim=-1).clamp_min(eps)
+        rel_mse = (va_eval - vc_eval).square().sum(dim=-1) / (
+            vc_eval.square().sum(dim=-1).clamp_min(eps)
         )
         elem = cos_dist + float(rel_mse_weight) * rel_mse
-        layer_losses.append(_masked_token_mean(elem, prefix_mask))
+        lyr_loss = _masked_token_mean(elem, prefix_mask)
+        if var_hinge is not None and var_weight > 0.0:
+            lyr_loss = lyr_loss + float(var_weight) * var_hinge
+        layer_losses.append(lyr_loss)
         layer_cos.append(_masked_token_mean(cos.detach(), prefix_mask))
         layer_rel_mse.append(_masked_token_mean(rel_mse.detach(), prefix_mask))
 
@@ -365,6 +455,8 @@ def compute_prefix_v_consistency_loss(
         "vl/v_aug_cos": torch.stack(layer_cos).mean().detach(),
         "vl/v_aug_rel_mse": torch.stack(layer_rel_mse).mean().detach(),
     }
+    if layer_std_ratio:
+        metrics["vl/v_aug_std_ratio"] = torch.stack(layer_std_ratio).mean().detach()
     return loss, metrics
 
 

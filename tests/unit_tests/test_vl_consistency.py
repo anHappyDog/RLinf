@@ -461,3 +461,120 @@ def test_guards_rlt_kv_cache_and_masked_camera_skip():
             kv_cache=dummy_kv,
             return_prefix_kv=True,
         )
+
+
+def test_centered_prefix_v_consistency_blocks_constant_mode_collapse_and_std_shrink():
+    """Centered V_pre consistency must be invariant to constant-vector inflation and penalize std collapse."""
+    torch.manual_seed(0)
+    vc = torch.randn(2, 6, 1, 8)
+    va_base = vc + 0.5 * torch.randn(2, 6, 1, 8)
+    mask = torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0]], dtype=torch.bool)
+
+    # 1. Adding a huge constant offset +100.0 cheats uncentered loss, but centered loss is strictly invariant.
+    c = torch.full((1, 1, 1, 8), 100.0)
+    uncent_plain, _ = compute_prefix_v_consistency_loss(
+        {12: (vc, vc)}, {12: (va_base, va_base)}, {12}, prefix_mask=mask
+    )
+    uncent_shift, _ = compute_prefix_v_consistency_loss(
+        {12: (vc + c, vc + c)}, {12: (va_base + c, va_base + c)}, {12}, prefix_mask=mask
+    )
+    assert uncent_shift.item() < 0.05 * uncent_plain.item()
+
+    cent_plain, m_plain = compute_prefix_v_consistency_loss(
+        {12: (vc, vc)},
+        {12: (va_base, va_base)},
+        {12},
+        centered=True,
+        var_weight=0.25,
+        prefix_mask=mask,
+    )
+    cent_shift, m_shift = compute_prefix_v_consistency_loss(
+        {12: (vc + c, vc + c)},
+        {12: (va_base + c, va_base + c)},
+        {12},
+        centered=True,
+        var_weight=0.25,
+        prefix_mask=mask,
+    )
+    torch.testing.assert_close(cent_shift, cent_plain, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        m_shift["vl/v_aug_std_ratio"],
+        m_plain["vl/v_aug_std_ratio"],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    # 2. Variance hinge penalizes std collapse (va = 0.5 * vc) and is zero when std matches.
+    va_shrunk = (0.5 * vc).clone().requires_grad_(True)
+    loss_shrunk, m_shrunk = compute_prefix_v_consistency_loss(
+        {12: (vc, vc)},
+        {12: (va_shrunk, va_shrunk)},
+        {12},
+        rel_mse_weight=0.0,
+        centered=True,
+        var_weight=1.0,
+        prefix_mask=mask,
+    )
+    # cos=1 (loss 0), std_ratio=0.5 -> var_hinge = 0.5
+    torch.testing.assert_close(loss_shrunk, torch.tensor(0.5), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(
+        m_shrunk["vl/v_aug_std_ratio"], torch.tensor(0.5), rtol=1e-4, atol=1e-4
+    )
+    loss_shrunk.backward()
+    assert va_shrunk.grad is not None and torch.isfinite(va_shrunk.grad).all()
+
+    # 3. Config parsing validates aug_v_centered & aug_v_var_weight.
+    cfg = build_vl_consistency_config(
+        OmegaConf.create(
+            {
+                "aug_v_weight": 0.1,
+                "aug_v_centered": True,
+                "aug_v_var_weight": 0.3,
+            }
+        )
+    )
+    assert cfg.aug_v_centered is True
+    assert cfg.aug_v_var_weight == pytest.approx(0.3)
+    with pytest.raises(ValueError, match="aug_v_centered"):
+        build_vl_consistency_config(OmegaConf.create({"aug_v_centered": "yes"}))
+
+    # 4. Packed (1, N_valid, K, D) matches unpacked (B, T, K, D) with boolean mask.
+    vc_packed = vc[mask].unsqueeze(0)
+    va_packed = va_base[mask].unsqueeze(0)
+    cent_packed, _ = compute_prefix_v_consistency_loss(
+        {12: (vc_packed, vc_packed)},
+        {12: (va_packed, va_packed)},
+        {12},
+        centered=True,
+        var_weight=0.25,
+        prefix_mask=None,
+    )
+    torch.testing.assert_close(cent_packed, cent_plain, rtol=1e-5, atol=1e-5)
+
+    # 5. Zero-variance channel and all-False mask must yield strictly finite gradients.
+    va_const_ch = va_base.clone()
+    va_const_ch[..., 0] = 3.14
+    va_const_ch.requires_grad_(True)
+    loss_const, _ = compute_prefix_v_consistency_loss(
+        {12: (vc, vc)},
+        {12: (va_const_ch, va_const_ch)},
+        {12},
+        centered=True,
+        var_weight=0.25,
+        prefix_mask=mask,
+    )
+    loss_const.backward()
+    assert va_const_ch.grad is not None and torch.isfinite(va_const_ch.grad).all()
+    assert torch.all(va_const_ch.grad[~mask] == 0.0)
+
+    va_all_masked = va_base.clone().requires_grad_(True)
+    loss_empty, _ = compute_prefix_v_consistency_loss(
+        {12: (vc, vc)},
+        {12: (va_all_masked, va_all_masked)},
+        {12},
+        centered=True,
+        var_weight=0.25,
+        prefix_mask=torch.zeros_like(mask),
+    )
+    loss_empty.backward()
+    assert va_all_masked.grad is not None and torch.isfinite(va_all_masked.grad).all()

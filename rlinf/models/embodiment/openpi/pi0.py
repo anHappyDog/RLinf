@@ -1782,6 +1782,8 @@ class Pi0(model.BaseModel):
                     aug_kv_map,
                     kv_layers,
                     rel_mse_weight=cfg.aug_v_rel_mse_weight,
+                    centered=cfg.aug_v_centered,
+                    var_weight=cfg.aug_v_var_weight,
                     prefix_mask=kv_mask,
                 )
                 total_loss = total_loss + float(cfg.aug_v_weight) * v_aug_loss
