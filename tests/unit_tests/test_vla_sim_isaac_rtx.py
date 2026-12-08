@@ -2716,5 +2716,112 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
     assert set(summary["models"].keys()) == {"m1", "m2"}
 
 
+def test_remote_ssh_tunnel_flags_driver_lib_and_preserves_synced_mesh_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SSH-tunneled cross-cluster remote mode forwards ports, loads driver_lib, and preserves synced meshes."""
+    from evaluations.vla_sim import eval as eval_mod
+    from evaluations.vla_sim.renderers import isaac_rtx_client as client_mod
 
+    parser = eval_mod.build_parser()
+    parsed = parser.parse_args(
+        [
+            "run",
+            "--model",
+            str(tmp_path / "m"),
+            "--panel",
+            str(tmp_path / "p.json"),
+            "--renderer",
+            "isaac_rtx",
+            "--isaac-remote-ssh",
+            "root@example.com",
+            "--isaac-remote-ssh-port",
+            "43738",
+            "--isaac-remote-host",
+            "127.0.0.1",
+            "--isaac-remote-gpus",
+            "0",
+            "--isaac-remote-ssh-tunnel",
+        ]
+    )
+    assert parsed.isaac_remote_ssh_tunnel is True
 
+    script = client_mod._build_remote_launch_script(
+        cache_dir=tmp_path / "cache",
+        worker_dir=tmp_path / "cache" / "remote_gpu0" / "w0",
+        isaac_python=tmp_path / "python.sh",
+        server_script=tmp_path / "server.py",
+        remote_host="127.0.0.1",
+        port=29200,
+        rgpu="0",
+        workcell_usd=tmp_path / "wc.usda",
+        robot_usd_dir=tmp_path / "robots",
+        render_size=(624, 352),
+        slots_per_worker=4,
+        aa_mode="fxaa",
+    )
+    assert 'if [ -d "$CACHE_ROOT/driver_lib" ]; then' in script
+    assert 'DEPS="$CACHE_ROOT/driver_lib${DEPS:+:$DEPS}"' in script
+
+    asset_cache_dir = tmp_path / "cache" / "asset_cache"
+    asset_cache_dir.mkdir(parents=True, exist_ok=True)
+    synced_mesh = asset_cache_dir / "mesh_deadbeef01234567.npz"
+    synced_mesh.write_bytes(b"npz-stub")
+
+    captured_cmds: list[list[str]] = []
+
+    class _DummyProc:
+        stdin = None
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            return None
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _DummyProc:
+        captured_cmds.append(list(cmd))
+        return _DummyProc()
+
+    monkeypatch.setattr(client_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        client_mod.IsaacRtxRendererPool,
+        "_wait_for_workers_ready",
+        lambda self: None,
+    )
+
+    pool = client_mod.IsaacRtxRendererPool(
+        phys_gpu_id="2",
+        isaac_python=tmp_path / "python.sh",
+        cache_dir=tmp_path / "cache",
+        workcell_usd=tmp_path / "wc.usda",
+        robot_usd_dir=tmp_path / "robots",
+        render_size=(624, 352),
+        render_workers=1,
+        envs_per_gpu=4,
+        aa_mode="fxaa",
+        remote_ssh="root@example.com",
+        remote_ssh_port=43738,
+        remote_host="127.0.0.1",
+        remote_gpus=("0",),
+        remote_port_base=29200,
+        remote_ssh_tunnel=True,
+        asset_cache_dir=asset_cache_dir,
+    )
+    try:
+        assert pool._asset_probe_path == synced_mesh
+        assert pool._asset_probe_ephemeral is False
+        assert len(captured_cmds) == 1
+        cmd = captured_cmds[0]
+        assert "-L" in cmd
+        assert "127.0.0.1:29200:127.0.0.1:29200" in cmd
+        assert "ExitOnForwardFailure=yes" in cmd
+        assert "Compression=no" in cmd
+    finally:
+        pool.close()
+
+    # Non-ephemeral synced mesh must NEVER be unlinked by close().
+    assert synced_mesh.is_file()

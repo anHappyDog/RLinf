@@ -619,6 +619,7 @@ def _create_rtx_pool(
         remote_host=str(cfg.get("isaac_remote_host", "") or ""),
         remote_gpus=remote_gpus,
         remote_port_base=int(cfg.get("isaac_remote_port_base", 29200)),
+        remote_ssh_tunnel=bool(cfg.get("isaac_remote_ssh_tunnel", False)),
         asset_cache_dir=isaac_asset_cache_dir,
     )
 
@@ -1503,6 +1504,7 @@ def _resolve_run_settings(
     remote_host = str(getattr(args, "isaac_remote_host", "") or "").strip()
     raw_remote_gpus = str(getattr(args, "isaac_remote_gpus", "") or "").strip()
     remote_port_base = int(getattr(args, "isaac_remote_port_base", 29200) or 29200)
+    remote_ssh_tunnel = bool(getattr(args, "isaac_remote_ssh_tunnel", False))
     remote_gpus_list = (
         [g.strip() for g in raw_remote_gpus.split(",") if g.strip()]
         if raw_remote_gpus
@@ -1571,6 +1573,7 @@ def _resolve_run_settings(
         "isaac_remote_host": remote_host,
         "isaac_remote_gpus": tuple(remote_gpus_list),
         "isaac_remote_port_base": remote_port_base,
+        "isaac_remote_ssh_tunnel": remote_ssh_tunnel,
         "remote_gpu_map": remote_gpu_map,
     }
 
@@ -1623,6 +1626,7 @@ def _build_eval_config(
                 "host": settings["isaac_remote_host"],
                 "gpus": list(settings["isaac_remote_gpus"]),
                 "port_base": settings["isaac_remote_port_base"],
+                "ssh_tunnel": settings["isaac_remote_ssh_tunnel"],
                 "gpu_partition": {
                     g: list(remote_gpu_map.get(g, ())) for g in active_gpus
                 },
@@ -1714,6 +1718,7 @@ def _make_worker_model_cfg(
         "isaac_remote_host": settings["isaac_remote_host"],
         "isaac_remote_gpus": assigned_remote_gpus,
         "isaac_remote_port_base": settings["isaac_remote_port_base"],
+        "isaac_remote_ssh_tunnel": settings["isaac_remote_ssh_tunnel"],
     }
 
 
@@ -2398,6 +2403,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=29200,
         help="Base TCP port on the remote render host (default: 29200).",
+    )
+    p_run.add_argument(
+        "--isaac-remote-ssh-tunnel",
+        action="store_true",
+        help="Forward remote TCP ports over SSH (-L) for cross-cluster hosts without LAN or shared FS.",
     )
     p_run.add_argument("--seed", type=int, default=0, help="Evaluation RNG seed for deterministic ODE noise.")
     p_run.add_argument("--gpus", default="0", help="Comma-separated physical GPU IDs (e.g. '0,1,2,3').")

@@ -273,6 +273,9 @@ def _build_remote_launch_script(
         "MUJOCO_GL PYOPENGL_PLATFORM EGL_DEVICE_ID MUJOCO_EGL_DEVICE_ID",
         'export PATH="$VENV_BIN${PATH:+:$PATH}"',
         f"export PYTHONPATH={q(str(rlinf_root))}",
+        'if [ -d "$CACHE_ROOT/driver_lib" ]; then',
+        '  DEPS="$CACHE_ROOT/driver_lib${DEPS:+:$DEPS}"',
+        "fi",
         'if [ -n "$DEPS" ]; then',
         '  export LD_LIBRARY_PATH="$DEPS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
         "fi",
@@ -350,6 +353,7 @@ class IsaacRtxRendererPool:
         remote_host: str = "",
         remote_gpus: Sequence[str | int] = (),
         remote_port_base: int = 29200,
+        remote_ssh_tunnel: bool = False,
         asset_cache_dir: str | Path | None = None,
     ) -> None:
         self.phys_gpu_id = str(phys_gpu_id)
@@ -419,6 +423,7 @@ class IsaacRtxRendererPool:
             self.remote_host = remote_host_norm
             self.remote_gpus = tuple(norm_remote_gpus)
             self.remote_port_base = port_base_int
+            self.remote_ssh_tunnel = bool(remote_ssh_tunnel)
             self.workers_per_gpu = workers_per_gpu
             self.render_workers = len(self.remote_gpus) * self.workers_per_gpu
         else:
@@ -428,6 +433,7 @@ class IsaacRtxRendererPool:
             self.remote_host = ""
             self.remote_gpus = ()
             self.remote_port_base = int(remote_port_base)
+            self.remote_ssh_tunnel = False
             self.workers_per_gpu = max(1, int(render_workers))
             self.render_workers = self.workers_per_gpu
 
@@ -460,6 +466,7 @@ class IsaacRtxRendererPool:
         )
         self.asset_cache_dir.mkdir(parents=True, exist_ok=True)
         self._asset_probe_path: Path | None = None
+        self._asset_probe_ephemeral: bool = False
 
         self._workers: list[_WorkerHandle] = []
         self._executor = ThreadPoolExecutor(
@@ -470,12 +477,19 @@ class IsaacRtxRendererPool:
 
         try:
             if self.is_remote:
-                probe_path = (
-                    self.asset_cache_dir
-                    / f".rtx_asset_probe_{os.getpid()}_{id(self)}_{time.time_ns()}.tmp"
-                )
-                probe_path.write_text("ok\n", encoding="utf-8")
-                self._asset_probe_path = probe_path
+                if self.remote_ssh_tunnel:
+                    synced_meshes = sorted(self.asset_cache_dir.glob("*.npz"))
+                    if synced_meshes:
+                        self._asset_probe_path = synced_meshes[0]
+                        self._asset_probe_ephemeral = False
+                else:
+                    probe_path = (
+                        self.asset_cache_dir
+                        / f".rtx_asset_probe_{os.getpid()}_{id(self)}_{time.time_ns()}.tmp"
+                    )
+                    probe_path.write_text("ok\n", encoding="utf-8")
+                    self._asset_probe_path = probe_path
+                    self._asset_probe_ephemeral = True
             self._spawn_workers()
             self._wait_for_workers_ready()
         except Exception:
@@ -585,6 +599,18 @@ class IsaacRtxRendererPool:
                     "ServerAliveInterval=15",
                     "-o",
                     "ServerAliveCountMax=3",
+                    *(
+                        [
+                            "-o",
+                            "ExitOnForwardFailure=yes",
+                            "-o",
+                            "Compression=no",
+                            "-L",
+                            f"{self.remote_host}:{port}:{self.remote_host}:{port}",
+                        ]
+                        if self.remote_ssh_tunnel
+                        else []
+                    ),
                     "-p",
                     str(self.remote_ssh_port),
                     "--",
@@ -914,12 +940,14 @@ class IsaacRtxRendererPool:
                     pass
 
         if self._asset_probe_path is not None:
-            try:
-                if self._asset_probe_path.exists():
-                    self._asset_probe_path.unlink()
-            except OSError:
-                pass
+            if self._asset_probe_ephemeral:
+                try:
+                    if self._asset_probe_path.exists():
+                        self._asset_probe_path.unlink()
+                except OSError:
+                    pass
             self._asset_probe_path = None
+            self._asset_probe_ephemeral = False
 
         self._workers.clear()
         self._executor.shutdown(wait=True)
