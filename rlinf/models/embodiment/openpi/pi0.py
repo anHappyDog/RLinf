@@ -56,10 +56,11 @@ from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
 from rlinf.models.embodiment.openpi.vl_consistency import (
     VLConsistencyConfig,
-    apply_rtx_appearance_aug,
+    apply_appearance_aug,
     compute_prefix_base_direction_loss,
     compute_prefix_v_consistency_loss,
     compute_time_weighted_velocity_consistency_loss,
+    reduce_per_sample_action_loss,
 )
 
 
@@ -110,7 +111,9 @@ class PrefixTokenLayout:
         if not self.wrist_slices:
             return prefix_mask
         dropped = prefix_mask.clone()
-        keep_wrist = ~drop_wrist.to(device=prefix_mask.device, dtype=torch.bool)[:, None]
+        keep_wrist = ~drop_wrist.to(device=prefix_mask.device, dtype=torch.bool)[
+            :, None
+        ]
         for sl in self.wrist_slices:
             dropped[:, sl] = dropped[:, sl] & keep_wrist
         return dropped
@@ -319,7 +322,8 @@ class Pi0(model.BaseModel):
             first_shape = imgs[0].shape
             first_dtype = imgs[0].dtype
             if all(
-                img.shape == first_shape and img.dtype == first_dtype for img in imgs[1:]
+                img.shape == first_shape and img.dtype == first_dtype
+                for img in imgs[1:]
             ):
                 num_views = len(imgs)
                 batch_size = first_shape[0]
@@ -379,9 +383,7 @@ class Pi0(model.BaseModel):
                     n_tok = int(image_tokens.shape[1])
                     tokens.append(image_tokens)
                     input_mask.append(
-                        einops.repeat(
-                            obs.image_masks[name], "b -> b s", s=n_tok
-                        )
+                        einops.repeat(obs.image_masks[name], "b -> b s", s=n_tok)
                     )
                     image_slices[name] = slice(offset, offset + n_tok)
                     offset += n_tok
@@ -560,13 +562,13 @@ class Pi0(model.BaseModel):
         raw_mode = getattr(self.car_drop_cfg, "flow_time_wrist_drop_mode", "none")
         if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
             raise ValueError(
-                "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+                "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t', 'ode_complementary'), "
                 f"got {raw_mode!r}"
             )
         mode = raw_mode.strip().lower()
-        if mode not in ("none", "high_t", "low_t"):
+        if mode not in ("none", "high_t", "low_t", "ode_complementary"):
             raise ValueError(
-                "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+                "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t', 'ode_complementary'), "
                 f"got {raw_mode!r}"
             )
 
@@ -574,7 +576,7 @@ class Pi0(model.BaseModel):
         if not (self.training and train):
             return None
 
-        if mode in ("high_t", "low_t"):
+        if mode in ("high_t", "low_t", "ode_complementary"):
             if time is None:
                 raise ValueError(
                     f"flow_time_wrist_drop_mode={mode!r} requires a non-None time tensor"
@@ -585,7 +587,18 @@ class Pi0(model.BaseModel):
                     f"Expected time shape ({B},), got {tuple(t_f32.shape)}"
                 )
             tau = float(getattr(self.car_drop_cfg, "flow_time_wrist_drop_tau", 0.6303))
-            drop_mask = (t_f32 >= tau) if mode == "high_t" else (t_f32 < tau)
+            if mode == "ode_complementary":
+                sig_sq = tau * tau
+                drop_prob_t = t_f32.square() / (sig_sq + t_f32.square())
+                if rng is not None:
+                    rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
+                        device=prefix_mask.device
+                    )
+                else:
+                    rand_vals = torch.rand((B,), device=prefix_mask.device)
+                drop_mask = rand_vals < drop_prob_t
+            else:
+                drop_mask = (t_f32 >= tau) if mode == "high_t" else (t_f32 < tau)
         elif prob > 0.0:
             if rng is not None:
                 rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
@@ -823,8 +836,8 @@ class Pi0(model.BaseModel):
                 ``return_wrist_drop_mask=True``.
         """
         if return_wrist_drop_mask:
-            prefix_tokens, prefix_mask, prefix_layout = (
-                self.embed_prefix_with_layout(observation)
+            prefix_tokens, prefix_mask, prefix_layout = self.embed_prefix_with_layout(
+                observation
             )
             B = prefix_mask.shape[0]
             if prefix_layout.ext_slices:
@@ -832,9 +845,7 @@ class Pi0(model.BaseModel):
                     [prefix_mask[:, sl] for sl in prefix_layout.ext_slices], dim=1
                 ).any(dim=1)
             else:
-                has_ext = torch.zeros(
-                    (B,), dtype=torch.bool, device=prefix_mask.device
-                )
+                has_ext = torch.zeros((B,), dtype=torch.bool, device=prefix_mask.device)
             wrist_dropped_mask: torch.Tensor | None = prefix_layout.apply_wrist_drop(
                 prefix_mask, has_ext
             )
@@ -1072,9 +1083,7 @@ class Pi0(model.BaseModel):
                 f"Expected finite numeric wrist_route tau, got {raw_route_tau!r}"
             ) from exc
         if not math.isfinite(route_tau):
-            raise ValueError(
-                f"Expected finite wrist_route tau, got {raw_route_tau!r}"
-            )
+            raise ValueError(f"Expected finite wrist_route tau, got {raw_route_tau!r}")
         if route_mode != "none" and not (0.0 < route_tau < 1.0):
             raise ValueError(
                 "Expected wrist_route tau in (0, 1) when "
@@ -1322,11 +1331,7 @@ class Pi0(model.BaseModel):
         device = self.device
 
         def _move(x):
-            return (
-                x.to(device, non_blocking=True)
-                if isinstance(x, torch.Tensor)
-                else x
-            )
+            return x.to(device, non_blocking=True) if isinstance(x, torch.Tensor) else x
 
         def _move_image(v):
             if isinstance(v, np.ndarray) and v.dtype == np.uint8:
@@ -1489,9 +1494,7 @@ class Pi0(model.BaseModel):
         full_weights_path = resolve_full_weights(ckpt_path)
         safetensors_path = resolve_model_safetensors(ckpt_path)
         if full_weights_path is None and safetensors_path is None:
-            raise FileNotFoundError(
-                f"VL teacher checkpoint not found at {ckpt_path}"
-            )
+            raise FileNotFoundError(f"VL teacher checkpoint not found at {ckpt_path}")
 
         teacher_cfg = Pi0Config(
             dtype=self._config.dtype,
@@ -1535,7 +1538,10 @@ class Pi0(model.BaseModel):
             return torch.cat((a, b), dim=0)
 
         return model.Observation(
-            images={k: torch.cat((obs_a.images[k], obs_b.images[k]), dim=0) for k in obs_a.images},
+            images={
+                k: torch.cat((obs_a.images[k], obs_b.images[k]), dim=0)
+                for k in obs_a.images
+            },
             image_masks={
                 k: torch.cat((obs_a.image_masks[k], obs_b.image_masks[k]), dim=0)
                 for k in obs_a.image_masks
@@ -1631,8 +1637,9 @@ class Pi0(model.BaseModel):
         )
 
         if cfg.aug_enabled:
-            aug_images = apply_rtx_appearance_aug(
+            aug_images = apply_appearance_aug(
                 clean_obs.images,
+                mode=cfg.aug_mode,
                 strength=cfg.aug_strength,
                 rng=rng,
                 image_masks=clean_obs.image_masks,
@@ -1789,12 +1796,30 @@ class Pi0(model.BaseModel):
                 total_loss = total_loss + float(cfg.aug_v_weight) * v_aug_loss
                 vl_metrics.update(v_aug_metrics)
             if cfg.aug_act_weight > 0.0:
+                clean_sample_losses = None
+                if cfg.aug_act_conf_tau > 0.0:
+                    clean_sample_losses = reduce_per_sample_action_loss(
+                        per_elem_clean.detach().float(),
+                        use_action_chunk_loss=use_action_chunk_loss,
+                        action_chunk=self.action_chunk,
+                        action_env_dim=self.action_env_dim,
+                        action_loss_mask=action_loss_mask,
+                    )
+                    vl_metrics["vl/act_aug_conf_mean_weight"] = (
+                        torch.exp(-clean_sample_losses / float(cfg.aug_act_conf_tau))
+                        .mean()
+                        .detach()
+                    )
                 act_aug_loss = compute_time_weighted_velocity_consistency_loss(
                     v_aug,
                     v_clean,
                     time,
+                    time_mode=cfg.aug_act_time_mode,
+                    ode_sigma=cfg.aug_act_ode_sigma,
                     low_t_cutoff=cfg.aug_act_low_t_cutoff,
                     low_t_boost=cfg.aug_act_low_t_boost,
+                    clean_sample_losses=clean_sample_losses,
+                    conf_tau=cfg.aug_act_conf_tau,
                     use_action_chunk_loss=use_action_chunk_loss,
                     action_chunk=self.action_chunk,
                     action_env_dim=self.action_env_dim,
@@ -1877,11 +1902,7 @@ class Pi0(model.BaseModel):
         car_only: bool = False,
         car_step: int = 0,
         **kwargs,
-    ) -> (
-        torch.Tensor
-        | dict[str, torch.Tensor]
-        | tuple[torch.Tensor, dict[str, float]]
-    ):
+    ) -> torch.Tensor | dict[str, torch.Tensor] | tuple[torch.Tensor, dict[str, float]]:
         """Flow-matching SFT loss. Shared by SFT, DAgger, and PPO co-train."""
         del kwargs
         if car_only:
@@ -2412,7 +2433,9 @@ class Pi0(model.BaseModel):
             raise ValueError(
                 f"car_start_layer={start_layer} out of range [0, {num_layers})"
             )
-        ref_mod = {int(k): v.detach().float().cpu() for k, v in raw["ref_mod_probs"].items()}
+        ref_mod = {
+            int(k): v.detach().float().cpu() for k, v in raw["ref_mod_probs"].items()
+        }
         for layer_idx in range(start_layer, num_layers):
             if layer_idx not in ref_mod:
                 raise KeyError(

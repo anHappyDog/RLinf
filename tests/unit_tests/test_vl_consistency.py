@@ -27,6 +27,8 @@ from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.vl_consistency import (
     VLConsistencyConfig,
+    apply_appearance_aug,
+    apply_generic_appearance_aug,
     apply_rtx_appearance_aug,
     build_vl_consistency_config,
     compute_prefix_base_direction_loss,
@@ -578,3 +580,152 @@ def test_centered_prefix_v_consistency_blocks_constant_mode_collapse_and_std_shr
     )
     loss_empty.backward()
     assert va_all_masked.grad is not None and torch.isfinite(va_all_masked.grad).all()
+
+
+def test_generic_appearance_aug_and_config_validation():
+    imgs = {
+        "base_0_rgb": torch.rand(3, 32, 32, 3) * 2.0 - 1.0,
+        "left_wrist_0_rgb": torch.rand(3, 32, 32, 3) * 2.0 - 1.0,
+    }
+    masks = {
+        "base_0_rgb": torch.ones(3, dtype=torch.bool),
+        "left_wrist_0_rgb": torch.zeros(3, dtype=torch.bool),
+    }
+    g1 = torch.Generator().manual_seed(77)
+    g2 = torch.Generator().manual_seed(77)
+    out1 = apply_appearance_aug(
+        imgs, mode="generic", strength=1.0, rng=g1, image_masks=masks
+    )
+    out2 = apply_generic_appearance_aug(imgs, strength=1.0, rng=g2, image_masks=masks)
+
+    torch.testing.assert_close(
+        out1["base_0_rgb"], out2["base_0_rgb"], rtol=0.0, atol=0.0
+    )
+    torch.testing.assert_close(
+        out1["left_wrist_0_rgb"], imgs["left_wrist_0_rgb"], rtol=0.0, atol=0.0
+    )
+    assert float(out1["base_0_rgb"].min()) >= -1.0 - 1e-6
+    assert float(out1["base_0_rgb"].max()) <= 1.0 + 1e-6
+    assert not torch.allclose(out1["base_0_rgb"], imgs["base_0_rgb"])
+
+    # Strength=0.0 identity and non-fp32 dtype preservation.
+    bf16_imgs = {"base_0_rgb": imgs["base_0_rgb"].to(torch.bfloat16)}
+    out_bf16 = apply_generic_appearance_aug(
+        bf16_imgs, strength=1.0, rng=torch.Generator().manual_seed(9)
+    )
+    assert out_bf16["base_0_rgb"].dtype == torch.bfloat16
+    out_zero = apply_generic_appearance_aug(bf16_imgs, strength=0.0)
+    torch.testing.assert_close(
+        out_zero["base_0_rgb"], bf16_imgs["base_0_rgb"], rtol=0.0, atol=0.0
+    )
+
+    with pytest.raises(ValueError, match="aug_mode"):
+        apply_appearance_aug(imgs, mode="unknown")
+    with pytest.raises(ValueError, match="aug_mode"):
+        build_vl_consistency_config(OmegaConf.create({"aug_mode": "invalid"}))
+    with pytest.raises(ValueError, match="aug_act_time_mode"):
+        build_vl_consistency_config(OmegaConf.create({"aug_act_time_mode": "bad"}))
+    with pytest.raises(ValueError, match="aug_act_ode_sigma"):
+        build_vl_consistency_config(OmegaConf.create({"aug_act_ode_sigma": 0.0}))
+
+
+def test_ode_kernel_and_confidence_gated_velocity_consistency():
+    v_clean = torch.zeros(2, 3, 4)
+    v_aug = torch.stack([torch.ones(3, 4), torch.full((3, 4), 2.0)], dim=0)
+    v_aug.requires_grad_(True)
+    # Sample losses are [1.0, 4.0] at t=[0.1, 0.9]
+    time = torch.tensor([0.1, 0.9], dtype=torch.float32)
+    sigma = 0.4
+
+    loss_uniform = compute_time_weighted_velocity_consistency_loss(
+        v_aug, v_clean, time, time_mode="uniform"
+    )
+    torch.testing.assert_close(loss_uniform, torch.tensor(2.5), rtol=1e-5, atol=1e-5)
+
+    loss_ode = compute_time_weighted_velocity_consistency_loss(
+        v_aug, v_clean, time, time_mode="ode_kernel", ode_sigma=sigma
+    )
+    raw_ode = torch.tensor(
+        [sigma**2 / (sigma**2 + 0.1**2), sigma**2 / (sigma**2 + 0.9**2)]
+    )
+    w_ode = raw_ode / raw_ode.mean()
+    expected_ode = (w_ode * torch.tensor([1.0, 4.0])).mean()
+    torch.testing.assert_close(loss_ode, expected_ode, rtol=1e-5, atol=1e-5)
+    # Low-t sample (loss=1) gets higher weight than high-t sample (loss=4), so loss < uniform.
+    assert float(loss_ode) < float(loss_uniform)
+
+    loss_rev = compute_time_weighted_velocity_consistency_loss(
+        v_aug, v_clean, time, time_mode="high_t_rev", ode_sigma=sigma
+    )
+    assert float(loss_rev) > float(loss_uniform)
+
+    # Confidence gating strictly detaches clean_sample_losses and downweights high-loss sample.
+    clean_l = torch.tensor([0.0, 1.0], dtype=torch.float32, requires_grad=True)
+    loss_conf = compute_time_weighted_velocity_consistency_loss(
+        v_aug,
+        v_clean,
+        time,
+        time_mode="ode_kernel",
+        ode_sigma=sigma,
+        clean_sample_losses=clean_l,
+        conf_tau=0.5,
+    )
+    w_conf = torch.exp(-clean_l.detach() / 0.5)
+    expected_conf = (w_ode * w_conf * torch.tensor([1.0, 4.0])).mean()
+    torch.testing.assert_close(loss_conf, expected_conf, rtol=1e-5, atol=1e-5)
+    loss_conf.backward()
+    assert clean_l.grad is None
+    assert v_aug.grad is not None and torch.isfinite(v_aug.grad).all()
+
+    with pytest.raises(ValueError, match="clean_sample_losses"):
+        compute_time_weighted_velocity_consistency_loss(
+            v_aug.detach(), v_clean, time, time_mode="ode_kernel", conf_tau=0.5
+        )
+    with pytest.raises(ValueError, match="ode_sigma"):
+        compute_time_weighted_velocity_consistency_loss(
+            v_aug.detach(), v_clean, time, time_mode="ode_kernel", ode_sigma=0.0
+        )
+    with pytest.raises(ValueError, match="time_mode"):
+        compute_time_weighted_velocity_consistency_loss(
+            v_aug.detach(), v_clean, time, time_mode="invalid"
+        )
+    with pytest.raises(ValueError, match="conf_tau"):
+        compute_time_weighted_velocity_consistency_loss(
+            v_aug.detach(), v_clean, time, time_mode="uniform", conf_tau=-0.1
+        )
+    with pytest.raises(ValueError, match="clean_sample_losses shape"):
+        compute_time_weighted_velocity_consistency_loss(
+            v_aug.detach(),
+            v_clean,
+            time,
+            time_mode="uniform",
+            clean_sample_losses=torch.zeros(2, 1),
+            conf_tau=0.5,
+        )
+
+
+def test_unified_generic_ode_policy_forward_backward():
+    torch.manual_seed(0)
+    vl_cfg = build_vl_consistency_config(
+        OmegaConf.create(
+            {
+                "aug_act_weight": 1.0,
+                "aug_act_time_mode": "ode_kernel",
+                "aug_act_ode_sigma": 0.4,
+                "aug_act_conf_tau": 0.5,
+                "aug_mode": "generic",
+                "aug_strength": 1.0,
+            }
+        )
+    )
+    pol = _make_tiny_pi0(vl_cfg=vl_cfg)
+    pol.train()
+    batch = _make_tiny_batch(batch_size=2)
+    loss = pol.sft_forward(batch, train=True)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert pol._last_vl_consistency_metrics is not None
+    assert "vl/act_aug_loss" in pol._last_vl_consistency_metrics
+    assert "vl/act_aug_conf_mean_weight" in pol._last_vl_consistency_metrics
+    cw = float(pol._last_vl_consistency_metrics["vl/act_aug_conf_mean_weight"])
+    assert 0.0 < cw <= 1.0

@@ -48,9 +48,13 @@ class VLConsistencyConfig:
     aug_v_centered: bool = False
     aug_v_var_weight: float = 0.25
     aug_act_weight: float = 0.0
+    aug_act_time_mode: str = "step"
+    aug_act_ode_sigma: float = 0.4
     aug_act_low_t_cutoff: float = 0.7
     aug_act_low_t_boost: float = 2.0
+    aug_act_conf_tau: float = 0.0
     aug_fm_weight: float = 0.0
+    aug_mode: str = "rtx_optical"
     aug_strength: float = 1.0
     base_v_anchor_weight: float = 0.0
     base_k_anchor_weight: float = 0.0
@@ -135,9 +139,41 @@ def build_vl_consistency_config(
         raise ValueError(f"Expected bool for aug_v_centered, got {raw_centered!r}")
     aug_v_var_weight = _parse_nonneg_float(model_cfg, "aug_v_var_weight", 0.25)
     aug_act_weight = _parse_nonneg_float(model_cfg, "aug_act_weight", 0.0)
+    raw_time_mode = OmegaConf.select(model_cfg, "aug_act_time_mode", default="step")
+    if raw_time_mode is None:
+        aug_act_time_mode = "step"
+    elif isinstance(raw_time_mode, bool) or not isinstance(raw_time_mode, str):
+        raise ValueError(
+            "Expected aug_act_time_mode in ('step', 'uniform', 'ode_kernel', 'high_t_rev'), "
+            f"got {raw_time_mode!r}"
+        )
+    else:
+        aug_act_time_mode = raw_time_mode.strip().lower()
+    if aug_act_time_mode not in ("step", "uniform", "ode_kernel", "high_t_rev"):
+        raise ValueError(
+            "Expected aug_act_time_mode in ('step', 'uniform', 'ode_kernel', 'high_t_rev'), "
+            f"got {raw_time_mode!r}"
+        )
+    aug_act_ode_sigma = _parse_nonneg_float(model_cfg, "aug_act_ode_sigma", 0.4)
+    if aug_act_ode_sigma <= 0.0:
+        raise ValueError(f"Expected aug_act_ode_sigma > 0, got {aug_act_ode_sigma}")
     aug_act_low_t_cutoff = _parse_nonneg_float(model_cfg, "aug_act_low_t_cutoff", 0.7)
     aug_act_low_t_boost = _parse_nonneg_float(model_cfg, "aug_act_low_t_boost", 2.0)
+    aug_act_conf_tau = _parse_nonneg_float(model_cfg, "aug_act_conf_tau", 0.0)
     aug_fm_weight = _parse_nonneg_float(model_cfg, "aug_fm_weight", 0.0)
+    raw_aug_mode = OmegaConf.select(model_cfg, "aug_mode", default="rtx_optical")
+    if raw_aug_mode is None:
+        aug_mode = "rtx_optical"
+    elif isinstance(raw_aug_mode, bool) or not isinstance(raw_aug_mode, str):
+        raise ValueError(
+            f"Expected aug_mode in ('rtx_optical', 'generic'), got {raw_aug_mode!r}"
+        )
+    else:
+        aug_mode = raw_aug_mode.strip().lower()
+    if aug_mode not in ("rtx_optical", "generic"):
+        raise ValueError(
+            f"Expected aug_mode in ('rtx_optical', 'generic'), got {raw_aug_mode!r}"
+        )
     aug_strength = _parse_nonneg_float(model_cfg, "aug_strength", 1.0)
     base_v_anchor_weight = _parse_nonneg_float(model_cfg, "base_v_anchor_weight", 0.0)
     base_k_anchor_weight = _parse_nonneg_float(model_cfg, "base_k_anchor_weight", 0.0)
@@ -170,9 +206,13 @@ def build_vl_consistency_config(
         aug_v_centered=aug_v_centered,
         aug_v_var_weight=aug_v_var_weight,
         aug_act_weight=aug_act_weight,
+        aug_act_time_mode=aug_act_time_mode,
+        aug_act_ode_sigma=aug_act_ode_sigma,
         aug_act_low_t_cutoff=aug_act_low_t_cutoff,
         aug_act_low_t_boost=aug_act_low_t_boost,
+        aug_act_conf_tau=aug_act_conf_tau,
         aug_fm_weight=aug_fm_weight,
+        aug_mode=aug_mode,
         aug_strength=aug_strength,
         base_v_anchor_weight=base_v_anchor_weight,
         base_k_anchor_weight=base_k_anchor_weight,
@@ -363,6 +403,122 @@ def apply_rtx_appearance_aug(
     return out
 
 
+@torch.no_grad()
+def apply_generic_appearance_aug(
+    images: dict[str, torch.Tensor],
+    *,
+    strength: float = 1.0,
+    rng: torch.Generator | None = None,
+    image_masks: dict[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Apply symmetric, domain-agnostic pixel-aligned appearance perturbations.
+
+    Uses only three universal, zero-renderer-prior transformations per camera:
+      1. Stat-matched 3x3 random convolution (RandConv) texture blend;
+      2. Isotropic 3x3 smoothing mix;
+      3. Symmetric gamma, exposure, contrast, and saturation jitter.
+    """
+    if strength <= 0.0:
+        return {k: v.clone() for k, v in images.items()}
+
+    s = float(strength)
+    out: dict[str, torch.Tensor] = {}
+    for key, img in images.items():
+        if image_masks is not None and key in image_masks:
+            if not bool(image_masks[key].bool().any().item()):
+                out[key] = img.clone()
+                continue
+        if img.ndim != 4 or img.shape[-1] != 3:
+            raise ValueError(
+                f"Expected image {key!r} with shape (B, H, W, 3), got {tuple(img.shape)}"
+            )
+        orig_dtype = img.dtype
+        device = img.device
+        B, H, W, C = img.shape
+        x = (img.float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+
+        # 1. Per-sample 3x3 RandConv mix with per-channel stat matching.
+        weight = _rand_normal((B * C, C, 3, 3), device=device, rng=rng) / math.sqrt(
+            float(C * 9)
+        )
+        y = F.conv2d(x.reshape(1, B * C, H, W), weight, padding=1, groups=B).reshape(
+            B, C, H, W
+        )
+        x_mean = x.mean(dim=(-2, -1), keepdim=True)
+        x_std = x.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
+        y_mean = y.mean(dim=(-2, -1), keepdim=True)
+        y_std = y.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
+        y = (y - y_mean) / y_std * x_std + x_mean
+        alpha = _rand_uniform(
+            (B, 1, 1, 1), 0.0, min(0.45 * s, 0.65), device=device, rng=rng
+        )
+        x = ((1.0 - alpha) * x + alpha * y).clamp(0.0, 1.0)
+
+        # 2. Symmetric isotropic 3x3 smoothing mix.
+        blur = F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)
+        blur_alpha = _rand_uniform(
+            (B, 1, 1, 1), 0.0, min(0.50 * s, 0.75), device=device, rng=rng
+        )
+        x = (1.0 - blur_alpha) * x + blur_alpha * blur
+
+        # 3. Symmetric global photometric jitter (gamma, gain, contrast, saturation).
+        log_gamma = _rand_uniform(
+            (B, 1, 1, 1), -0.35 * s, 0.35 * s, device=device, rng=rng
+        )
+        x = x.clamp_min(1e-5).pow(torch.exp(log_gamma))
+        gain = _rand_uniform(
+            (B, 1, 1, 1),
+            max(0.5, 1.0 - 0.30 * s),
+            1.0 + 0.30 * s,
+            device=device,
+            rng=rng,
+        )
+        x = (x * gain).clamp(0.0, 1.0)
+        contrast = _rand_uniform(
+            (B, 1, 1, 1),
+            max(0.5, 1.0 - 0.30 * s),
+            1.0 + 0.30 * s,
+            device=device,
+            rng=rng,
+        )
+        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+        c_mean = gray.mean(dim=(-2, -1), keepdim=True)
+        x = (x * contrast + c_mean * (1.0 - contrast)).clamp(0.0, 1.0)
+        sat = _rand_uniform(
+            (B, 1, 1, 1),
+            max(0.5, 1.0 - 0.30 * s),
+            1.0 + 0.30 * s,
+            device=device,
+            rng=rng,
+        )
+        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+        x = (x * sat + gray * (1.0 - sat)).clamp(0.0, 1.0)
+
+        out[key] = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
+    return out
+
+
+@torch.no_grad()
+def apply_appearance_aug(
+    images: dict[str, torch.Tensor],
+    *,
+    mode: str = "rtx_optical",
+    strength: float = 1.0,
+    rng: torch.Generator | None = None,
+    image_masks: dict[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Dispatch pixel-aligned appearance perturbation by configured mode."""
+    if mode == "rtx_optical":
+        return apply_rtx_appearance_aug(
+            images, strength=strength, rng=rng, image_masks=image_masks
+        )
+    if mode == "generic":
+        return apply_generic_appearance_aug(
+            images, strength=strength, rng=rng, image_masks=image_masks
+        )
+    raise ValueError(f"Expected aug_mode in ('rtx_optical', 'generic'), got {mode!r}")
+
+
 def _masked_token_mean(
     values: torch.Tensor, prefix_mask: torch.Tensor | None
 ) -> torch.Tensor:
@@ -504,20 +660,15 @@ def compute_prefix_base_direction_loss(
     return total, metrics
 
 
-def compute_time_weighted_velocity_consistency_loss(
-    v_aug: torch.Tensor,
-    v_clean: torch.Tensor,
-    time: torch.Tensor,
+def reduce_per_sample_action_loss(
+    per_elem: torch.Tensor,
     *,
-    low_t_cutoff: float = 0.7,
-    low_t_boost: float = 2.0,
     use_action_chunk_loss: bool = False,
     action_chunk: int | None = None,
     action_env_dim: int | None = None,
     action_loss_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Stop-grad Action Expert velocity consistency with optional low-t emphasis."""
-    per_elem = torch.square(v_aug.float() - v_clean.detach().float())
+    """Average per-element action loss ``(B, H, D)`` into per-sample ``(B,)``."""
     mask = action_loss_mask
     if mask is not None:
         mask = torch.as_tensor(mask, device=per_elem.device, dtype=torch.bool)
@@ -527,18 +678,76 @@ def compute_time_weighted_velocity_consistency_loss(
         per_elem = per_elem[:, :horizon, :env_dim]
         if mask is not None:
             mask = mask[:, :horizon, :env_dim]
-
     if mask is not None:
         valid_counts = mask.sum(dim=(1, 2)).clamp_min(1)
-        sample_losses = per_elem.masked_fill(~mask, 0.0).sum(dim=(1, 2)) / valid_counts
-    else:
-        sample_losses = per_elem.mean(dim=(1, 2))
+        return per_elem.masked_fill(~mask, 0.0).sum(dim=(1, 2)) / valid_counts
+    return per_elem.mean(dim=(1, 2))
+
+
+def compute_time_weighted_velocity_consistency_loss(
+    v_aug: torch.Tensor,
+    v_clean: torch.Tensor,
+    time: torch.Tensor,
+    *,
+    time_mode: str = "step",
+    ode_sigma: float = 0.4,
+    low_t_cutoff: float = 0.7,
+    low_t_boost: float = 2.0,
+    clean_sample_losses: torch.Tensor | None = None,
+    conf_tau: float = 0.0,
+    use_action_chunk_loss: bool = False,
+    action_chunk: int | None = None,
+    action_env_dim: int | None = None,
+    action_loss_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stop-grad Action Expert velocity consistency with flow-time and confidence weighting."""
+    per_elem = torch.square(v_aug.float() - v_clean.detach().float())
+    sample_losses = reduce_per_sample_action_loss(
+        per_elem,
+        use_action_chunk_loss=use_action_chunk_loss,
+        action_chunk=action_chunk,
+        action_env_dim=action_env_dim,
+        action_loss_mask=action_loss_mask,
+    )
 
     t = time.to(device=sample_losses.device, dtype=torch.float32)
-    raw_w = torch.where(
-        t <= float(low_t_cutoff),
-        torch.full_like(t, float(low_t_boost)),
-        torch.ones_like(t),
-    )
+    if time_mode == "step":
+        raw_w = torch.where(
+            t <= float(low_t_cutoff),
+            torch.full_like(t, float(low_t_boost)),
+            torch.ones_like(t),
+        )
+    elif time_mode == "uniform":
+        raw_w = torch.ones_like(t)
+    elif time_mode == "ode_kernel":
+        if not math.isfinite(ode_sigma) or ode_sigma <= 0.0:
+            raise ValueError(f"Expected finite ode_sigma > 0, got {ode_sigma!r}")
+        sig_sq = float(ode_sigma) ** 2
+        raw_w = sig_sq / (sig_sq + t.square())
+    elif time_mode == "high_t_rev":
+        if not math.isfinite(ode_sigma) or ode_sigma <= 0.0:
+            raise ValueError(f"Expected finite ode_sigma > 0, got {ode_sigma!r}")
+        sig_sq = float(ode_sigma) ** 2
+        raw_w = t.square() / (sig_sq + t.square())
+    else:
+        raise ValueError(
+            "Expected time_mode in ('step', 'uniform', 'ode_kernel', 'high_t_rev'), "
+            f"got {time_mode!r}"
+        )
     w_t = raw_w / raw_w.mean().clamp_min(1e-6)
+    if not math.isfinite(conf_tau) or conf_tau < 0.0:
+        raise ValueError(f"Expected finite conf_tau >= 0, got {conf_tau!r}")
+    if conf_tau > 0.0:
+        if clean_sample_losses is None:
+            raise ValueError("conf_tau > 0 requires clean_sample_losses")
+        c_loss = clean_sample_losses.detach().to(
+            device=sample_losses.device, dtype=torch.float32
+        )
+        if c_loss.shape != sample_losses.shape:
+            raise ValueError(
+                f"Expected clean_sample_losses shape {tuple(sample_losses.shape)}, "
+                f"got {tuple(c_loss.shape)}"
+            )
+        w_conf = torch.exp(-c_loss / float(conf_tau))
+        w_t = w_t * w_conf
     return (w_t * sample_losses).mean()

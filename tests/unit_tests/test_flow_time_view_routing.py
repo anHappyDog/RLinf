@@ -178,7 +178,10 @@ def test_car_drop_config_flow_time_validation():
     # Valid high_t / low_t / case normalization / None mode
     cfg_hi = build_car_drop_config(
         OmegaConf.create(
-            {"flow_time_wrist_drop_mode": " HIGH_T ", "flow_time_wrist_drop_tau": 0.6303}
+            {
+                "flow_time_wrist_drop_mode": " HIGH_T ",
+                "flow_time_wrist_drop_tau": 0.6303,
+            }
         )
     )
     assert cfg_hi.flow_time_wrist_drop_mode == "high_t"
@@ -210,7 +213,15 @@ def test_car_drop_config_flow_time_validation():
             )
 
     # Invalid tau values (bool, None, NaN, +/-inf, non-numeric)
-    for bad_tau in (True, False, None, float("nan"), float("inf"), float("-inf"), "abc"):
+    for bad_tau in (
+        True,
+        False,
+        None,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "abc",
+    ):
         with pytest.raises(ValueError, match="flow_time_wrist_drop_tau"):
             build_car_drop_config(
                 OmegaConf.create({"flow_time_wrist_drop_tau": bad_tau})
@@ -269,9 +280,7 @@ def test_resolve_wrist_drop_mask_modes_guards_and_metrics():
     time = torch.tensor([0.85, 0.6303, 0.6302, 0.20], dtype=torch.float32)
 
     # high_t: drops t >= tau -> samples 0, 1 dropped; 2, 3 kept
-    mask_hi = model._resolve_wrist_drop_mask(
-        prefix_mask, layout, train=True, time=time
-    )
+    mask_hi = model._resolve_wrist_drop_mask(prefix_mask, layout, train=True, time=time)
     assert mask_hi is not None
     assert not mask_hi[0, 4:8].any()
     assert not mask_hi[1, 4:8].any()
@@ -281,7 +290,9 @@ def test_resolve_wrist_drop_mask_modes_guards_and_metrics():
     assert model._last_wrist_drop_metrics is not None
     assert model._last_wrist_drop_metrics["wrist_drop_frac"].ndim == 0
     assert not model._last_wrist_drop_metrics["wrist_drop_frac"].requires_grad
-    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(0.5)
+    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(
+        0.5
+    )
     assert model._last_wrist_drop_metrics["wrist_drop_t_mean"].item() == pytest.approx(
         (0.85 + 0.6303) / 2.0, abs=1e-5
     )
@@ -291,16 +302,16 @@ def test_resolve_wrist_drop_mask_modes_guards_and_metrics():
         flow_time_wrist_drop_mode="low_t",
         flow_time_wrist_drop_tau=0.6303,
     )
-    mask_lo = model._resolve_wrist_drop_mask(
-        prefix_mask, layout, train=True, time=time
-    )
+    mask_lo = model._resolve_wrist_drop_mask(prefix_mask, layout, train=True, time=time)
     assert mask_lo is not None
     assert mask_lo[0, 4:8].all()
     assert mask_lo[1, 4:8].all()
     assert not mask_lo[2, 4:8].any()
     assert not mask_lo[3, 4:8].any()
     assert model._last_wrist_drop_metrics is not None
-    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(0.5)
+    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(
+        0.5
+    )
     assert model._last_wrist_drop_metrics["wrist_drop_t_mean"].item() == pytest.approx(
         (0.6302 + 0.20) / 2.0, abs=1e-5
     )
@@ -314,7 +325,9 @@ def test_resolve_wrist_drop_mask_modes_guards_and_metrics():
     assert mask_guarded is not None
     assert mask_guarded[2, 4:8].all()
     assert not mask_guarded[3, 4:8].any()
-    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(0.25)
+    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(
+        0.25
+    )
 
     # Empty ext_slices guard: no sample may drop wrist
     layout_no_ext = PrefixTokenLayout(
@@ -332,8 +345,12 @@ def test_resolve_wrist_drop_mask_modes_guards_and_metrics():
     )
     assert mask_empty_ext is not None
     assert mask_empty_ext[:, 0:4].all()
-    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(0.0)
-    assert model._last_wrist_drop_metrics["wrist_drop_t_mean"].item() == pytest.approx(0.0)
+    assert model._last_wrist_drop_metrics["wrist_drop_frac"].item() == pytest.approx(
+        0.0
+    )
+    assert model._last_wrist_drop_metrics["wrist_drop_t_mean"].item() == pytest.approx(
+        0.0
+    )
 
     # Stale metric clearing when wrist_slices is empty
     assert model._last_wrist_drop_metrics is not None
@@ -619,7 +636,10 @@ def test_gradient_seam_multilayer_frozen_prefix_kv_cache(mode: str):
     assert suffix_prefix_mask is not None
 
     kv_leaves = tuple(
-        (k.detach().clone().requires_grad_(True), v.detach().clone().requires_grad_(True))
+        (
+            k.detach().clone().requires_grad_(True),
+            v.detach().clone().requires_grad_(True),
+        )
         for k, v in kv_raw
     )
     v_t = model.velocity_from_suffix(
@@ -721,9 +741,7 @@ def test_inference_routing_eager_parity_and_compact_equivalence():
     with torch.no_grad():
         res3 = model.build_prefix_cache(obs, compact=True)
         assert len(res3) == 3
-        res4 = model.build_prefix_cache(
-            obs, compact=True, return_wrist_drop_mask=True
-        )
+        res4 = model.build_prefix_cache(obs, compact=True, return_wrist_drop_mask=True)
         assert len(res4) == 4
         # 4 patches base_0 + 4 patches wrist + 4 valid prompt = 12 compacted cols (from 18)
         assert res4[1].shape == (2, 12)
@@ -910,3 +928,62 @@ def test_vla_sim_policy_flow_time_wrist_route_validation_and_metadata(monkeypatc
         "mode": "high_t",
         "tau": 0.6303,
     }
+
+
+def test_ode_complementary_wrist_drop_probability_monotonic():
+    cfg = build_car_drop_config(
+        OmegaConf.create(
+            {
+                "flow_time_wrist_drop_mode": "ode_complementary",
+                "flow_time_wrist_drop_tau": 0.4,
+            }
+        )
+    )
+    assert cfg.flow_time_wrist_drop_mode == "ode_complementary"
+    assert cfg.wrist_drop_enabled
+
+    model = _build_tiny_pi0(car_drop_cfg=cfg)
+    model.train()
+    layout = PrefixTokenLayout(
+        image_slices={"base_0_rgb": slice(0, 4), "left_wrist_0_rgb": slice(4, 8)},
+        wrist_slices=(slice(4, 8),),
+        ext_slices=(slice(0, 4),),
+        lang_slice=slice(8, 12),
+        prefix_len=12,
+    )
+    B = 2000
+    prefix_mask = torch.ones((B, 12), dtype=torch.bool)
+    t_low = torch.full((B,), 0.1, dtype=torch.float32)
+    t_mid = torch.full((B,), 0.4, dtype=torch.float32)
+    t_high = torch.full((B,), 0.9, dtype=torch.float32)
+
+    m_low = model._resolve_wrist_drop_mask(
+        prefix_mask,
+        layout,
+        train=True,
+        rng=torch.Generator().manual_seed(1),
+        time=t_low,
+    )
+    p_low = float((~m_low[:, 4]).float().mean())
+    m_mid = model._resolve_wrist_drop_mask(
+        prefix_mask,
+        layout,
+        train=True,
+        rng=torch.Generator().manual_seed(2),
+        time=t_mid,
+    )
+    p_mid = float((~m_mid[:, 4]).float().mean())
+    m_high = model._resolve_wrist_drop_mask(
+        prefix_mask,
+        layout,
+        train=True,
+        rng=torch.Generator().manual_seed(3),
+        time=t_high,
+    )
+    p_high = float((~m_high[:, 4]).float().mean())
+
+    # Analytical p(t) = t^2 / (0.4^2 + t^2): 0.0588, 0.5000, 0.8351
+    assert p_low == pytest.approx(0.01 / 0.17, abs=0.03)
+    assert p_mid == pytest.approx(0.5, abs=0.03)
+    assert p_high == pytest.approx(0.81 / 0.97, abs=0.03)
+    assert p_low < p_mid < p_high

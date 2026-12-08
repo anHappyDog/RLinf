@@ -40,8 +40,7 @@ class CARDropConfig:
     @property
     def wrist_drop_enabled(self) -> bool:
         return (
-            self.wrist_token_drop_prob > 0.0
-            or self.flow_time_wrist_drop_mode != "none"
+            self.wrist_token_drop_prob > 0.0 or self.flow_time_wrist_drop_mode != "none"
         )
 
     @property
@@ -54,27 +53,23 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
     from omegaconf import OmegaConf
 
     drop_prob = float(OmegaConf.select(model_cfg, "wrist_token_drop_prob", default=0.0))
-    raw_mode = OmegaConf.select(
-        model_cfg, "flow_time_wrist_drop_mode", default="none"
-    )
+    raw_mode = OmegaConf.select(model_cfg, "flow_time_wrist_drop_mode", default="none")
     if raw_mode is None:
         flow_time_mode = "none"
     elif isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
         raise ValueError(
-            "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+            "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t', 'ode_complementary'), "
             f"got {raw_mode!r}"
         )
     else:
         flow_time_mode = raw_mode.strip().lower()
-    if flow_time_mode not in ("none", "high_t", "low_t"):
+    if flow_time_mode not in ("none", "high_t", "low_t", "ode_complementary"):
         raise ValueError(
-            "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t'), "
+            "Expected flow_time_wrist_drop_mode in ('none', 'high_t', 'low_t', 'ode_complementary'), "
             f"got {raw_mode!r}"
         )
 
-    raw_tau = OmegaConf.select(
-        model_cfg, "flow_time_wrist_drop_tau", default=0.6303
-    )
+    raw_tau = OmegaConf.select(model_cfg, "flow_time_wrist_drop_tau", default=0.6303)
     if isinstance(raw_tau, bool) or raw_tau is None:
         raise ValueError(
             f"Expected finite numeric flow_time_wrist_drop_tau, got {raw_tau!r}"
@@ -86,9 +81,7 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
             f"Expected finite numeric flow_time_wrist_drop_tau, got {raw_tau!r}"
         ) from exc
     if not math.isfinite(flow_time_tau):
-        raise ValueError(
-            f"Expected finite flow_time_wrist_drop_tau, got {raw_tau!r}"
-        )
+        raise ValueError(f"Expected finite flow_time_wrist_drop_tau, got {raw_tau!r}")
 
     cache_val = OmegaConf.select(model_cfg, "car_anchor_cache_path", default="")
     cache_path = "" if cache_val is None else str(cache_val)
@@ -99,9 +92,7 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
     car_batch_size = int(OmegaConf.select(model_cfg, "car_batch_size", default=8))
 
     if not (0.0 <= drop_prob < 1.0):
-        raise ValueError(
-            f"Expected wrist_token_drop_prob in [0, 1), got {drop_prob}"
-        )
+        raise ValueError(f"Expected wrist_token_drop_prob in [0, 1), got {drop_prob}")
     if flow_time_mode != "none":
         if not (0.0 < flow_time_tau < 1.0):
             raise ValueError(
