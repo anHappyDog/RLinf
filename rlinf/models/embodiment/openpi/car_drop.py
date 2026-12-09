@@ -30,6 +30,7 @@ class CARDropConfig:
     wrist_token_drop_prob: float = 0.0
     flow_time_wrist_drop_mode: str = "none"
     flow_time_wrist_drop_tau: float = 0.6303
+    flow_time_wrist_drop_scope: str = "ae_only"
     car_anchor_cache_path: str = ""
     car_weight: float = 0.0
     car_tok_weight: float = 0.0
@@ -83,6 +84,24 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
     if not math.isfinite(flow_time_tau):
         raise ValueError(f"Expected finite flow_time_wrist_drop_tau, got {raw_tau!r}")
 
+    raw_scope = OmegaConf.select(
+        model_cfg, "flow_time_wrist_drop_scope", default="ae_only"
+    )
+    if raw_scope is None:
+        flow_time_scope = "ae_only"
+    elif isinstance(raw_scope, bool) or not isinstance(raw_scope, str):
+        raise ValueError(
+            "Expected flow_time_wrist_drop_scope in ('ae_only', 'prefix'), "
+            f"got {raw_scope!r}"
+        )
+    else:
+        flow_time_scope = raw_scope.strip().lower()
+    if flow_time_scope not in ("ae_only", "prefix"):
+        raise ValueError(
+            "Expected flow_time_wrist_drop_scope in ('ae_only', 'prefix'), "
+            f"got {raw_scope!r}"
+        )
+
     cache_val = OmegaConf.select(model_cfg, "car_anchor_cache_path", default="")
     cache_path = "" if cache_val is None else str(cache_val)
     car_weight = float(OmegaConf.select(model_cfg, "car_weight", default=0.0))
@@ -122,6 +141,7 @@ def build_car_drop_config(model_cfg: Any) -> CARDropConfig:
         wrist_token_drop_prob=drop_prob,
         flow_time_wrist_drop_mode=flow_time_mode,
         flow_time_wrist_drop_tau=flow_time_tau,
+        flow_time_wrist_drop_scope=flow_time_scope,
         car_anchor_cache_path=cache_path,
         car_weight=car_weight,
         car_tok_weight=car_tok_weight,

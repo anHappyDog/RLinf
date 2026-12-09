@@ -327,48 +327,44 @@ class Pi0(model.BaseModel):
             ):
                 num_views = len(imgs)
                 batch_size = first_shape[0]
-                flat_imgs = torch.stack(imgs, dim=0).reshape(
-                    num_views * batch_size, *first_shape[1:]
+                flat_imgs = torch.stack(imgs, dim=1).reshape(
+                    batch_size * num_views, *first_shape[1:]
                 )
                 stacked_masks = torch.stack(
-                    [obs.image_masks[name].bool() for name in image_names], dim=0
+                    [obs.image_masks[name].bool() for name in image_names], dim=1
                 )
                 valid_flat = stacked_masks.reshape(-1)
-                if bool(valid_flat.all()):
+                valid_indices = valid_flat.nonzero(as_tuple=False).squeeze(-1)
+                if valid_indices.numel() == flat_imgs.shape[0]:
                     all_tokens, _ = self.img(flat_imgs)
-                else:
-                    valid_indices = valid_flat.nonzero(as_tuple=False).squeeze(-1)
-                    if valid_indices.numel() == 0:
-                        # Keep one forward through self.img so FSDP/DDP collectives
-                        # stay aligned across ranks even if a microbatch has no valid views.
-                        dummy_tokens, _ = self.img(flat_imgs[:1])
-                        all_tokens = dummy_tokens.new_zeros(
-                            (
-                                flat_imgs.shape[0],
-                                dummy_tokens.shape[1],
-                                dummy_tokens.shape[2],
-                            )
+                elif valid_indices.numel() == 0:
+                    # Keep one forward through self.img so FSDP/DDP collectives
+                    # stay aligned across ranks even if a microbatch has no valid views.
+                    dummy_tokens, _ = self.img(flat_imgs[:1])
+                    all_tokens = dummy_tokens.new_zeros(
+                        (
+                            flat_imgs.shape[0],
+                            dummy_tokens.shape[1],
+                            dummy_tokens.shape[2],
                         )
-                        if torch.is_grad_enabled() and dummy_tokens.requires_grad:
-                            all_tokens = all_tokens + dummy_tokens.sum() * 0.0
-                    else:
-                        valid_tokens, _ = self.img(flat_imgs[valid_indices])
-                        all_tokens = valid_tokens.new_zeros(
-                            (
-                                flat_imgs.shape[0],
-                                valid_tokens.shape[1],
-                                valid_tokens.shape[2],
-                            )
-                        ).index_copy(0, valid_indices, valid_tokens)
+                    )
+                    if torch.is_grad_enabled() and dummy_tokens.requires_grad:
+                        all_tokens = all_tokens + dummy_tokens.sum() * 0.0
+                else:
+                    valid_tokens, _ = self.img(flat_imgs[valid_indices])
+                    all_tokens = valid_tokens.new_zeros(
+                        (
+                            flat_imgs.shape[0],
+                            valid_tokens.shape[1],
+                            valid_tokens.shape[2],
+                        )
+                    ).index_copy(0, valid_indices, valid_tokens)
                 num_patches, emb_dim = all_tokens.shape[1], all_tokens.shape[2]
-                image_tokens = (
-                    all_tokens.view(num_views, batch_size, num_patches, emb_dim)
-                    .permute(1, 0, 2, 3)
-                    .reshape(batch_size, num_views * num_patches, emb_dim)
+                image_tokens = all_tokens.reshape(
+                    batch_size, num_views * num_patches, emb_dim
                 )
                 image_mask = (
-                    stacked_masks.transpose(0, 1)
-                    .unsqueeze(-1)
+                    stacked_masks.unsqueeze(-1)
                     .expand(batch_size, num_views, num_patches)
                     .reshape(batch_size, num_views * num_patches)
                 )
@@ -534,30 +530,55 @@ class Pi0(model.BaseModel):
                         return False
         return True
 
-    def _resolve_wrist_drop_mask(
+    @staticmethod
+    def _sample_flow_time(
+        batch_size: int, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        alpha = torch.tensor(1.5, device=device, dtype=torch.float32)
+        beta = torch.tensor(1.0, device=device, dtype=torch.float32)
+        return (
+            torch.distributions.Beta(alpha, beta).sample((batch_size,)).to(dtype=dtype)
+            * 0.999
+            + 0.001
+        )
+
+    def _get_wrist_drop_scope(self) -> str:
+        raw_scope = getattr(self.car_drop_cfg, "flow_time_wrist_drop_scope", "ae_only")
+        if raw_scope is None:
+            return "ae_only"
+        if isinstance(raw_scope, bool) or not isinstance(raw_scope, str):
+            raise ValueError(
+                "Expected flow_time_wrist_drop_scope in ('ae_only', 'prefix'), "
+                f"got {raw_scope!r}"
+            )
+        scope = raw_scope.strip().lower()
+        if scope not in ("ae_only", "prefix"):
+            raise ValueError(
+                "Expected flow_time_wrist_drop_scope in ('ae_only', 'prefix'), "
+                f"got {raw_scope!r}"
+            )
+        return scope
+
+    def _compute_wrist_drop_decision(
         self,
-        prefix_mask: torch.Tensor,
-        prefix_layout: PrefixTokenLayout,
+        batch_size: int,
+        device: torch.device,
+        has_ext: torch.Tensor,
         *,
         train: bool,
         rng: torch.Generator | None = None,
         drop_wrist: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Build AE-only prefix key mask with dropped wrist tokens, or None if inactive."""
+        """Compute per-sample boolean wrist drop mask and record metrics."""
         self._last_wrist_drop_metrics = None
-        if not prefix_layout.wrist_slices:
-            return None
-        B = prefix_mask.shape[0]
         if drop_wrist is not None:
-            drop_mask = torch.as_tensor(
-                drop_wrist, device=prefix_mask.device, dtype=torch.bool
-            )
-            if drop_mask.shape != (B,):
+            drop_mask = torch.as_tensor(drop_wrist, device=device, dtype=torch.bool)
+            if drop_mask.shape != (batch_size,):
                 raise ValueError(
-                    f"Expected drop_wrist shape ({B},), got {tuple(drop_mask.shape)}"
+                    f"Expected drop_wrist shape ({batch_size},), got {tuple(drop_mask.shape)}"
                 )
-            return prefix_layout.apply_wrist_drop(prefix_mask, drop_mask)
+            return drop_mask
 
         raw_mode = getattr(self.car_drop_cfg, "flow_time_wrist_drop_mode", "none")
         if isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
@@ -581,55 +602,136 @@ class Pi0(model.BaseModel):
                 raise ValueError(
                     f"flow_time_wrist_drop_mode={mode!r} requires a non-None time tensor"
                 )
-            t_f32 = time.to(device=prefix_mask.device, dtype=torch.float32)
-            if t_f32.shape != (B,):
+            t_f32 = time.to(device=device, dtype=torch.float32)
+            if t_f32.shape != (batch_size,):
                 raise ValueError(
-                    f"Expected time shape ({B},), got {tuple(t_f32.shape)}"
+                    f"Expected time shape ({batch_size},), got {tuple(t_f32.shape)}"
                 )
             tau = float(getattr(self.car_drop_cfg, "flow_time_wrist_drop_tau", 0.6303))
             if mode == "ode_complementary":
                 sig_sq = tau * tau
                 drop_prob_t = t_f32.square() / (sig_sq + t_f32.square())
                 if rng is not None:
-                    rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
-                        device=prefix_mask.device
-                    )
+                    rand_vals = torch.rand(
+                        (batch_size,), device=rng.device, generator=rng
+                    ).to(device=device)
                 else:
-                    rand_vals = torch.rand((B,), device=prefix_mask.device)
+                    rand_vals = torch.rand((batch_size,), device=device)
                 drop_mask = rand_vals < drop_prob_t
             else:
                 drop_mask = (t_f32 >= tau) if mode == "high_t" else (t_f32 < tau)
         elif prob > 0.0:
             if rng is not None:
-                rand_vals = torch.rand((B,), device=rng.device, generator=rng).to(
-                    device=prefix_mask.device
-                )
+                rand_vals = torch.rand(
+                    (batch_size,), device=rng.device, generator=rng
+                ).to(device=device)
             else:
-                rand_vals = torch.rand((B,), device=prefix_mask.device)
+                rand_vals = torch.rand((batch_size,), device=device)
             drop_mask = rand_vals < prob
         else:
             return None
 
+        drop_mask = drop_mask & has_ext
+        drop_f = drop_mask.to(dtype=torch.float32)
+        metrics: dict[str, torch.Tensor] = {"wrist_drop_frac": drop_f.mean().detach()}
+        if time is not None:
+            t_metric = time.to(device=device, dtype=torch.float32)
+            if t_metric.shape != (batch_size,):
+                raise ValueError(
+                    f"Expected time shape ({batch_size},), got {tuple(t_metric.shape)}"
+                )
+            metrics["wrist_drop_t_mean"] = (
+                (t_metric * drop_f).sum() / drop_f.sum().clamp_min(1.0)
+            ).detach()
+        self._last_wrist_drop_metrics = metrics
+        return drop_mask
+
+    def _maybe_apply_prefix_wrist_drop(
+        self,
+        obs: model.Observation,
+        *,
+        train: bool,
+        rng: torch.Generator | None = None,
+        drop_wrist: torch.Tensor | None = None,
+        time: torch.Tensor | None = None,
+    ) -> tuple[model.Observation, bool]:
+        """Apply prefix-level wrist drop to ``obs.image_masks`` when scope=='prefix'."""
+        if self._get_wrist_drop_scope() != "prefix":
+            return obs, False
+        wrist_keys = [k for k in obs.images if "wrist" in k.lower()]
+        if not wrist_keys:
+            self._last_wrist_drop_metrics = None
+            return obs, True
+        ref_mask = obs.image_masks[wrist_keys[0]]
+        batch_size = int(ref_mask.shape[0])
+        device = ref_mask.device
+        ext_keys = [
+            k for k in obs.images if "wrist" not in k.lower() and k in obs.image_masks
+        ]
+        if ext_keys:
+            has_ext = torch.stack(
+                [
+                    obs.image_masks[k].to(device=device, dtype=torch.bool)
+                    for k in ext_keys
+                ],
+                dim=0,
+            ).any(dim=0)
+        else:
+            has_ext = torch.zeros((batch_size,), dtype=torch.bool, device=device)
+        drop_mask = self._compute_wrist_drop_decision(
+            batch_size,
+            device,
+            has_ext,
+            train=train,
+            rng=rng,
+            drop_wrist=drop_wrist,
+            time=time,
+        )
+        if drop_mask is None:
+            return obs, True
+        keep_wrist = ~drop_mask
+        new_masks = {
+            k: (
+                m.to(device=device, dtype=torch.bool) & keep_wrist
+                if "wrist" in k.lower()
+                else m
+            )
+            for k, m in obs.image_masks.items()
+        }
+        return dataclass_replace(obs, image_masks=new_masks), True
+
+    def _resolve_wrist_drop_mask(
+        self,
+        prefix_mask: torch.Tensor,
+        prefix_layout: PrefixTokenLayout,
+        *,
+        train: bool,
+        rng: torch.Generator | None = None,
+        drop_wrist: torch.Tensor | None = None,
+        time: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Build AE-only prefix key mask with dropped wrist tokens, or None if inactive."""
+        self._last_wrist_drop_metrics = None
+        if not prefix_layout.wrist_slices:
+            return None
+        B = prefix_mask.shape[0]
         if prefix_layout.ext_slices:
             has_ext = torch.cat(
                 [prefix_mask[:, sl] for sl in prefix_layout.ext_slices], dim=1
             ).any(dim=1)
         else:
             has_ext = torch.zeros((B,), dtype=torch.bool, device=prefix_mask.device)
-        drop_mask = drop_mask & has_ext
-
-        drop_f = drop_mask.to(dtype=torch.float32)
-        metrics: dict[str, torch.Tensor] = {"wrist_drop_frac": drop_f.mean().detach()}
-        if time is not None:
-            t_metric = time.to(device=prefix_mask.device, dtype=torch.float32)
-            if t_metric.shape != (B,):
-                raise ValueError(
-                    f"Expected time shape ({B},), got {tuple(t_metric.shape)}"
-                )
-            metrics["wrist_drop_t_mean"] = (
-                (t_metric * drop_f).sum() / drop_f.sum().clamp_min(1.0)
-            ).detach()
-        self._last_wrist_drop_metrics = metrics
+        drop_mask = self._compute_wrist_drop_decision(
+            B,
+            prefix_mask.device,
+            has_ext,
+            train=train,
+            rng=rng,
+            drop_wrist=drop_wrist,
+            time=time,
+        )
+        if drop_mask is None:
+            return None
         return prefix_layout.apply_wrist_drop(prefix_mask, drop_mask)
 
     def _maybe_prepare_packed_prefix(
@@ -699,12 +801,7 @@ class Pi0(model.BaseModel):
         else:
             noise = noise.to(dtype=dtype)
         if time is None:
-            time = (
-                torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
-                .sample((B,))
-                .to(device=device, dtype=dtype)
-            )
-            time = time * 0.999 + 0.001
+            time = self._sample_flow_time(B, device, dtype)
         else:
             time = time.to(dtype=dtype)
         time_expanded = time[:, None, None]
@@ -712,6 +809,14 @@ class Pi0(model.BaseModel):
         # Flow matching interpolation
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
+
+        observation, prefix_wrist_dropped = self._maybe_apply_prefix_wrist_drop(
+            observation,
+            train=train,
+            rng=rng,
+            drop_wrist=drop_wrist,
+            time=time,
+        )
 
         if self._is_prefix_frozen():
             with torch.no_grad():
@@ -736,13 +841,17 @@ class Pi0(model.BaseModel):
                         flash_attention_metadata=prefix_attention.flash_attention_metadata,
                         return_prefix=False,
                     )
-            suffix_prefix_mask = self._resolve_wrist_drop_mask(
-                prefix_mask,
-                prefix_layout,
-                train=train,
-                rng=rng,
-                drop_wrist=drop_wrist,
-                time=time,
+            suffix_prefix_mask = (
+                None
+                if prefix_wrist_dropped
+                else self._resolve_wrist_drop_mask(
+                    prefix_mask,
+                    prefix_layout,
+                    train=train,
+                    rng=rng,
+                    drop_wrist=drop_wrist,
+                    time=time,
+                )
             )
             suffix_out_act = self.run_suffix(
                 observation,
@@ -758,13 +867,17 @@ class Pi0(model.BaseModel):
             prefix_tokens, prefix_mask, prefix_layout = self.embed_prefix_with_layout(
                 observation
             )
-            suffix_prefix_mask = self._resolve_wrist_drop_mask(
-                prefix_mask,
-                prefix_layout,
-                train=train,
-                rng=rng,
-                drop_wrist=drop_wrist,
-                time=time,
+            suffix_prefix_mask = (
+                None
+                if prefix_wrist_dropped
+                else self._resolve_wrist_drop_mask(
+                    prefix_mask,
+                    prefix_layout,
+                    train=train,
+                    rng=rng,
+                    drop_wrist=drop_wrist,
+                    time=time,
+                )
             )
             suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
             packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
@@ -1529,6 +1642,24 @@ class Pi0(model.BaseModel):
         return teacher
 
     @staticmethod
+    def _slice_observation(
+        obs: model.Observation, indices: torch.Tensor
+    ) -> model.Observation:
+        def _sel(x):
+            return None if x is None else x[indices]
+
+        return model.Observation(
+            images={k: v[indices] for k, v in obs.images.items()},
+            image_masks={k: v[indices] for k, v in obs.image_masks.items()},
+            state=obs.state[indices],
+            tokenized_prompt=_sel(obs.tokenized_prompt),
+            tokenized_prompt_mask=_sel(obs.tokenized_prompt_mask),
+            token_ar_mask=_sel(obs.token_ar_mask),
+            token_loss_mask=_sel(obs.token_loss_mask),
+            pcd_xyz=_sel(obs.pcd_xyz),
+        )
+
+    @staticmethod
     def _concat_observations(
         obs_a: model.Observation, obs_b: model.Observation
     ) -> model.Observation:
@@ -1619,39 +1750,63 @@ class Pi0(model.BaseModel):
         else:
             noise = noise.to(dtype=torch.float32)
         if time is None:
-            time = (
-                torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
-                .sample((batch_size,))
-                .to(device=device, dtype=torch.float32)
-            )
-            time = time * 0.999 + 0.001
+            time = self._sample_flow_time(batch_size, device, torch.float32)
         else:
             time = time.to(dtype=torch.float32)
         time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1.0 - time_expanded) * actions
         u_t = noise - actions
 
+        clean_obs, prefix_wrist_dropped = self._maybe_apply_prefix_wrist_drop(
+            clean_obs,
+            train=train,
+            rng=rng,
+            drop_wrist=drop_wrist,
+            time=time,
+        )
+
         suffix_tokens, adarms_cond = self.embed_suffix(clean_obs, x_t, time)
         kv_layers = (
             cfg.target_layers(len(self.llm.layers)) if cfg.needs_prefix_kv else None
         )
 
+        aug_active: torch.Tensor | None = None
+        aug_indices: torch.Tensor | None = None
+        n_aug = 0
         if cfg.aug_enabled:
+            if cfg.aug_max_t is not None:
+                aug_active = time <= float(cfg.aug_max_t)
+                aug_indices = aug_active.nonzero(as_tuple=False).squeeze(-1)
+                n_aug = int(aug_indices.numel())
+            else:
+                n_aug = batch_size
+
+        if cfg.aug_enabled and n_aug > 0:
+            src_obs = (
+                clean_obs
+                if aug_indices is None
+                else self._slice_observation(clean_obs, aug_indices)
+            )
             aug_images = apply_appearance_aug(
-                clean_obs.images,
+                src_obs.images,
                 mode=cfg.aug_mode,
                 strength=cfg.aug_strength,
                 rng=rng,
-                image_masks=clean_obs.image_masks,
+                image_masks=src_obs.image_masks,
             )
-            aug_obs = dataclass_replace(clean_obs, images=aug_images)
+            aug_obs = dataclass_replace(src_obs, images=aug_images)
             fwd_obs = self._concat_observations(clean_obs, aug_obs)
-            fwd_suffix = torch.cat((suffix_tokens, suffix_tokens), dim=0)
-            fwd_adarms = (
-                torch.cat((adarms_cond, adarms_cond), dim=0)
-                if adarms_cond is not None
-                else None
+            aug_suffix = (
+                suffix_tokens if aug_indices is None else suffix_tokens[aug_indices]
             )
+            fwd_suffix = torch.cat((suffix_tokens, aug_suffix), dim=0)
+            if adarms_cond is not None:
+                aug_adarms = (
+                    adarms_cond if aug_indices is None else adarms_cond[aug_indices]
+                )
+                fwd_adarms = torch.cat((adarms_cond, aug_adarms), dim=0)
+            else:
+                fwd_adarms = None
         else:
             fwd_obs = clean_obs
             fwd_suffix = suffix_tokens
@@ -1661,19 +1816,27 @@ class Pi0(model.BaseModel):
             fwd_obs
         )
         prefix_mask_clean = prefix_mask_fwd[:batch_size]
-        suffix_prefix_mask = self._resolve_wrist_drop_mask(
-            prefix_mask_clean,
-            prefix_layout,
-            train=train,
-            rng=rng,
-            drop_wrist=drop_wrist,
-            time=time,
+        suffix_prefix_mask = (
+            None
+            if prefix_wrist_dropped
+            else self._resolve_wrist_drop_mask(
+                prefix_mask_clean,
+                prefix_layout,
+                train=train,
+                rng=rng,
+                drop_wrist=drop_wrist,
+                time=time,
+            )
         )
-        fwd_suffix_prefix_mask = (
-            torch.cat((suffix_prefix_mask, suffix_prefix_mask), dim=0)
-            if (cfg.aug_enabled and suffix_prefix_mask is not None)
-            else suffix_prefix_mask
-        )
+        if cfg.aug_enabled and n_aug > 0 and suffix_prefix_mask is not None:
+            aug_spm = (
+                suffix_prefix_mask
+                if aug_indices is None
+                else suffix_prefix_mask[aug_indices]
+            )
+            fwd_suffix_prefix_mask = torch.cat((suffix_prefix_mask, aug_spm), dim=0)
+        else:
+            fwd_suffix_prefix_mask = suffix_prefix_mask
 
         packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
             prefix_tokens,
@@ -1712,19 +1875,57 @@ class Pi0(model.BaseModel):
             all_kv_map = None
 
         v_all = self.velocity_from_suffix(suffix_out_all[:, -self.action_horizon :])
-        if cfg.aug_enabled:
+        if cfg.aug_enabled and n_aug > 0:
             v_clean, v_aug = v_all[:batch_size], v_all[batch_size:]
             if all_kv_map is not None:
-                clean_kv_map, aug_kv_map = self._split_prefix_kv_halves(
-                    all_kv_map,
-                    batch_size=batch_size,
-                    packed=packed_meta is not None,
-                )
+                if aug_indices is None:
+                    clean_kv_map, aug_kv_map = self._split_prefix_kv_halves(
+                        all_kv_map,
+                        batch_size=batch_size,
+                        packed=packed_meta is not None,
+                    )
+                    clean_kv_for_aug = clean_kv_map
+                elif packed_meta is not None:
+                    assert aug_active is not None
+                    n_clean_toks = int(packed_meta.prefix_cu_seqlens[batch_size].item())
+                    clean_kv_map = {
+                        lyr: (k_t[:, :n_clean_toks], v_t[:, :n_clean_toks])
+                        for lyr, (k_t, v_t) in all_kv_map.items()
+                    }
+                    aug_kv_map = {
+                        lyr: (k_t[:, n_clean_toks:], v_t[:, n_clean_toks:])
+                        for lyr, (k_t, v_t) in all_kv_map.items()
+                    }
+                    clean_p_rows = (
+                        packed_meta.flat_valid_indices[:n_clean_toks]
+                        // packed_meta.prefix_length
+                    )
+                    clean_active_tok_mask = aug_active[clean_p_rows]
+                    clean_kv_for_aug = {
+                        lyr: (
+                            k_t[:, clean_active_tok_mask],
+                            v_t[:, clean_active_tok_mask],
+                        )
+                        for lyr, (k_t, v_t) in clean_kv_map.items()
+                    }
+                else:
+                    clean_kv_map = {
+                        lyr: (k_t[:batch_size], v_t[:batch_size])
+                        for lyr, (k_t, v_t) in all_kv_map.items()
+                    }
+                    aug_kv_map = {
+                        lyr: (k_t[batch_size:], v_t[batch_size:])
+                        for lyr, (k_t, v_t) in all_kv_map.items()
+                    }
+                    clean_kv_for_aug = {
+                        lyr: (k_t[aug_indices], v_t[aug_indices])
+                        for lyr, (k_t, v_t) in clean_kv_map.items()
+                    }
             else:
-                clean_kv_map, aug_kv_map = None, None
+                clean_kv_map, aug_kv_map, clean_kv_for_aug = None, None, None
         else:
             v_clean, v_aug = v_all, None
-            clean_kv_map, aug_kv_map = all_kv_map, None
+            clean_kv_map, aug_kv_map, clean_kv_for_aug = all_kv_map, None, None
 
         per_elem_clean = torch.square(v_clean - u_t)
         total_loss = self._reduce_sft_loss(
@@ -1777,67 +1978,108 @@ class Pi0(model.BaseModel):
             vl_metrics.update(base_metrics)
 
         if cfg.aug_enabled:
-            assert v_aug is not None
-            if cfg.aug_v_weight > 0.0:
-                assert (
-                    clean_kv_map is not None
-                    and aug_kv_map is not None
-                    and kv_layers is not None
+            if aug_active is not None:
+                vl_metrics["vl/aug_active_frac"] = aug_active.float().mean().detach()
+            if n_aug > 0:
+                assert v_aug is not None
+                v_clean_sub = v_clean if aug_indices is None else v_clean[aug_indices]
+                time_sub = time if aug_indices is None else time[aug_indices]
+                u_t_sub = u_t if aug_indices is None else u_t[aug_indices]
+                per_elem_clean_sub = (
+                    per_elem_clean
+                    if aug_indices is None
+                    else per_elem_clean[aug_indices]
                 )
-                v_aug_loss, v_aug_metrics = compute_prefix_v_consistency_loss(
-                    clean_kv_map,
-                    aug_kv_map,
-                    kv_layers,
-                    rel_mse_weight=cfg.aug_v_rel_mse_weight,
-                    centered=cfg.aug_v_centered,
-                    var_weight=cfg.aug_v_var_weight,
-                    prefix_mask=kv_mask,
+                action_loss_mask_sub = (
+                    action_loss_mask
+                    if (aug_indices is None or action_loss_mask is None)
+                    else torch.as_tensor(action_loss_mask, device=device)[aug_indices]
                 )
-                total_loss = total_loss + float(cfg.aug_v_weight) * v_aug_loss
-                vl_metrics.update(v_aug_metrics)
-            if cfg.aug_act_weight > 0.0:
-                clean_sample_losses = None
-                if cfg.aug_act_conf_tau > 0.0:
-                    clean_sample_losses = reduce_per_sample_action_loss(
-                        per_elem_clean.detach().float(),
+                kv_mask_aug = (
+                    None
+                    if packed_meta is not None
+                    else (
+                        prefix_mask_clean
+                        if aug_indices is None
+                        else prefix_mask_clean[aug_indices]
+                    )
+                )
+                if cfg.aug_v_weight > 0.0:
+                    assert (
+                        clean_kv_for_aug is not None
+                        and aug_kv_map is not None
+                        and kv_layers is not None
+                    )
+                    v_aug_loss, v_aug_metrics = compute_prefix_v_consistency_loss(
+                        clean_kv_for_aug,
+                        aug_kv_map,
+                        kv_layers,
+                        rel_mse_weight=cfg.aug_v_rel_mse_weight,
+                        centered=cfg.aug_v_centered,
+                        var_weight=cfg.aug_v_var_weight,
+                        prefix_mask=kv_mask_aug,
+                    )
+                    total_loss = total_loss + float(cfg.aug_v_weight) * v_aug_loss
+                    vl_metrics.update(v_aug_metrics)
+                if cfg.aug_act_weight > 0.0:
+                    clean_sample_losses = None
+                    if cfg.aug_act_conf_tau > 0.0:
+                        clean_sample_losses = reduce_per_sample_action_loss(
+                            per_elem_clean_sub.detach().float(),
+                            use_action_chunk_loss=use_action_chunk_loss,
+                            action_chunk=self.action_chunk,
+                            action_env_dim=self.action_env_dim,
+                            action_loss_mask=action_loss_mask_sub,
+                        )
+                        vl_metrics["vl/act_aug_conf_mean_weight"] = (
+                            torch.exp(
+                                -clean_sample_losses / float(cfg.aug_act_conf_tau)
+                            )
+                            .mean()
+                            .detach()
+                        )
+                    act_aug_loss = compute_time_weighted_velocity_consistency_loss(
+                        v_aug,
+                        v_clean_sub,
+                        time_sub,
+                        time_mode=cfg.aug_act_time_mode,
+                        ode_sigma=cfg.aug_act_ode_sigma,
+                        low_t_cutoff=cfg.aug_act_low_t_cutoff,
+                        low_t_boost=cfg.aug_act_low_t_boost,
+                        clean_sample_losses=clean_sample_losses,
+                        conf_tau=cfg.aug_act_conf_tau,
                         use_action_chunk_loss=use_action_chunk_loss,
                         action_chunk=self.action_chunk,
                         action_env_dim=self.action_env_dim,
-                        action_loss_mask=action_loss_mask,
+                        action_loss_mask=action_loss_mask_sub,
                     )
-                    vl_metrics["vl/act_aug_conf_mean_weight"] = (
-                        torch.exp(-clean_sample_losses / float(cfg.aug_act_conf_tau))
-                        .mean()
-                        .detach()
+                    total_loss = total_loss + float(cfg.aug_act_weight) * act_aug_loss
+                    vl_metrics["vl/act_aug_loss"] = act_aug_loss.detach()
+                if cfg.aug_fm_weight > 0.0:
+                    per_elem_aug = torch.square(v_aug - u_t_sub)
+                    aug_fm_loss = self._reduce_sft_loss(
+                        per_elem_aug,
+                        use_action_chunk_loss,
+                        action_loss_mask_sub,
+                        train=train,
+                        record_metrics=False,
                     )
-                act_aug_loss = compute_time_weighted_velocity_consistency_loss(
-                    v_aug,
-                    v_clean,
-                    time,
-                    time_mode=cfg.aug_act_time_mode,
-                    ode_sigma=cfg.aug_act_ode_sigma,
-                    low_t_cutoff=cfg.aug_act_low_t_cutoff,
-                    low_t_boost=cfg.aug_act_low_t_boost,
-                    clean_sample_losses=clean_sample_losses,
-                    conf_tau=cfg.aug_act_conf_tau,
-                    use_action_chunk_loss=use_action_chunk_loss,
-                    action_chunk=self.action_chunk,
-                    action_env_dim=self.action_env_dim,
-                    action_loss_mask=action_loss_mask,
-                )
-                total_loss = total_loss + float(cfg.aug_act_weight) * act_aug_loss
-                vl_metrics["vl/act_aug_loss"] = act_aug_loss.detach()
-            if cfg.aug_fm_weight > 0.0:
-                per_elem_aug = torch.square(v_aug - u_t)
-                aug_fm_loss = self._reduce_sft_loss(
-                    per_elem_aug,
-                    use_action_chunk_loss,
-                    action_loss_mask,
-                    train=train,
-                    record_metrics=False,
-                )
-                total_loss = total_loss + float(cfg.aug_fm_weight) * aug_fm_loss
-                vl_metrics["vl/fm_aug_loss"] = aug_fm_loss.detach()
+                    total_loss = total_loss + float(cfg.aug_fm_weight) * aug_fm_loss
+                    vl_metrics["vl/fm_aug_loss"] = aug_fm_loss.detach()
+            else:
+                zero = torch.zeros((), device=device, dtype=torch.float32)
+                if cfg.aug_v_weight > 0.0:
+                    vl_metrics["vl/v_aug_loss"] = zero
+                    vl_metrics["vl/v_aug_cos"] = zero
+                    vl_metrics["vl/v_aug_rel_mse"] = zero
+                    if cfg.aug_v_centered:
+                        vl_metrics["vl/v_aug_std_ratio"] = zero
+                if cfg.aug_act_weight > 0.0:
+                    if cfg.aug_act_conf_tau > 0.0:
+                        vl_metrics["vl/act_aug_conf_mean_weight"] = zero
+                    vl_metrics["vl/act_aug_loss"] = zero
+                if cfg.aug_fm_weight > 0.0:
+                    vl_metrics["vl/fm_aug_loss"] = zero
 
         self._last_vl_consistency_metrics = vl_metrics
         return total_loss, per_elem_clean

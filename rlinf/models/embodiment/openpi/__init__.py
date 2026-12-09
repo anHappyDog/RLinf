@@ -142,15 +142,15 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     if consft_tau is None:
         consft_tau = 0.0
     if isinstance(consft_tau, bool):
-        raise ValueError(f"consft_tau must be a finite number >= 0.0, got bool {consft_tau!r}")
+        raise ValueError(
+            f"consft_tau must be a finite number >= 0.0, got bool {consft_tau!r}"
+        )
     pi0_kwargs["consft_tau"] = float(consft_tau)
     consft_self_norm = model_cfg.get("consft_self_norm", False)
     if consft_self_norm is None:
         consft_self_norm = False
     if not isinstance(consft_self_norm, bool):
-        raise ValueError(
-            f"consft_self_norm must be a bool, got {consft_self_norm!r}"
-        )
+        raise ValueError(f"consft_self_norm must be a bool, got {consft_self_norm!r}")
     pi0_kwargs["consft_self_norm"] = consft_self_norm
 
     pi0_config = Pi0Config(**pi0_kwargs)
@@ -170,9 +170,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         build_car_drop_config(model_cfg) if task == "sft" else CARDropConfig()
     )
     vl_consistency_cfg = (
-        build_vl_consistency_config(
-            model_cfg, default_base_ckpt_path=str(model_path)
-        )
+        build_vl_consistency_config(model_cfg, default_base_ckpt_path=str(model_path))
         if task == "sft"
         else VLConsistencyConfig()
     )
@@ -375,6 +373,23 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     if freeze_vision_head:
         model.img.head.requires_grad_(False)
 
+    raw_vision_gc = OmegaConf.select(
+        model_cfg, "vision_gradient_checkpointing", default=False
+    )
+    if raw_vision_gc is None:
+        vision_gc = False
+    elif isinstance(raw_vision_gc, bool):
+        vision_gc = raw_vision_gc
+    else:
+        raise ValueError(
+            "Expected bool for actor.model.openpi.vision_gradient_checkpointing, "
+            f"got {raw_vision_gc!r}"
+        )
+    if vision_gc:
+        model.img.encoder.gradient_checkpointing = True
+        model.img.encoder.gradient_checkpointing_use_reentrant = False
+        logger.info("openpi[%s]: enabled selective vision_gradient_checkpointing", task)
+
     vlm_freeze_start = OmegaConf.select(
         model_cfg, "vlm_freeze_layer_start", default=None
     )
@@ -393,9 +408,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         else:
             start = 0 if vlm_freeze_start is None else int(vlm_freeze_start)
             end = (
-                (num_vlm_layers - 1)
-                if vlm_freeze_end is None
-                else int(vlm_freeze_end)
+                (num_vlm_layers - 1) if vlm_freeze_end is None else int(vlm_freeze_end)
             )
             if not (0 <= start <= end < num_vlm_layers):
                 raise ValueError(

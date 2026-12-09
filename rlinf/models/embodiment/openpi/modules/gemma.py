@@ -154,6 +154,36 @@ def _rmsnorm(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return fn(x, scale)
 
 
+def _adaptive_rmsnorm_eager(
+    x: torch.Tensor, modulation: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dtype = x.dtype
+    x_float = x.float()
+    var = torch.mean(x_float * x_float, dim=-1, keepdim=True)
+    normed = x_float * torch.rsqrt(var + 1e-6)
+    scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
+    if x.dim() == 3:
+        scale = scale.unsqueeze(-2)
+        shift = shift.unsqueeze(-2)
+        gate = gate.unsqueeze(-2)
+    normed = normed * (1.0 + scale.float()) + shift.float()
+    return normed.to(dtype), gate.to(dtype)
+
+
+_adaptive_rmsnorm_compiled = torch.compile(_adaptive_rmsnorm_eager, dynamic=True)
+
+
+def _adaptive_rmsnorm(
+    x: torch.Tensor, modulation: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    fn = (
+        _adaptive_rmsnorm_compiled
+        if torch_compile_enabled()
+        else _adaptive_rmsnorm_eager
+    )
+    return fn(x, modulation)
+
+
 class RMSNorm(nn.Module):
     """RMSNorm with optional adaptive mode (adaRMS)."""
 
@@ -187,22 +217,10 @@ class RMSNorm(nn.Module):
         if not self.adaptive:
             return _rmsnorm(x, self.scale), None
 
-        dtype = x.dtype
-        x_float = x.float()
-        var = torch.mean(x_float**2, dim=-1, keepdim=True)
-        normed = x_float * torch.rsqrt(var + 1e-6)
-
         # adaptive RMSNorm
         target_dtype = self.ada_modulation.weight.dtype
         modulation = self.ada_modulation(cond.to(target_dtype))  # (..., 3*dim)
-        scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
-        if x.dim() == 3:
-            scale = scale.unsqueeze(-2)
-            shift = shift.unsqueeze(-2)
-            gate = gate.unsqueeze(-2)
-
-        normed = normed * (1.0 + scale.float()) + shift.float()
-        return normed.to(dtype), gate.to(dtype)
+        return _adaptive_rmsnorm(x, modulation)
 
 
 class Embedder(nn.Module):
@@ -328,6 +346,8 @@ class Attention(nn.Module):
         packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_attn_len: int | None = None,
         return_prefix_kv: bool = False,
+        rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
+        | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -373,9 +393,19 @@ class Attention(nn.Module):
                     "packed_prefix_metadata requires 2 experts with non-None prefix xs[0]"
                 )
             q_p, k_p, v_p = self._project_qkv(0, xs[0])
-            q_p = rope(q_p, positions=packed_prefix_metadata.prefix_positions)
-            k_p = rope(k_p, positions=packed_prefix_metadata.prefix_positions)
-            q_p_scaled = q_p * (self.head_dim**-0.5)
+            q_scale = self.head_dim**-0.5
+            if (
+                rope_cos_sin is not None
+                and not self.pytorch_numerics
+                and rope_cos_sin[0] is not None
+            ):
+                p_cos, p_sin = rope_cos_sin[0]
+                q_p_scaled = _apply_rope_with_cos_sin(q_p, p_cos, p_sin, scale=q_scale)
+                k_p = _apply_rope_with_cos_sin(k_p, p_cos, p_sin)
+            else:
+                q_p = rope(q_p, positions=packed_prefix_metadata.prefix_positions)
+                k_p = rope(k_p, positions=packed_prefix_metadata.prefix_positions)
+                q_p_scaled = q_p * q_scale
 
             if xs[1] is not None:
                 if packed_prefix_metadata.suffix_positions is None:
@@ -383,9 +413,21 @@ class Attention(nn.Module):
                         "packed_prefix_metadata.suffix_positions is required when suffix tokens are provided"
                     )
                 q_s, k_s, v_s = self._project_qkv(1, xs[1])
-                q_s = rope(q_s, positions=packed_prefix_metadata.suffix_positions)
-                k_s = rope(k_s, positions=packed_prefix_metadata.suffix_positions)
-                q_s_scaled = q_s * (self.head_dim**-0.5)
+                if (
+                    rope_cos_sin is not None
+                    and not self.pytorch_numerics
+                    and len(rope_cos_sin) > 1
+                    and rope_cos_sin[1] is not None
+                ):
+                    s_cos, s_sin = rope_cos_sin[1]
+                    q_s_scaled = _apply_rope_with_cos_sin(
+                        q_s, s_cos, s_sin, scale=q_scale
+                    )
+                    k_s = _apply_rope_with_cos_sin(k_s, s_cos, s_sin)
+                else:
+                    q_s = rope(q_s, positions=packed_prefix_metadata.suffix_positions)
+                    k_s = rope(k_s, positions=packed_prefix_metadata.suffix_positions)
+                    q_s_scaled = q_s * q_scale
             else:
                 q_s_scaled = k_s = v_s = None
 
@@ -416,12 +458,16 @@ class Attention(nn.Module):
             head_dim = k_p.shape[3]
             full_k = (
                 k_p.new_zeros((batch_size * prefix_len, kv_heads, head_dim))
-                .index_copy(0, packed_prefix_metadata.flat_valid_indices, k_p.squeeze(0))
+                .index_copy(
+                    0, packed_prefix_metadata.flat_valid_indices, k_p.squeeze(0)
+                )
                 .reshape(batch_size, prefix_len, kv_heads, head_dim)
             )
             full_v = (
                 v_p.new_zeros((batch_size * prefix_len, kv_heads, head_dim))
-                .index_copy(0, packed_prefix_metadata.flat_valid_indices, v_p.squeeze(0))
+                .index_copy(
+                    0, packed_prefix_metadata.flat_valid_indices, v_p.squeeze(0)
+                )
                 .reshape(batch_size, prefix_len, kv_heads, head_dim)
             )
             return [out_p, None], (full_k, full_v)
@@ -447,9 +493,18 @@ class Attention(nn.Module):
         v = torch.cat([v for v in v_parts if v is not None], dim=1)
 
         # Apply RoPE
-        assert positions is not None
-        q = rope(q, positions=positions)
-        k = rope(k, positions=positions)
+        if (
+            rope_cos_sin is not None
+            and not self.pytorch_numerics
+            and rope_cos_sin[0] is not None
+        ):
+            d_cos, d_sin = rope_cos_sin[0]
+            q = _apply_rope_with_cos_sin(q, d_cos, d_sin)
+            k = _apply_rope_with_cos_sin(k, d_cos, d_sin)
+        else:
+            assert positions is not None
+            q = rope(q, positions=positions)
+            k = rope(k, positions=positions)
 
         # KV cache: concatenate along sequence dim
         if kv_cache is not None:
@@ -656,6 +711,8 @@ class Block(nn.Module):
         skip_all_ffn: bool = False,
         packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_kv: bool = False,
+        rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
+        | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -706,6 +763,7 @@ class Block(nn.Module):
                 flash_attention_metadata=flash_attention_metadata,
                 packed_prefix_metadata=packed_prefix_metadata,
                 return_prefix_attn_len=return_prefix_attn_len,
+                rope_cos_sin=rope_cos_sin,
             )
         elif return_prefix_kv:
             post_attn, kv_cache, prefix_kv = self.attn(
@@ -716,6 +774,7 @@ class Block(nn.Module):
                 flash_attention_metadata=flash_attention_metadata,
                 packed_prefix_metadata=packed_prefix_metadata,
                 return_prefix_kv=True,
+                rope_cos_sin=rope_cos_sin,
             )
         else:
             post_attn, kv_cache = self.attn(
@@ -725,6 +784,7 @@ class Block(nn.Module):
                 kv_cache,
                 flash_attention_metadata=flash_attention_metadata,
                 packed_prefix_metadata=packed_prefix_metadata,
+                rope_cos_sin=rope_cos_sin,
             )
 
         if skip_all_ffn:
@@ -791,6 +851,7 @@ class Module(nn.Module):
     ):
         super().__init__()
         self.configs = configs
+        self.pytorch_numerics = pytorch_numerics
         self.embed_dtype = _str_to_dtype(embed_dtype)
         if isinstance(adarms, bool):
             adarms = [adarms] * len(configs)
@@ -846,8 +907,7 @@ class Module(nn.Module):
         | tuple[
             list[torch.Tensor | None],
             tuple[torch.Tensor, torch.Tensor],
-            dict[int, torch.Tensor]
-            | dict[int, tuple[torch.Tensor, torch.Tensor]],
+            dict[int, torch.Tensor] | dict[int, tuple[torch.Tensor, torch.Tensor]],
         ]
     ):
         """Full transformer forward pass.
@@ -875,7 +935,10 @@ class Module(nn.Module):
         """
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
-        if return_prefix_attn_layers is not None and return_prefix_kv_layers is not None:
+        if (
+            return_prefix_attn_layers is not None
+            and return_prefix_kv_layers is not None
+        ):
             raise ValueError(
                 "return_prefix_attn_layers and return_prefix_kv_layers are mutually exclusive"
             )
@@ -905,9 +968,7 @@ class Module(nn.Module):
             if kv_cache is not None:
                 raise ValueError("packed_prefix_metadata does not support kv_cache")
             if return_prefix:
-                raise ValueError(
-                    "packed_prefix_metadata requires return_prefix=False"
-                )
+                raise ValueError("packed_prefix_metadata requires return_prefix=False")
             if return_prefix_attn_layers is not None:
                 raise ValueError(
                     "packed_prefix_metadata does not support return_prefix_attn_layers"
@@ -954,6 +1015,28 @@ class Module(nn.Module):
             else len(self.layers) - 1
         )
 
+        # Precompute RoPE (cos, sin) once per forward instead of recomputing per layer.
+        rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...] | None = None
+        if not self.pytorch_numerics:
+            head_dim = self.configs[0].head_dim
+            if packed_prefix_metadata is not None:
+                p_cs = _compute_rope_cos_sin(
+                    packed_prefix_metadata.prefix_positions, head_dim
+                )
+                s_cs = (
+                    _compute_rope_cos_sin(
+                        packed_prefix_metadata.suffix_positions, head_dim
+                    )
+                    if (
+                        xs[1] is not None
+                        and packed_prefix_metadata.suffix_positions is not None
+                    )
+                    else None
+                )
+                rope_cos_sin = (p_cs, s_cs)
+            elif positions is not None:
+                rope_cos_sin = (_compute_rope_cos_sin(positions, head_dim),)
+
         new_layer_kv_caches = []
         for i, layer in enumerate(self.layers):
             if i > max_layer_idx:
@@ -962,8 +1045,7 @@ class Module(nn.Module):
             skip_prefix_ffn = not return_prefix and i == len(self.layers) - 1
             layer_prefix_grad = prefix_requires_grad or i != len(self.layers) - 1
             want_attn = (
-                return_prefix_attn_layers is not None
-                and i in return_prefix_attn_layers
+                return_prefix_attn_layers is not None and i in return_prefix_attn_layers
             )
             want_kv = (
                 return_prefix_kv_layers is not None and i in return_prefix_kv_layers
@@ -999,6 +1081,7 @@ class Module(nn.Module):
                     skip_all_ffn,
                     packed_prefix_metadata,
                     want_kv,
+                    rope_cos_sin,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             elif attn_prefix_len is not None or skip_all_ffn or want_kv:
@@ -1015,6 +1098,7 @@ class Module(nn.Module):
                     skip_all_ffn,
                     packed_prefix_metadata,
                     want_kv,
+                    rope_cos_sin,
                 )
             else:
                 layer_out = layer(
@@ -1029,6 +1113,8 @@ class Module(nn.Module):
                     None,
                     False,
                     packed_prefix_metadata,
+                    False,
+                    rope_cos_sin,
                 )
             if attn_prefix_len is not None:
                 xs, new_kv, prefix_attn = layer_out
@@ -1087,22 +1173,69 @@ def _apply_rope_pytorch(
     return x * cos + torch.cat((-right, left), dim=-1) * sin
 
 
-def _apply_rope_eager(
-    x: torch.Tensor, *, positions: torch.Tensor, max_wavelength: float = 10000.0
-) -> torch.Tensor:
-    """Apply RoPE to input tensor."""
-    head_dim = x.shape[-1]
+def _compute_rope_cos_sin(
+    positions: torch.Tensor, head_dim: int, max_wavelength: float = 10000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute fp32 ``(cos, sin)`` tables once per forward pass for reuse across layers."""
     freq_exponents = (2.0 / head_dim) * torch.arange(
-        head_dim // 2, dtype=torch.float32, device=x.device
+        head_dim // 2, dtype=torch.float32, device=positions.device
     )
     timescale = max_wavelength**freq_exponents
     radians = positions[..., None].float() / timescale[None, None, :]
     radians = radians[..., None, :]  # (B, T, 1, head_dim//2)
+    return torch.cos(radians), torch.sin(radians)
 
-    sin, cos = torch.sin(radians), torch.cos(radians)
+
+def _apply_rope_cs_eager(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
     x1, x2 = torch.chunk(x, 2, dim=-1)
     res = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
     return res.to(x.dtype)
+
+
+def _apply_rope_cs_scaled_eager(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, scale: float
+) -> torch.Tensor:
+    x1, x2 = torch.chunk(x, 2, dim=-1)
+    res = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+    return res.to(x.dtype) * scale
+
+
+_apply_rope_cs_compiled = torch.compile(_apply_rope_cs_eager, dynamic=True)
+_apply_rope_cs_scaled_compiled = torch.compile(
+    _apply_rope_cs_scaled_eager, dynamic=True
+)
+
+
+def _apply_rope_with_cos_sin(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    scale: float | None = None,
+) -> torch.Tensor:
+    if scale is None:
+        fn = (
+            _apply_rope_cs_compiled if torch_compile_enabled() else _apply_rope_cs_eager
+        )
+        return fn(x, cos, sin)
+    fn_s = (
+        _apply_rope_cs_scaled_compiled
+        if torch_compile_enabled()
+        else _apply_rope_cs_scaled_eager
+    )
+    return fn_s(x, cos, sin, scale)
+
+
+def _apply_rope_eager(
+    x: torch.Tensor, *, positions: torch.Tensor, max_wavelength: float = 10000.0
+) -> torch.Tensor:
+    """Apply RoPE to input tensor."""
+    cos, sin = _compute_rope_cos_sin(
+        positions, x.shape[-1], max_wavelength=max_wavelength
+    )
+    return _apply_rope_cs_eager(x, cos, sin)
 
 
 _apply_rope_compiled = torch.compile(_apply_rope_eager, dynamic=True)

@@ -987,3 +987,61 @@ def test_ode_complementary_wrist_drop_probability_monotonic():
     assert p_mid == pytest.approx(0.5, abs=0.03)
     assert p_high == pytest.approx(0.81 / 0.97, abs=0.03)
     assert p_low < p_mid < p_high
+
+
+def test_flow_time_wrist_drop_scope_validation_and_prefix_execution():
+    """flow_time_wrist_drop_scope='prefix' skips SigLIP & prefix tokens on dropped samples."""
+    cfg_default = build_car_drop_config(OmegaConf.create({}))
+    assert cfg_default.flow_time_wrist_drop_scope == "ae_only"
+
+    cfg_prefix = build_car_drop_config(
+        OmegaConf.create(
+            {
+                "flow_time_wrist_drop_mode": "high_t",
+                "flow_time_wrist_drop_tau": 0.6303,
+                "flow_time_wrist_drop_scope": " PREFIX ",
+            }
+        )
+    )
+    assert cfg_prefix.flow_time_wrist_drop_scope == "prefix"
+
+    for bad in (True, False, "", "all", 123):
+        with pytest.raises(ValueError, match="flow_time_wrist_drop_scope"):
+            build_car_drop_config(OmegaConf.create({"flow_time_wrist_drop_scope": bad}))
+
+    pol = _build_tiny_pi0(car_drop_cfg=cfg_prefix, depth=2)
+    pol.train()
+    seen_img_counts: list[int] = []
+    orig_img_fwd = pol.img.forward
+
+    def _spy_img(imgs):
+        seen_img_counts.append(int(imgs.shape[0]))
+        return orig_img_fwd(imgs)
+
+    pol.img.forward = _spy_img  # type: ignore[method-assign]
+
+    # B=4, 3 cameras (base_0, left_wrist, base_1) -> 12 total slots;
+    # sample 0 & 1 have t >= 0.6303 (wrist dropped), sample 1 has no ext -> guarded!
+    # Wait: test explicit has_ext guard on sample 0: base_0=False, base_1=False.
+    obs = _make_tiny_obs(batch_size=4)
+    obs.image_masks["base_0_rgb"][0] = False
+    obs.image_masks["base_1_rgb"][0] = False
+    actions = torch.randn(4, 4, 8)
+    noise = torch.randn(4, 4, 8)
+    time = torch.tensor([0.9, 0.85, 0.2, 0.3], dtype=torch.float32)
+
+    out = pol.sft_forward(
+        {"observation": obs, "actions": actions},
+        train=True,
+        noise=noise,
+        time=time,
+        return_loss_statistics=True,
+    )
+    # 12 total - 2 inactive ext on sample 0 - 1 dropped wrist on sample 1 = 9 images!
+    assert seen_img_counts[-1] == 9
+    assert out["wrist_drop_frac"].item() == pytest.approx(0.25)
+    assert out["wrist_drop_t_mean"].item() == pytest.approx(0.85, abs=1e-5)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+    assert pol.img.proj.weight.grad is not None
+    assert torch.isfinite(pol.img.proj.weight.grad).all()

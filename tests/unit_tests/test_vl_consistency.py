@@ -729,3 +729,107 @@ def test_unified_generic_ode_policy_forward_backward():
     assert "vl/act_aug_conf_mean_weight" in pol._last_vl_consistency_metrics
     cw = float(pol._last_vl_consistency_metrics["vl/act_aug_conf_mean_weight"])
     assert 0.0 < cw <= 1.0
+
+
+def test_appearance_aug_partial_sample_mask_preserves_masked_elements():
+    """Partial per-sample masks preserve inactive samples without touching active ones."""
+    imgs = {
+        "base_0_rgb": torch.rand(3, 16, 16, 3) * 2.0 - 1.0,
+        "base_1_rgb": torch.rand(3, 16, 16, 3) * 2.0 - 1.0,
+    }
+    masks = {
+        "base_0_rgb": torch.tensor([True, True, True]),
+        "base_1_rgb": torch.tensor([True, False, True]),
+    }
+    for mode in ("rtx_optical", "generic"):
+        out = apply_appearance_aug(
+            imgs,
+            mode=mode,
+            strength=1.0,
+            rng=torch.Generator().manual_seed(17),
+            image_masks=masks,
+        )
+        torch.testing.assert_close(
+            out["base_1_rgb"][1], imgs["base_1_rgb"][1], rtol=0.0, atol=0.0
+        )
+        assert not torch.allclose(out["base_1_rgb"][0], imgs["base_1_rgb"][0])
+        assert not torch.allclose(out["base_1_rgb"][2], imgs["base_1_rgb"][2])
+
+
+def test_aug_max_t_config_validation_and_subset_execution(monkeypatch):
+    """aug_max_t runs aug forward only on t <= aug_max_t and handles n_aug=0 safely."""
+    monkeypatch.setattr(model, "IMAGE_RESOLUTION", (16, 16))
+    cfg_none = build_vl_consistency_config(OmegaConf.create({}))
+    assert cfg_none.aug_max_t is None
+
+    cfg_sub = build_vl_consistency_config(
+        OmegaConf.create(
+            {
+                "vl_align_start_layer": 2,
+                "vl_align_end_layer": 3,
+                "aug_v_weight": 0.2,
+                "aug_v_centered": True,
+                "aug_act_weight": 1.0,
+                "aug_act_time_mode": "ode_kernel",
+                "aug_act_conf_tau": 0.5,
+                "aug_fm_weight": 0.25,
+                "aug_max_t": 0.6303,
+            }
+        )
+    )
+    assert cfg_sub.aug_max_t == pytest.approx(0.6303)
+
+    for bad in (True, False, 0.0, -0.2, 1.05, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="aug_max_t"):
+            build_vl_consistency_config(OmegaConf.create({"aug_max_t": bad}))
+
+    pol = _make_tiny_pi0(depth=4, vl_cfg=cfg_sub)
+    pol.train()
+
+    seen_fwd_batches: list[int] = []
+    orig_embed = pol.embed_prefix_with_layout
+
+    def _spy_embed(obs):
+        seen_fwd_batches.append(int(obs.state.shape[0]))
+        return orig_embed(obs)
+
+    pol.embed_prefix_with_layout = _spy_embed  # type: ignore[method-assign]
+
+    batch = _make_tiny_batch(batch_size=4, h=16, w=16)
+    noise = torch.randn(4, 3, 6)
+
+    # Half active: t=[0.2, 0.5, 0.8, 0.9] -> fwd batch = 4 clean + 2 aug = 6.
+    out_half = pol.sft_forward(
+        batch,
+        use_action_chunk_loss=True,
+        train=True,
+        noise=noise,
+        time=torch.tensor([0.2, 0.5, 0.8, 0.9]),
+        return_loss_statistics=True,
+    )
+    assert seen_fwd_batches[-1] == 6
+    assert out_half["vl/aug_active_frac"].item() == pytest.approx(0.5)
+    assert torch.isfinite(out_half["loss"])
+    out_half["loss"].backward()
+    assert pol.img.proj.weight.grad is not None
+    assert torch.isfinite(pol.img.proj.weight.grad).all()
+
+    # Zero active: all t > aug_max_t -> fwd batch = 4 clean only, same metric keys!
+    pol.zero_grad(set_to_none=True)
+    out_zero = pol.sft_forward(
+        batch,
+        use_action_chunk_loss=True,
+        train=True,
+        noise=noise,
+        time=torch.tensor([0.7, 0.8, 0.9, 0.95]),
+        return_loss_statistics=True,
+    )
+    assert seen_fwd_batches[-1] == 4
+    assert out_zero["vl/aug_active_frac"].item() == pytest.approx(0.0)
+    assert set(out_zero.keys()) == set(out_half.keys())
+    assert out_zero["vl/act_aug_loss"].item() == pytest.approx(0.0)
+    assert out_zero["vl/v_aug_loss"].item() == pytest.approx(0.0)
+    assert torch.isfinite(out_zero["loss"])
+    out_zero["loss"].backward()
+    assert pol.img.proj.weight.grad is not None
+    assert torch.isfinite(pol.img.proj.weight.grad).all()

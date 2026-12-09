@@ -56,6 +56,7 @@ class VLConsistencyConfig:
     aug_fm_weight: float = 0.0
     aug_mode: str = "rtx_optical"
     aug_strength: float = 1.0
+    aug_max_t: float | None = None
     base_v_anchor_weight: float = 0.0
     base_k_anchor_weight: float = 0.0
     base_v_anchor_ckpt_path: str = ""
@@ -175,6 +176,17 @@ def build_vl_consistency_config(
             f"Expected aug_mode in ('rtx_optical', 'generic'), got {raw_aug_mode!r}"
         )
     aug_strength = _parse_nonneg_float(model_cfg, "aug_strength", 1.0)
+    raw_aug_max_t = OmegaConf.select(model_cfg, "aug_max_t", default=None)
+    if raw_aug_max_t is None:
+        aug_max_t: float | None = None
+    elif isinstance(raw_aug_max_t, bool):
+        raise ValueError(f"Expected aug_max_t in (0, 1] or None, got {raw_aug_max_t!r}")
+    else:
+        aug_max_t = float(raw_aug_max_t)
+        if not math.isfinite(aug_max_t) or not (0.0 < aug_max_t <= 1.0):
+            raise ValueError(
+                f"Expected aug_max_t in (0, 1] or None, got {raw_aug_max_t!r}"
+            )
     base_v_anchor_weight = _parse_nonneg_float(model_cfg, "base_v_anchor_weight", 0.0)
     base_k_anchor_weight = _parse_nonneg_float(model_cfg, "base_k_anchor_weight", 0.0)
 
@@ -214,6 +226,7 @@ def build_vl_consistency_config(
         aug_fm_weight=aug_fm_weight,
         aug_mode=aug_mode,
         aug_strength=aug_strength,
+        aug_max_t=aug_max_t,
         base_v_anchor_weight=base_v_anchor_weight,
         base_k_anchor_weight=base_k_anchor_weight,
         base_v_anchor_ckpt_path=ckpt_path,
@@ -244,6 +257,293 @@ def _rand_normal(
     return z.to(device=device)
 
 
+_UNIT_GRID_CACHE: dict[
+    tuple[torch.device, int, int], tuple[torch.Tensor, torch.Tensor]
+] = {}
+
+
+def _get_unit_grid(
+    h: int, w: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device, h, w)
+    cached = _UNIT_GRID_CACHE.get(key)
+    if cached is None:
+        yy = torch.linspace(0.0, 1.0, h, device=device, dtype=torch.float32).view(
+            1, 1, h, 1
+        )
+        xx = torch.linspace(0.0, 1.0, w, device=device, dtype=torch.float32).view(
+            1, 1, 1, w
+        )
+        cached = (yy, xx)
+        if len(_UNIT_GRID_CACHE) < 32:
+            _UNIT_GRID_CACHE[key] = cached
+    return cached
+
+
+def _rtx_appearance_aug_tensor(
+    imgs: torch.Tensor,
+    *,
+    strength: float,
+    rng: torch.Generator | None,
+    valid_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    s = float(strength)
+    orig_dtype = imgs.dtype
+    device = imgs.device
+    n, h, w, c = imgs.shape
+    x = (imgs.float() * 0.5 + 0.5).clamp_(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+
+    # 1. Per-sample 3x3 random conv mix with per-channel stat matching.
+    weight = _rand_normal((n * c, c, 3, 3), device=device, rng=rng) / math.sqrt(
+        float(c * 9)
+    )
+    y = F.conv2d(
+        x.reshape(1, n * c, h, w),
+        weight,
+        padding=1,
+        groups=n,
+    ).reshape(n, c, h, w)
+    x_mean = x.mean(dim=(-2, -1), keepdim=True)
+    x_std = x.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min_(1e-4)
+    y_mean = y.mean(dim=(-2, -1), keepdim=True)
+    y_std = y.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min_(1e-4)
+    y.sub_(y_mean).div_(y_std).mul_(x_std).add_(x_mean)
+    alpha = _rand_uniform(
+        (n, 1, 1, 1),
+        min(0.12 * s, 0.55),
+        min(0.45 * s, 0.70),
+        device=device,
+        rng=rng,
+    )
+    x.mul_(1.0 - alpha).add_(y.mul_(alpha)).clamp_(0.0, 1.0)
+
+    # 2. 2D smooth spatial illumination gain/bias + center-ROI soft blob.
+    coarse = torch.cat(
+        (
+            1.0
+            + _rand_uniform((n, 1, 4, 4), -0.35 * s, 0.35 * s, device=device, rng=rng),
+            _rand_uniform((n, 1, 4, 4), -0.09 * s, 0.09 * s, device=device, rng=rng),
+        ),
+        dim=1,
+    )
+    maps = F.interpolate(coarse, size=(h, w), mode="bilinear", align_corners=False)
+    gain_map = maps[:, 0:1]
+    bias_map = maps[:, 1:2]
+    yy, xx = _get_unit_grid(h, w, device)
+    cy = _rand_uniform((n, 1, 1, 1), 0.25, 0.75, device=device, rng=rng)
+    cx = _rand_uniform((n, 1, 1, 1), 0.25, 0.75, device=device, rng=rng)
+    ry = _rand_uniform((n, 1, 1, 1), 0.14, 0.36, device=device, rng=rng)
+    rx = _rand_uniform((n, 1, 1, 1), 0.14, 0.36, device=device, rng=rng)
+    blob_amp = _rand_uniform((n, 1, 1, 1), -0.38 * s, 0.25 * s, device=device, rng=rng)
+    blob = blob_amp * torch.exp(
+        -0.5 * (((yy - cy) / ry).square() + ((xx - cx) / rx).square())
+    )
+    shade_gain = (gain_map + blob).clamp_(0.35, 1.75)
+    x.mul_(shade_gain).add_(bias_map).clamp_(0.0, 1.0)
+
+    # 3. Optical MTF / anti-aliasing softening (preserves pixel alignment).
+    blur = F.avg_pool2d(
+        F.avg_pool2d(x, kernel_size=3, stride=1, padding=1),
+        kernel_size=3,
+        stride=1,
+        padding=1,
+    )
+    blur_alpha = _rand_uniform(
+        (n, 1, 1, 1),
+        0.0,
+        min(0.85 * s, 0.90),
+        device=device,
+        rng=rng,
+    )
+    x.mul_(1.0 - blur_alpha).add_(blur.mul_(blur_alpha))
+
+    # 4. Global gamma, ambient GI black-level lift, soft filmic rolloff, contrast, saturation.
+    log_gamma = _rand_uniform((n, 1, 1, 1), -0.45 * s, 0.30 * s, device=device, rng=rng)
+    x.clamp_min_(1e-5).pow_(torch.exp(log_gamma))
+    black_lift = _rand_uniform(
+        (n, 1, 1, 1), 0.0, min(0.24 * s, 0.30), device=device, rng=rng
+    )
+    x.mul_(1.0 - black_lift).add_(black_lift)
+    exposure = _rand_uniform(
+        (n, 1, 1, 1),
+        max(0.65, 1.0 - 0.20 * s),
+        1.0 + 0.45 * s,
+        device=device,
+        rng=rng,
+    )
+    # Soft-knee highlight rolloff prevents unnatural hard highlight clipping.
+    x.mul_(exposure)
+    knee = 0.80
+    over = (x - knee).clamp_min_(0.0)
+    x = torch.where(
+        x > knee,
+        knee + (1.0 - knee) * torch.tanh(over / (1.0 - knee)),
+        x,
+    ).clamp_(0.0, 1.0)
+    contrast = _rand_uniform(
+        (n, 1, 1, 1),
+        max(0.45, 1.0 - 0.35 * s),
+        1.0 + 0.20 * s,
+        device=device,
+        rng=rng,
+    )
+    gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+    c_mean = gray.mean(dim=(-2, -1), keepdim=True)
+    x.mul_(contrast).add_(c_mean * (1.0 - contrast)).clamp_(0.0, 1.0)
+    sat = _rand_uniform(
+        (n, 1, 1, 1),
+        max(0.30, 1.0 - 0.35 * s),
+        1.0 + 0.20 * s,
+        device=device,
+        rng=rng,
+    )
+    gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+    x.mul_(sat).add_(gray * (1.0 - sat)).clamp_(0.0, 1.0)
+
+    aug = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
+    if valid_mask is not None:
+        aug = torch.where(valid_mask, aug, imgs)
+    return aug
+
+
+def _generic_appearance_aug_tensor(
+    imgs: torch.Tensor,
+    *,
+    strength: float,
+    rng: torch.Generator | None,
+    valid_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    s = float(strength)
+    orig_dtype = imgs.dtype
+    device = imgs.device
+    n, h, w, c = imgs.shape
+    x = (imgs.float() * 0.5 + 0.5).clamp_(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+
+    # 1. Per-sample 3x3 RandConv mix with per-channel stat matching.
+    weight = _rand_normal((n * c, c, 3, 3), device=device, rng=rng) / math.sqrt(
+        float(c * 9)
+    )
+    y = F.conv2d(x.reshape(1, n * c, h, w), weight, padding=1, groups=n).reshape(
+        n, c, h, w
+    )
+    x_mean = x.mean(dim=(-2, -1), keepdim=True)
+    x_std = x.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min_(1e-4)
+    y_mean = y.mean(dim=(-2, -1), keepdim=True)
+    y_std = y.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min_(1e-4)
+    y.sub_(y_mean).div_(y_std).mul_(x_std).add_(x_mean)
+    alpha = _rand_uniform(
+        (n, 1, 1, 1), 0.0, min(0.45 * s, 0.65), device=device, rng=rng
+    )
+    x.mul_(1.0 - alpha).add_(y.mul_(alpha)).clamp_(0.0, 1.0)
+
+    # 2. Symmetric isotropic 3x3 smoothing mix.
+    blur = F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)
+    blur_alpha = _rand_uniform(
+        (n, 1, 1, 1), 0.0, min(0.50 * s, 0.75), device=device, rng=rng
+    )
+    x.mul_(1.0 - blur_alpha).add_(blur.mul_(blur_alpha))
+
+    # 3. Symmetric global photometric jitter (gamma, gain, contrast, saturation).
+    log_gamma = _rand_uniform((n, 1, 1, 1), -0.35 * s, 0.35 * s, device=device, rng=rng)
+    x.clamp_min_(1e-5).pow_(torch.exp(log_gamma))
+    gain = _rand_uniform(
+        (n, 1, 1, 1),
+        max(0.5, 1.0 - 0.30 * s),
+        1.0 + 0.30 * s,
+        device=device,
+        rng=rng,
+    )
+    x.mul_(gain).clamp_(0.0, 1.0)
+    contrast = _rand_uniform(
+        (n, 1, 1, 1),
+        max(0.5, 1.0 - 0.30 * s),
+        1.0 + 0.30 * s,
+        device=device,
+        rng=rng,
+    )
+    gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+    c_mean = gray.mean(dim=(-2, -1), keepdim=True)
+    x.mul_(contrast).add_(c_mean * (1.0 - contrast)).clamp_(0.0, 1.0)
+    sat = _rand_uniform(
+        (n, 1, 1, 1),
+        max(0.5, 1.0 - 0.30 * s),
+        1.0 + 0.30 * s,
+        device=device,
+        rng=rng,
+    )
+    gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
+    x.mul_(sat).add_(gray * (1.0 - sat)).clamp_(0.0, 1.0)
+
+    aug = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
+    if valid_mask is not None:
+        aug = torch.where(valid_mask, aug, imgs)
+    return aug
+
+
+def _apply_batched_camera_aug(
+    images: dict[str, torch.Tensor],
+    *,
+    aug_fn: Any,
+    strength: float,
+    rng: torch.Generator | None,
+    image_masks: dict[str, torch.Tensor] | None,
+) -> dict[str, torch.Tensor]:
+    if not images:
+        return {}
+    if strength <= 0.0:
+        return {k: v.clone() for k, v in images.items()}
+
+    keys = list(images.keys())
+    imgs = [images[k] for k in keys]
+    for key, img in zip(keys, imgs, strict=True):
+        if img.ndim != 4 or img.shape[-1] != 3:
+            raise ValueError(
+                f"Expected image {key!r} with shape (B, H, W, 3), got {tuple(img.shape)}"
+            )
+
+    first = imgs[0]
+    if len(imgs) > 1 and all(
+        img.shape == first.shape
+        and img.dtype == first.dtype
+        and img.device == first.device
+        for img in imgs[1:]
+    ):
+        num_cams = len(imgs)
+        batch_size = first.shape[0]
+        flat_imgs = torch.stack(imgs, dim=0).reshape(
+            num_cams * batch_size, *first.shape[1:]
+        )
+        valid_mask: torch.Tensor | None = None
+        if image_masks is not None and any(k in image_masks for k in keys):
+            valid_mask = torch.stack(
+                [
+                    image_masks[k].to(device=first.device, dtype=torch.bool)
+                    if k in image_masks
+                    else torch.ones(
+                        (batch_size,), dtype=torch.bool, device=first.device
+                    )
+                    for k in keys
+                ],
+                dim=0,
+            ).reshape(num_cams * batch_size, 1, 1, 1)
+        aug_flat = aug_fn(
+            flat_imgs, strength=strength, rng=rng, valid_mask=valid_mask
+        ).view(num_cams, batch_size, *first.shape[1:])
+        return {k: aug_flat[i] for i, k in enumerate(keys)}
+
+    out: dict[str, torch.Tensor] = {}
+    for key, img in zip(keys, imgs, strict=True):
+        valid_mask = (
+            image_masks[key]
+            .to(device=img.device, dtype=torch.bool)
+            .view(img.shape[0], 1, 1, 1)
+            if (image_masks is not None and key in image_masks)
+            else None
+        )
+        out[key] = aug_fn(img, strength=strength, rng=rng, valid_mask=valid_mask)
+    return out
+
+
 @torch.no_grad()
 def apply_rtx_appearance_aug(
     images: dict[str, torch.Tensor],
@@ -263,144 +563,13 @@ def apply_rtx_appearance_aug(
       4. Global gamma, ambient black-level lift, soft-knee exposure rolloff,
          contrast, and saturation shift.
     """
-    if strength <= 0.0:
-        return {k: v.clone() for k, v in images.items()}
-
-    s = float(strength)
-    out: dict[str, torch.Tensor] = {}
-    for key, img in images.items():
-        if image_masks is not None and key in image_masks:
-            if not bool(image_masks[key].bool().any().item()):
-                out[key] = img.clone()
-                continue
-        if img.ndim != 4 or img.shape[-1] != 3:
-            raise ValueError(
-                f"Expected image {key!r} with shape (B, H, W, 3), got {tuple(img.shape)}"
-            )
-        orig_dtype = img.dtype
-        device = img.device
-        B, H, W, C = img.shape
-        x = (img.float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
-
-        # 1. Per-sample 3x3 random conv mix with per-channel stat matching.
-        weight = _rand_normal((B * C, C, 3, 3), device=device, rng=rng) / math.sqrt(
-            float(C * 9)
-        )
-        y = F.conv2d(
-            x.reshape(1, B * C, H, W),
-            weight,
-            padding=1,
-            groups=B,
-        ).reshape(B, C, H, W)
-        x_mean = x.mean(dim=(-2, -1), keepdim=True)
-        x_std = x.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
-        y_mean = y.mean(dim=(-2, -1), keepdim=True)
-        y_std = y.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
-        y = (y - y_mean) / y_std * x_std + x_mean
-        alpha = _rand_uniform(
-            (B, 1, 1, 1),
-            min(0.12 * s, 0.55),
-            min(0.45 * s, 0.70),
-            device=device,
-            rng=rng,
-        )
-        x = ((1.0 - alpha) * x + alpha * y).clamp(0.0, 1.0)
-
-        # 2. 2D smooth spatial illumination gain/bias + center-ROI soft blob.
-        gain_coarse = 1.0 + _rand_uniform(
-            (B, 1, 4, 4), -0.35 * s, 0.35 * s, device=device, rng=rng
-        )
-        gain_map = F.interpolate(
-            gain_coarse, size=(H, W), mode="bilinear", align_corners=False
-        )
-        bias_coarse = _rand_uniform(
-            (B, 1, 4, 4), -0.09 * s, 0.09 * s, device=device, rng=rng
-        )
-        bias_map = F.interpolate(
-            bias_coarse, size=(H, W), mode="bilinear", align_corners=False
-        )
-        yy = torch.linspace(0.0, 1.0, H, device=device, dtype=torch.float32).view(
-            1, 1, H, 1
-        )
-        xx = torch.linspace(0.0, 1.0, W, device=device, dtype=torch.float32).view(
-            1, 1, 1, W
-        )
-        cy = _rand_uniform((B, 1, 1, 1), 0.25, 0.75, device=device, rng=rng)
-        cx = _rand_uniform((B, 1, 1, 1), 0.25, 0.75, device=device, rng=rng)
-        ry = _rand_uniform((B, 1, 1, 1), 0.14, 0.36, device=device, rng=rng)
-        rx = _rand_uniform((B, 1, 1, 1), 0.14, 0.36, device=device, rng=rng)
-        blob_amp = _rand_uniform(
-            (B, 1, 1, 1), -0.38 * s, 0.25 * s, device=device, rng=rng
-        )
-        blob = blob_amp * torch.exp(
-            -0.5 * (((yy - cy) / ry).square() + ((xx - cx) / rx).square())
-        )
-        shade_gain = (gain_map + blob).clamp(0.35, 1.75)
-        x = (x * shade_gain + bias_map).clamp(0.0, 1.0)
-
-        # 3. Optical MTF / anti-aliasing softening (preserves pixel alignment).
-        blur = F.avg_pool2d(
-            F.avg_pool2d(x, kernel_size=3, stride=1, padding=1),
-            kernel_size=3,
-            stride=1,
-            padding=1,
-        )
-        blur_alpha = _rand_uniform(
-            (B, 1, 1, 1),
-            0.0,
-            min(0.85 * s, 0.90),
-            device=device,
-            rng=rng,
-        )
-        x = (1.0 - blur_alpha) * x + blur_alpha * blur
-
-        # 4. Global gamma, ambient GI black-level lift, soft filmic rolloff, contrast, saturation.
-        log_gamma = _rand_uniform(
-            (B, 1, 1, 1), -0.45 * s, 0.30 * s, device=device, rng=rng
-        )
-        x = x.clamp_min(1e-5).pow(torch.exp(log_gamma))
-        black_lift = _rand_uniform(
-            (B, 1, 1, 1), 0.0, min(0.24 * s, 0.30), device=device, rng=rng
-        )
-        x = black_lift + (1.0 - black_lift) * x
-        exposure = _rand_uniform(
-            (B, 1, 1, 1),
-            max(0.65, 1.0 - 0.20 * s),
-            1.0 + 0.45 * s,
-            device=device,
-            rng=rng,
-        )
-        # Soft-knee highlight rolloff prevents unnatural hard highlight clipping.
-        x = x * exposure
-        knee = 0.80
-        over = (x - knee).clamp_min(0.0)
-        x = torch.where(
-            x > knee,
-            knee + (1.0 - knee) * torch.tanh(over / (1.0 - knee)),
-            x,
-        ).clamp(0.0, 1.0)
-        contrast = _rand_uniform(
-            (B, 1, 1, 1),
-            max(0.45, 1.0 - 0.35 * s),
-            1.0 + 0.20 * s,
-            device=device,
-            rng=rng,
-        )
-        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
-        c_mean = gray.mean(dim=(-2, -1), keepdim=True)
-        x = (x * contrast + c_mean * (1.0 - contrast)).clamp(0.0, 1.0)
-        sat = _rand_uniform(
-            (B, 1, 1, 1),
-            max(0.30, 1.0 - 0.35 * s),
-            1.0 + 0.20 * s,
-            device=device,
-            rng=rng,
-        )
-        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
-        x = (x * sat + gray * (1.0 - sat)).clamp(0.0, 1.0)
-
-        out[key] = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
-    return out
+    return _apply_batched_camera_aug(
+        images,
+        aug_fn=_rtx_appearance_aug_tensor,
+        strength=strength,
+        rng=rng,
+        image_masks=image_masks,
+    )
 
 
 @torch.no_grad()
@@ -418,84 +587,13 @@ def apply_generic_appearance_aug(
       2. Isotropic 3x3 smoothing mix;
       3. Symmetric gamma, exposure, contrast, and saturation jitter.
     """
-    if strength <= 0.0:
-        return {k: v.clone() for k, v in images.items()}
-
-    s = float(strength)
-    out: dict[str, torch.Tensor] = {}
-    for key, img in images.items():
-        if image_masks is not None and key in image_masks:
-            if not bool(image_masks[key].bool().any().item()):
-                out[key] = img.clone()
-                continue
-        if img.ndim != 4 or img.shape[-1] != 3:
-            raise ValueError(
-                f"Expected image {key!r} with shape (B, H, W, 3), got {tuple(img.shape)}"
-            )
-        orig_dtype = img.dtype
-        device = img.device
-        B, H, W, C = img.shape
-        x = (img.float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
-
-        # 1. Per-sample 3x3 RandConv mix with per-channel stat matching.
-        weight = _rand_normal((B * C, C, 3, 3), device=device, rng=rng) / math.sqrt(
-            float(C * 9)
-        )
-        y = F.conv2d(x.reshape(1, B * C, H, W), weight, padding=1, groups=B).reshape(
-            B, C, H, W
-        )
-        x_mean = x.mean(dim=(-2, -1), keepdim=True)
-        x_std = x.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
-        y_mean = y.mean(dim=(-2, -1), keepdim=True)
-        y_std = y.std(dim=(-2, -1), unbiased=False, keepdim=True).clamp_min(1e-4)
-        y = (y - y_mean) / y_std * x_std + x_mean
-        alpha = _rand_uniform(
-            (B, 1, 1, 1), 0.0, min(0.45 * s, 0.65), device=device, rng=rng
-        )
-        x = ((1.0 - alpha) * x + alpha * y).clamp(0.0, 1.0)
-
-        # 2. Symmetric isotropic 3x3 smoothing mix.
-        blur = F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)
-        blur_alpha = _rand_uniform(
-            (B, 1, 1, 1), 0.0, min(0.50 * s, 0.75), device=device, rng=rng
-        )
-        x = (1.0 - blur_alpha) * x + blur_alpha * blur
-
-        # 3. Symmetric global photometric jitter (gamma, gain, contrast, saturation).
-        log_gamma = _rand_uniform(
-            (B, 1, 1, 1), -0.35 * s, 0.35 * s, device=device, rng=rng
-        )
-        x = x.clamp_min(1e-5).pow(torch.exp(log_gamma))
-        gain = _rand_uniform(
-            (B, 1, 1, 1),
-            max(0.5, 1.0 - 0.30 * s),
-            1.0 + 0.30 * s,
-            device=device,
-            rng=rng,
-        )
-        x = (x * gain).clamp(0.0, 1.0)
-        contrast = _rand_uniform(
-            (B, 1, 1, 1),
-            max(0.5, 1.0 - 0.30 * s),
-            1.0 + 0.30 * s,
-            device=device,
-            rng=rng,
-        )
-        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
-        c_mean = gray.mean(dim=(-2, -1), keepdim=True)
-        x = (x * contrast + c_mean * (1.0 - contrast)).clamp(0.0, 1.0)
-        sat = _rand_uniform(
-            (B, 1, 1, 1),
-            max(0.5, 1.0 - 0.30 * s),
-            1.0 + 0.30 * s,
-            device=device,
-            rng=rng,
-        )
-        gray = 0.2989 * x[:, 0:1] + 0.5870 * x[:, 1:2] + 0.1140 * x[:, 2:3]
-        x = (x * sat + gray * (1.0 - sat)).clamp(0.0, 1.0)
-
-        out[key] = (x.permute(0, 2, 3, 1) * 2.0 - 1.0).to(dtype=orig_dtype)
-    return out
+    return _apply_batched_camera_aug(
+        images,
+        aug_fn=_generic_appearance_aug_tensor,
+        strength=strength,
+        rng=rng,
+        image_masks=image_masks,
+    )
 
 
 @torch.no_grad()
