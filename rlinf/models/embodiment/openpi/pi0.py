@@ -54,6 +54,11 @@ from rlinf.models.embodiment.openpi.modules.flash_attention import (
 from rlinf.models.embodiment.openpi.modules.utils import _str_to_dtype
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+from rlinf.models.embodiment.openpi.semantic_motor import (
+    SemanticMotorConfig,
+    build_stage2_attention,
+    partition_prefix_tokens,
+)
 from rlinf.models.embodiment.openpi.vl_consistency import (
     VLConsistencyConfig,
     apply_appearance_aug,
@@ -202,6 +207,7 @@ class Pi0(model.BaseModel):
         ae_lowrank_cfg: AELowRankConfig | None = None,
         car_drop_cfg: CARDropConfig | None = None,
         vl_consistency_cfg: VLConsistencyConfig | None = None,
+        semantic_motor_cfg: SemanticMotorConfig | None = None,
     ):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.image_keys = model.IMAGE_KEYS
@@ -209,6 +215,12 @@ class Pi0(model.BaseModel):
         self.pcd = config.pcd
         self.embed_dtype = _str_to_dtype(config.dtype)
         self._config = config
+        self.semantic_motor_cfg = semantic_motor_cfg or SemanticMotorConfig()
+        if self.semantic_motor_cfg.enabled and not config.pi05:
+            raise ValueError(
+                "semantic_motor_enabled=True requires pi05=True "
+                "(Pi0.5 bidirectional action suffix)."
+            )
 
         paligemma_config = gemma.get_config(config.paligemma_variant)
         action_expert_config = gemma.get_config(config.action_expert_variant)
@@ -216,12 +228,27 @@ class Pi0(model.BaseModel):
         # Gemma LLM with dual experts
         # Expert 0 (PaliGemma) uses regular RMSNorm; Expert 1 (Action Expert) may use adaRMS
         adarms = [False, config.pi05]
+        motor_lora_cfg = (
+            (self.semantic_motor_cfg.lora_rank, self.semantic_motor_cfg.lora_alpha)
+            if self.semantic_motor_cfg.enabled
+            else None
+        )
         self.llm = gemma.Module(
             configs=[paligemma_config, action_expert_config],
             embed_dtype=config.dtype,
             adarms=adarms,
             use_gradient_checkpointing=False,
+            motor_lora_cfg=motor_lora_cfg,
         )
+        if self.semantic_motor_cfg.enabled:
+            self.register_buffer(
+                "semantic_motor_state_token_id",
+                torch.tensor(self.semantic_motor_cfg.state_token_id, dtype=torch.int64),
+            )
+            self.register_buffer(
+                "semantic_motor_lora_alpha",
+                torch.tensor(self.semantic_motor_cfg.lora_alpha, dtype=torch.float32),
+            )
 
         # SigLIP vision encoder
         self.img = siglip.SigLIPViT(
@@ -499,8 +526,14 @@ class Pi0(model.BaseModel):
         tokens = torch.cat(tokens, dim=1)
         return tokens, adarms_cond
 
+    def _semantic_motor_enabled(self) -> bool:
+        sm_cfg = getattr(self, "semantic_motor_cfg", None)
+        return bool(sm_cfg is not None and sm_cfg.enabled)
+
     def _is_prefix_frozen(self) -> bool:
         """Return True when every parameter on the prefix path has requires_grad=False."""
+        if self._semantic_motor_enabled():
+            return False
         img_params = list(self.img.parameters())
         if not img_params or any(p.requires_grad for p in img_params):
             return False
@@ -763,6 +796,113 @@ class Pi0(model.BaseModel):
         ].unsqueeze(0)
         return packed_prefix, packed_meta
 
+    def _stage1_semantic_attention(
+        self, s_mask: torch.Tensor
+    ) -> tuple[torch.Tensor | None, FlashAttentionMetadata | None]:
+        if self._config.attention_backend != "eager":
+            return None, prepare_flash_attention(
+                s_mask,
+                0,
+                cached=False,
+                backend=self._config.attention_backend,
+            )
+        return s_mask[:, :, None] & s_mask[:, None, :], None
+
+    def _compute_semantic_motor_velocity(
+        self,
+        observation: model.Observation,
+        x_t: torch.Tensor,
+        time: torch.Tensor,
+        *,
+        train: bool,
+        prefix_wrist_dropped: bool,
+        rng: torch.Generator | None = None,
+        drop_wrist: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Two-stage block-lower-triangular forward for semantic-motor decoupling."""
+        with torch.no_grad():
+            prefix_tokens, prefix_mask, prefix_layout = self.embed_prefix_with_layout(
+                observation
+            )
+            part = partition_prefix_tokens(
+                prefix_tokens,
+                prefix_mask,
+                prefix_layout,
+                observation.tokenized_prompt,
+                self.semantic_motor_cfg.state_token_id,
+            )
+            if part.s_mask.shape[1] > 0:
+                s_mask_attn, s_fa_meta = self._stage1_semantic_attention(part.s_mask)
+                _, s_kv_cache = self.llm(
+                    [part.s_tokens, None],
+                    positions=part.s_positions,
+                    mask=s_mask_attn,
+                    flash_attention_metadata=s_fa_meta,
+                    return_prefix=False,
+                    use_motor_lora=False,
+                )
+            else:
+                s_kv_cache = None
+
+        m_suffix_mask: torch.Tensor | None = None
+        if not prefix_wrist_dropped:
+            if part.m_wrist_mask.shape[1] > 0:
+                batch_size = prefix_mask.shape[0]
+                if prefix_layout.ext_slices:
+                    has_ext = torch.cat(
+                        [prefix_mask[:, sl] for sl in prefix_layout.ext_slices], dim=1
+                    ).any(dim=1)
+                else:
+                    has_ext = torch.zeros(
+                        (batch_size,), dtype=torch.bool, device=prefix_mask.device
+                    )
+                drop_mask = self._compute_wrist_drop_decision(
+                    batch_size,
+                    prefix_mask.device,
+                    has_ext,
+                    train=train,
+                    rng=rng,
+                    drop_wrist=drop_wrist,
+                    time=time,
+                )
+                if drop_mask is not None:
+                    m_suffix_mask = part.m_mask & ~(
+                        part.m_wrist_mask & drop_mask[:, None]
+                    )
+            else:
+                self._last_wrist_drop_metrics = None
+
+        suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, time)
+        prefix_counts = prefix_mask.bool().sum(dim=-1, keepdim=True)
+        suffix_positions = (
+            prefix_counts
+            + torch.arange(suffix_tokens.shape[1], device=prefix_mask.device)[None, :]
+        )
+        has_m = part.m_mask.shape[1] > 0
+        stage2_positions = (
+            torch.cat((part.m_positions, suffix_positions), dim=1)
+            if has_m
+            else suffix_positions
+        )
+        stage2_mask, stage2_fa_meta = build_stage2_attention(
+            part.s_mask,
+            part.m_mask,
+            suffix_len=suffix_tokens.shape[1],
+            m_suffix_mask=m_suffix_mask,
+            backend=self._config.attention_backend,
+        )
+        (_, suffix_out), _ = self.llm(
+            [part.m_tokens if has_m else None, suffix_tokens],
+            positions=stage2_positions,
+            mask=stage2_mask,
+            flash_attention_metadata=stage2_fa_meta,
+            kv_cache=s_kv_cache,
+            adarms_cond=[None, adarms_cond],
+            return_prefix=False,
+            use_motor_lora=True,
+        )
+        return self.velocity_from_suffix(suffix_out[:, -self.action_horizon :])
+
     def compute_loss(
         self,
         observation: model.Observation,
@@ -818,7 +958,17 @@ class Pi0(model.BaseModel):
             time=time,
         )
 
-        if self._is_prefix_frozen():
+        if self._semantic_motor_enabled():
+            v_t = self._compute_semantic_motor_velocity(
+                observation,
+                x_t,
+                time,
+                train=train,
+                prefix_wrist_dropped=prefix_wrist_dropped,
+                rng=rng,
+                drop_wrist=drop_wrist,
+            )
+        elif self._is_prefix_frozen():
             with torch.no_grad():
                 prefix_tokens, prefix_mask, prefix_layout = (
                     self.embed_prefix_with_layout(observation)
@@ -948,6 +1098,70 @@ class Pi0(model.BaseModel):
             wrist_dropped_mask: (B, prefix_len) bool mask, only when
                 ``return_wrist_drop_mask=True``.
         """
+        if self._semantic_motor_enabled():
+            prefix_tokens, prefix_mask, prefix_layout = self.embed_prefix_with_layout(
+                observation
+            )
+            part = partition_prefix_tokens(
+                prefix_tokens,
+                prefix_mask,
+                prefix_layout,
+                observation.tokenized_prompt,
+                self.semantic_motor_cfg.state_token_id,
+            )
+            if part.s_mask.shape[1] > 0:
+                s_mask_attn, s_fa_meta = self._stage1_semantic_attention(part.s_mask)
+                s_outputs, s_kv_cache = self.llm(
+                    [part.s_tokens, None],
+                    positions=part.s_positions,
+                    mask=s_mask_attn,
+                    flash_attention_metadata=s_fa_meta,
+                    return_prefix=True,
+                    use_motor_lora=False,
+                )
+                s_out = s_outputs[0]
+            else:
+                s_out = part.s_tokens.to(dtype=self.llm.embed_dtype)
+                s_kv_cache = None
+
+            if part.m_mask.shape[1] > 0:
+                m_mask_attn, m_fa_meta = build_stage2_attention(
+                    part.s_mask,
+                    part.m_mask,
+                    suffix_len=0,
+                    backend=self._config.attention_backend,
+                )
+                m_outputs, kv_cache = self.llm(
+                    [part.m_tokens, None],
+                    positions=part.m_positions,
+                    mask=m_mask_attn,
+                    flash_attention_metadata=m_fa_meta,
+                    kv_cache=s_kv_cache,
+                    return_prefix=True,
+                    use_motor_lora=True,
+                )
+                m_out = m_outputs[0]
+            else:
+                m_out = part.m_tokens.to(dtype=self.llm.embed_dtype)
+                kv_cache = s_kv_cache
+
+            prefix_out = torch.cat((s_out, m_out), dim=1)
+            cat_prefix_mask = torch.cat((part.s_mask, part.m_mask), dim=1)
+            if return_wrist_drop_mask:
+                batch_size = prefix_mask.shape[0]
+                if prefix_layout.ext_slices:
+                    has_ext = torch.cat(
+                        [prefix_mask[:, sl] for sl in prefix_layout.ext_slices], dim=1
+                    ).any(dim=1)
+                else:
+                    has_ext = torch.zeros(
+                        (batch_size,), dtype=torch.bool, device=prefix_mask.device
+                    )
+                m_wrist_dropped = part.m_mask & ~(part.m_wrist_mask & has_ext[:, None])
+                wrist_dropped_mask = torch.cat((part.s_mask, m_wrist_dropped), dim=1)
+                return prefix_out, cat_prefix_mask, kv_cache, wrist_dropped_mask
+            return prefix_out, cat_prefix_mask, kv_cache
+
         if return_wrist_drop_mask:
             prefix_tokens, prefix_mask, prefix_layout = self.embed_prefix_with_layout(
                 observation
@@ -2163,6 +2377,11 @@ class Pi0(model.BaseModel):
                 sample_kwargs["time"] = time
             vl_cfg = getattr(self, "vl_consistency_cfg", None)
             if train and vl_cfg is not None and vl_cfg.enabled:
+                if self._semantic_motor_enabled():
+                    raise NotImplementedError(
+                        "VL consistency is not yet supported together with "
+                        "semantic_motor_enabled=True."
+                    )
                 loss, per_element_loss = self._compute_vl_consistency_sft(
                     observation,
                     actions,
@@ -2223,6 +2442,10 @@ class Pi0(model.BaseModel):
             return output
 
         vl_cfg = getattr(self, "vl_consistency_cfg", None)
+        if self._semantic_motor_enabled():
+            raise NotImplementedError(
+                "semantic_motor_enabled=True is not supported together with RLT (use_rlt=True)."
+            )
         if train and vl_cfg is not None and vl_cfg.enabled:
             raise NotImplementedError(
                 "VL consistency is not supported together with RLT (use_rlt=True)."

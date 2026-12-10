@@ -134,6 +134,8 @@ class TrainConfigReport:
     has_frozen_params: bool = False
     vlm_freeze_start: int | None = None
     vlm_freeze_end: int | None = None
+    semantic_motor_enabled: bool = False
+    semantic_motor_lora_rank: int = 32
     torch_compile: bool = False
 
 
@@ -231,6 +233,7 @@ class SftContractReport:
                 f"ignore_frozen={t.ignore_frozen_submodules} "
                 f"(has_frozen={t.has_frozen_params}), "
                 f"vlm_freeze={t.vlm_freeze_start}..{t.vlm_freeze_end}, "
+                f"semantic_motor={t.semantic_motor_enabled}(r={t.semantic_motor_lora_rank}), "
                 f"torch_compile={t.torch_compile}"
             )
             lines.append(
@@ -418,9 +421,7 @@ def parse_actor_world_size(cfg: DictConfig) -> int | None:
     if cp is None:
         return None
     container = (
-        OmegaConf.to_container(cp, resolve=True)
-        if OmegaConf.is_config(cp)
-        else cp
+        OmegaConf.to_container(cp, resolve=True) if OmegaConf.is_config(cp) else cp
     )
     if not isinstance(container, dict):
         return None
@@ -541,9 +542,7 @@ def detect_dataset_wrist_randomization(dataset_dir: Path) -> tuple[float, float,
     return 0.0, 0.0, "none_found"
 
 
-def load_hydra_cfg(
-    config_path: Path, overrides: list[str] | None = None
-) -> DictConfig:
+def load_hydra_cfg(config_path: Path, overrides: list[str] | None = None) -> DictConfig:
     """Compose a Hydra YAML config with its full defaults hierarchy and overrides."""
     config_path = config_path.resolve()
     if not config_path.is_file():
@@ -553,9 +552,7 @@ def load_hydra_cfg(
     hydra_overrides = [ov.strip() for ov in (overrides or []) if ov.strip()]
 
     GlobalHydra.instance().clear()
-    with initialize_config_dir(
-        config_dir=str(config_path.parent), version_base="1.1"
-    ):
+    with initialize_config_dir(config_dir=str(config_path.parent), version_base="1.1"):
         cfg = compose(config_name=config_path.stem, overrides=hydra_overrides)
     return cfg
 
@@ -654,9 +651,7 @@ def validate_data_contract(
     raw_horizon = norm.get("action_horizon")
     raw_dim = norm.get("action_dim")
     action_repr = (norm.get("model_adapter") or {}).get("action_representation")
-    report.action_representation = (
-        str(action_repr) if action_repr is not None else None
-    )
+    report.action_representation = str(action_repr) if action_repr is not None else None
     try:
         action_horizon = int(raw_horizon)
         if action_horizon <= 0:
@@ -746,7 +741,9 @@ def validate_data_contract(
             amasks.append(amask)
 
     if not states:
-        errs.append(f"[Layer 1: Data] No valid training chunks sampled from {dataset_dir}.")
+        errs.append(
+            f"[Layer 1: Data] No valid training chunks sampled from {dataset_dir}."
+        )
         return errs, report, norm
 
     s_arr = np.stack(states, axis=0)
@@ -760,9 +757,13 @@ def validate_data_contract(
         )
 
     if not np.isfinite(s_arr).all():
-        errs.append("[Layer 1: Data] Non-finite values found in normalized training states.")
+        errs.append(
+            "[Layer 1: Data] Non-finite values found in normalized training states."
+        )
     if not np.isfinite(a_arr[m_arr]).all():
-        errs.append("[Layer 1: Data] Non-finite values found in normalized training actions.")
+        errs.append(
+            "[Layer 1: Data] Non-finite values found in normalized training actions."
+        )
 
     s_gt3_per_dim = (np.abs(s_arr) > 3.0).mean(axis=0)
     a_gt3_per_dim = np.array(
@@ -776,18 +777,14 @@ def validate_data_contract(
     )
     a_min_per_dim = np.array(
         [
-            float(a_arr[:, :, d][m_arr[:, :, d]].min())
-            if m_arr[:, :, d].any()
-            else 0.0
+            float(a_arr[:, :, d][m_arr[:, :, d]].min()) if m_arr[:, :, d].any() else 0.0
             for d in range(a_arr.shape[-1])
         ],
         dtype=np.float64,
     )
     a_max_per_dim = np.array(
         [
-            float(a_arr[:, :, d][m_arr[:, :, d]].max())
-            if m_arr[:, :, d].any()
-            else 0.0
+            float(a_arr[:, :, d][m_arr[:, :, d]].max()) if m_arr[:, :, d].any() else 0.0
             for d in range(a_arr.shape[-1])
         ],
         dtype=np.float64,
@@ -802,14 +799,18 @@ def validate_data_contract(
     report.action_min_per_dim = [round(float(x), 2) for x in a_min_per_dim]
     report.action_max_per_dim = [round(float(x), 2) for x in a_max_per_dim]
 
-    bad_s = [(d, float(r)) for d, r in enumerate(s_gt3_per_dim) if r >= max_state_gt3_rate]
+    bad_s = [
+        (d, float(r)) for d, r in enumerate(s_gt3_per_dim) if r >= max_state_gt3_rate
+    ]
     if bad_s:
         errs.append(
             f"[Layer 1: Data] Normalized state |s_norm| > 3.0 exceeds "
             f"{max_state_gt3_rate * 100:.1f}%: "
             + ", ".join(f"dim{d}={r * 100:.2f}%" for d, r in bad_s)
         )
-    bad_a = [(d, float(r)) for d, r in enumerate(a_gt3_per_dim) if r >= max_action_gt3_rate]
+    bad_a = [
+        (d, float(r)) for d, r in enumerate(a_gt3_per_dim) if r >= max_action_gt3_rate
+    ]
     if bad_a:
         errs.append(
             f"[Layer 1: Data] Normalized action |a_norm| > 3.0 exceeds "
@@ -839,7 +840,9 @@ def validate_train_config(
     raw_min_lr = _safe_select(cfg, "actor.optim.min_lr", default=None)
     raw_warmup = _safe_select(cfg, "actor.optim.lr_warmup_steps", default=0)
     raw_max_steps = _safe_select(cfg, "runner.max_steps", default=None)
-    raw_total_steps = _safe_select(cfg, "actor.optim.total_training_steps", default=None)
+    raw_total_steps = _safe_select(
+        cfg, "actor.optim.total_training_steps", default=None
+    )
 
     lr: float | None = None
     if raw_lr is None:
@@ -922,9 +925,7 @@ def validate_train_config(
     report.ae_lowrank_mlp_only = ae_mlp_only
 
     if ae_every < 0:
-        errs.append(
-            f"[Layer 2: Train] Expected ae_lowrank_every >= 0, got {ae_every}."
-        )
+        errs.append(f"[Layer 2: Train] Expected ae_lowrank_every >= 0, got {ae_every}.")
     if ae_every > 0 and save_interval > 0 and (save_interval % ae_every != 0):
         errs.append(
             f"[Layer 2: Train] Off-manifold saves: save_interval={save_interval} is NOT "
@@ -945,8 +946,9 @@ def validate_train_config(
     report.save_dcp_checkpoint = save_dcp
     if not save_dcp:
         base_py_path = repo_root / "rlinf/hybrid_engines/fsdp/strategy/base.py"
-        if not base_py_path.is_file() or "save_dcp_checkpoint" not in base_py_path.read_text(
-            encoding="utf-8"
+        if (
+            not base_py_path.is_file()
+            or "save_dcp_checkpoint" not in base_py_path.read_text(encoding="utf-8")
         ):
             errs.append(
                 "[Layer 2: Train] Config sets save_dcp_checkpoint=false, "
@@ -1044,10 +1046,86 @@ def validate_train_config(
     freeze_vlm_embedder = bool(
         _safe_select(cfg, "actor.model.openpi.freeze_vlm_embedder", default=False)
     )
-    vlm_f0 = _safe_select(cfg, "actor.model.openpi.vlm_freeze_layer_start", default=None)
+    vlm_f0 = _safe_select(
+        cfg, "actor.model.openpi.vlm_freeze_layer_start", default=None
+    )
     vlm_f1 = _safe_select(cfg, "actor.model.openpi.vlm_freeze_layer_end", default=None)
     report.vlm_freeze_start = int(vlm_f0) if vlm_f0 is not None else None
     report.vlm_freeze_end = int(vlm_f1) if vlm_f1 is not None else None
+
+    raw_sm_enabled = _safe_select(
+        cfg, "actor.model.openpi.semantic_motor_enabled", default=False
+    )
+    if not isinstance(raw_sm_enabled, bool):
+        errs.append(
+            "[Layer 2: Train] Expected bool for "
+            f"actor.model.openpi.semantic_motor_enabled, got {raw_sm_enabled!r}."
+        )
+        sm_enabled = False
+    else:
+        sm_enabled = raw_sm_enabled
+    report.semantic_motor_enabled = sm_enabled
+    if sm_enabled:
+        raw_sm_rank = _safe_select(
+            cfg, "actor.model.openpi.semantic_motor_lora_rank", default=32
+        )
+        if (
+            isinstance(raw_sm_rank, bool)
+            or not isinstance(raw_sm_rank, int)
+            or raw_sm_rank <= 0
+        ):
+            errs.append(
+                "[Layer 2: Train] Expected int > 0 for "
+                f"actor.model.openpi.semantic_motor_lora_rank, got {raw_sm_rank!r}."
+            )
+        else:
+            report.semantic_motor_lora_rank = int(raw_sm_rank)
+        raw_sm_alpha = _safe_select(
+            cfg, "actor.model.openpi.semantic_motor_lora_alpha", default=32.0
+        )
+        if (
+            isinstance(raw_sm_alpha, bool)
+            or not isinstance(raw_sm_alpha, (int, float))
+            or not math.isfinite(float(raw_sm_alpha))
+            or float(raw_sm_alpha) <= 0.0
+        ):
+            errs.append(
+                "[Layer 2: Train] Expected finite float > 0 for "
+                f"actor.model.openpi.semantic_motor_lora_alpha, got {raw_sm_alpha!r}."
+            )
+        raw_sm_tok = _safe_select(
+            cfg, "actor.model.openpi.semantic_motor_state_token_id", default=3040
+        )
+        if (
+            isinstance(raw_sm_tok, bool)
+            or not isinstance(raw_sm_tok, int)
+            or raw_sm_tok < 0
+        ):
+            errs.append(
+                "[Layer 2: Train] Expected int >= 0 for "
+                f"actor.model.openpi.semantic_motor_state_token_id, got {raw_sm_tok!r}."
+            )
+        if not bool(_safe_select(cfg, "actor.model.pi05", default=True)):
+            errs.append(
+                "[Layer 2: Train] semantic_motor_enabled=true requires actor.model.pi05=true."
+            )
+        if bool(_safe_select(cfg, "actor.model.openpi.use_rlt", default=False)):
+            errs.append(
+                "[Layer 2: Train] semantic_motor_enabled=true is incompatible with use_rlt=true."
+            )
+        for vl_key in (
+            "aug_v_weight",
+            "aug_act_weight",
+            "aug_fm_weight",
+            "base_v_anchor_weight",
+            "base_k_anchor_weight",
+        ):
+            val = float(_safe_select(cfg, f"actor.model.openpi.{vl_key}", default=0.0))
+            if val > 0.0:
+                errs.append(
+                    f"[Layer 2: Train] semantic_motor_enabled=true is incompatible with "
+                    f"actor.model.openpi.{vl_key}={val} > 0."
+                )
 
     if report.vlm_freeze_start is not None or report.vlm_freeze_end is not None:
         s0 = 0 if report.vlm_freeze_start is None else report.vlm_freeze_start
@@ -1065,6 +1143,7 @@ def validate_train_config(
             freeze_vlm_embedder,
             report.vlm_freeze_start is not None,
             report.vlm_freeze_end is not None,
+            sm_enabled,
         )
     )
     ignore_frozen = bool(
@@ -1095,7 +1174,10 @@ def validate_train_config(
                     f"but {fsdp_py_path} does not wire ignore_frozen_submodules."
                 )
 
-    for scale_key in ("actor.model.openpi.vision_lr_scale", "actor.model.openpi.vlm_lr_scale"):
+    for scale_key in (
+        "actor.model.openpi.vision_lr_scale",
+        "actor.model.openpi.vlm_lr_scale",
+    ):
         scale_val = _safe_select(cfg, scale_key, default=None)
         if scale_val is not None:
             sc = float(scale_val)
@@ -1266,7 +1348,9 @@ def validate_cross_config(
 
     # 3d. Checkpoint canonical_qtarget.json consistency against dataset/normalization.json & stage1_ckpt
     if not model_path.exists():
-        errs.append(f"[Layer 3: Cross] actor.model.model_path does not exist: {model_path}")
+        errs.append(
+            f"[Layer 3: Cross] actor.model.model_path does not exist: {model_path}"
+        )
         return errs, report
 
     init_qt = _find_checkpoint_qtarget_json(model_path)
@@ -1277,17 +1361,15 @@ def validate_cross_config(
             init_qt_data = json.loads(init_qt.read_text(encoding="utf-8"))
             qt_norm = init_qt_data.get("normalization")
             norm_eq = qt_norm == dataset_norm
-            sa_eq = (
-                isinstance(qt_norm, dict)
-                and qt_norm.get("statistics_anchors_sha256")
-                == dataset_norm.get("statistics_anchors_sha256")
+            sa_eq = isinstance(qt_norm, dict) and qt_norm.get(
+                "statistics_anchors_sha256"
+            ) == dataset_norm.get("statistics_anchors_sha256")
+            sc_eq = isinstance(qt_norm, dict) and qt_norm.get(
+                "source_contract_sha256"
+            ) == dataset_norm.get("source_contract_sha256")
+            report.checkpoint_qtarget_matches_dataset = bool(
+                norm_eq and sa_eq and sc_eq
             )
-            sc_eq = (
-                isinstance(qt_norm, dict)
-                and qt_norm.get("source_contract_sha256")
-                == dataset_norm.get("source_contract_sha256")
-            )
-            report.checkpoint_qtarget_matches_dataset = bool(norm_eq and sa_eq and sc_eq)
             if not report.checkpoint_qtarget_matches_dataset:
                 errs.append(
                     f"[Layer 3: Cross] Checkpoint canonical_qtarget.json ({init_qt}) does NOT "
@@ -1327,14 +1409,18 @@ def validate_cross_config(
     ae_shrink = float(
         _safe_select(cfg, "actor.model.openpi.ae_prox_shrink", default=0.995)
     )
-    ae_base_raw = _safe_select(cfg, "actor.model.openpi.ae_lowrank_base_ckpt", default=None)
+    ae_base_raw = _safe_select(
+        cfg, "actor.model.openpi.ae_lowrank_base_ckpt", default=None
+    )
     effective_base_ckpt = base_ckpt or (Path(str(ae_base_raw)) if ae_base_raw else None)
 
     is_full_weights_ckpt = (
         model_path.is_dir()
         and (model_path / "actor/model_state_dict/full_weights.pt").is_file()
     )
-    vlm_f0 = _safe_select(cfg, "actor.model.openpi.vlm_freeze_layer_start", default=None)
+    vlm_f0 = _safe_select(
+        cfg, "actor.model.openpi.vlm_freeze_layer_start", default=None
+    )
     vlm_f1 = _safe_select(cfg, "actor.model.openpi.vlm_freeze_layer_end", default=None)
     is_stage2_frozen = (
         vlm_f0 is not None
@@ -1519,9 +1605,7 @@ def validate_sft_contract(
     eff_model = model_path or _as_path_or_none(cfg_model)
     report.model_path = eff_model
 
-    run_data_and_cross = (
-        dataset_dir is not None or _is_canonical_qtarget_cfg(cfg)
-    )
+    run_data_and_cross = dataset_dir is not None or _is_canonical_qtarget_cfg(cfg)
     if run_data_and_cross:
         if eff_dataset is None:
             if cfg_dataset is not None:

@@ -24,6 +24,7 @@ from rlinf.models.embodiment.openpi.modules.model import preprocess_observation
 from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+from rlinf.models.embodiment.openpi.semantic_motor import SemanticMotorConfig
 
 
 class Pi0Eval(EnvIO, Pi0):
@@ -39,6 +40,7 @@ class Pi0Eval(EnvIO, Pi0):
         config_name: str = "",
         state_indices: Sequence[int] | None = None,
         rlt_cfg: OpenPiPytorchRLTConfig | None = None,
+        semantic_motor_cfg: SemanticMotorConfig | None = None,
         rtc_enabled: bool = False,
         rtc_guidance_mode: str = "approx",
         rtc_guidance_clip: float = 5.0,
@@ -51,6 +53,7 @@ class Pi0Eval(EnvIO, Pi0):
             config_name=config_name,
             state_indices=state_indices,
             rlt_cfg=rlt_cfg,
+            semantic_motor_cfg=semantic_motor_cfg,
         )
         self.rtc_enabled = rtc_enabled
         self.rtc_guidance_mode = rtc_guidance_mode

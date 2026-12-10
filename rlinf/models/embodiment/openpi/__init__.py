@@ -27,13 +27,20 @@ from rlinf.models.embodiment.openpi.car_drop import (
 )
 from rlinf.models.embodiment.openpi.checkpoint import (
     FULL_WEIGHTS_CANDIDATES,
+    infer_semantic_motor_config,
     load_base_safetensors,
     load_full_weights,
+    load_full_weights_state_dict,
+    peek_has_motor_lora,
     resolve_full_weights,
     resolve_model_safetensors,
 )
 from rlinf.models.embodiment.openpi.modules.utils import set_torch_compile
 from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
+from rlinf.models.embodiment.openpi.semantic_motor import (
+    SemanticMotorConfig,
+    build_semantic_motor_config,
+)
 from rlinf.models.embodiment.openpi.vl_consistency import (
     VLConsistencyConfig,
     build_vl_consistency_config,
@@ -174,6 +181,30 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         if task == "sft"
         else VLConsistencyConfig()
     )
+    semantic_motor_cfg = (
+        build_semantic_motor_config(model_cfg)
+        if task in ("sft", "eval")
+        else SemanticMotorConfig()
+    )
+    preloaded_full_sd: dict | None = None
+    if (
+        full_weights_path is not None
+        and task in ("sft", "eval")
+        and not semantic_motor_cfg.enabled
+        and peek_has_motor_lora(full_weights_path)
+    ):
+        preloaded_full_sd = load_full_weights_state_dict(full_weights_path)
+        inferred_sm = infer_semantic_motor_config(preloaded_full_sd)
+        if inferred_sm is not None:
+            semantic_motor_cfg = inferred_sm
+            logger.info(
+                "openpi[%s]: auto-detected semantic-motor checkpoint "
+                "(rank=%d, alpha=%.1f, state_token_id=%d)",
+                task,
+                semantic_motor_cfg.lora_rank,
+                semantic_motor_cfg.lora_alpha,
+                semantic_motor_cfg.state_token_id,
+            )
 
     from rlinf.models.embodiment.openpi.qtarget import (
         CanonicalQtargetPi0,
@@ -199,6 +230,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             ae_lowrank_cfg=ae_lowrank_cfg,
             car_drop_cfg=car_drop_cfg,
             vl_consistency_cfg=vl_consistency_cfg,
+            semantic_motor_cfg=semantic_motor_cfg,
             qtarget_assets=qtarget_assets,
             use_wrist_image=model_cfg.get("use_wrist_image", True),
             gripper_geometry_path=OmegaConf.select(
@@ -215,6 +247,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             ae_lowrank_cfg=ae_lowrank_cfg,
             car_drop_cfg=car_drop_cfg,
             vl_consistency_cfg=vl_consistency_cfg,
+            semantic_motor_cfg=semantic_motor_cfg,
         )
     elif task == "eval":
         from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
@@ -226,6 +259,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             config_name=config_name,
             state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
             rlt_cfg=rlt_cfg,
+            semantic_motor_cfg=semantic_motor_cfg,
             rtc_enabled=bool(OmegaConf.select(model_cfg, "rtc_enabled", default=False)),
             rtc_guidance_mode=str(
                 OmegaConf.select(model_cfg, "rtc_guidance_mode", default="approx")
@@ -340,11 +374,16 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     _apply_openpi_param_dtypes(model, target_dtype)
     if full_weights_path is not None:
+        if preloaded_full_sd is None:
+            preloaded_full_sd = load_full_weights_state_dict(full_weights_path)
+        has_ckpt_lora = any(".motor_lora." in k for k in preloaded_full_sd)
         load_full_weights(
             model,
             full_weights_path,
             expect_rlt=task in ("sft", "eval")
             and bool(OmegaConf.select(model_cfg, "use_rlt", default=False)),
+            expect_semantic_motor=semantic_motor_cfg.enabled and has_ckpt_lora,
+            state_dict=preloaded_full_sd,
         )
     elif safetensors_path is not None:
         load_base_safetensors(model, safetensors_path)
@@ -427,6 +466,18 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             layer_indices,
             freeze_vlm_embedder,
             frozen_vlm_tensors,
+        )
+
+    if semantic_motor_cfg.enabled:
+        frozen_sm = model.freeze_vlm()
+        logger.info(
+            "openpi[%s]: semantic_motor_enabled=True; froze %d VLM tensors "
+            "(SigLIP + gemma expert-0), keeping motor_lora (r=%d, alpha=%.1f) "
+            "and action expert trainable",
+            task,
+            frozen_sm,
+            semantic_motor_cfg.lora_rank,
+            semantic_motor_cfg.lora_alpha,
         )
 
     vlm_lr_scale = OmegaConf.select(model_cfg, "vlm_lr_scale", default=None)

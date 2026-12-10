@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import pathlib
 from typing import Any
 
@@ -55,7 +56,11 @@ _OLD_WRAPPER_MODEL_PREFIX = "model."
 
 def _missing_pi0_keys(missing_keys) -> list[str]:
     """Return missing keys that belong to the Pi0 backbone, not extra heads."""
-    return [key for key in missing_keys if key.startswith(_BARE_PI0_PREFIXES)]
+    return [
+        key
+        for key in missing_keys
+        if key.startswith(_BARE_PI0_PREFIXES) and ".motor_lora." not in key
+    ]
 
 
 def resolve_model_safetensors(model_path: Any) -> pathlib.Path | None:
@@ -144,17 +149,74 @@ def _convert_official_openpi_keys(state_dict, source) -> dict:
     return converted
 
 
-def load_full_weights(model, weights_path, *, expect_rlt: bool) -> None:
-    """Load an RLinf ``full_weights.pt`` checkpoint into a Pi0 (or subclass)."""
+def load_full_weights_state_dict(weights_path) -> dict:
+    """Load and normalize an RLinf ``full_weights.pt`` state dict on CPU."""
     import torch
 
     from rlinf.utils.ckpt_convertor.openpi._core import as_state_dict
 
     loaded = torch.load(str(weights_path), map_location="cpu", weights_only=False)
-    state_dict = _convert_official_openpi_keys(
+    return _convert_official_openpi_keys(
         _normalize_state_dict(as_state_dict(loaded)),
         weights_path,
     )
+
+
+def peek_has_motor_lora(weights_path) -> bool:
+    """Fast metadata-only check for ``.motor_lora.`` tensors in a checkpoint."""
+    import torch
+
+    from rlinf.utils.ckpt_convertor.openpi._core import as_state_dict
+
+    try:
+        loaded = torch.load(
+            str(weights_path), map_location="meta", weights_only=True, mmap=True
+        )
+        sd = as_state_dict(loaded)
+        return any(".motor_lora." in key for key in sd)
+    except Exception:
+        return False
+
+
+def infer_semantic_motor_config(state_dict: dict):
+    """Infer ``SemanticMotorConfig`` from a normalized checkpoint state dict."""
+    from rlinf.models.embodiment.openpi.semantic_motor import (
+        DEFAULT_STATE_TOKEN_ID,
+        SemanticMotorConfig,
+    )
+
+    q_a_key = next(
+        (key for key in state_dict if key.endswith(".motor_lora.q_a.weight")),
+        None,
+    )
+    if q_a_key is None:
+        return None
+    rank = int(state_dict[q_a_key].shape[0])
+    alpha_tensor = state_dict.get("semantic_motor_lora_alpha")
+    alpha = float(alpha_tensor.item()) if alpha_tensor is not None else float(rank)
+    tok_tensor = state_dict.get("semantic_motor_state_token_id")
+    state_token_id = (
+        int(tok_tensor.item()) if tok_tensor is not None else DEFAULT_STATE_TOKEN_ID
+    )
+    return SemanticMotorConfig(
+        enabled=True,
+        lora_rank=rank,
+        lora_alpha=alpha,
+        state_token_id=state_token_id,
+    )
+
+
+def load_full_weights(
+    model,
+    weights_path,
+    *,
+    expect_rlt: bool,
+    expect_semantic_motor: bool = False,
+    state_dict: dict | None = None,
+) -> None:
+    """Load an RLinf ``full_weights.pt`` checkpoint into a Pi0 (or subclass)."""
+    if state_dict is None:
+        state_dict = load_full_weights_state_dict(weights_path)
     if expect_rlt and not any(key.startswith("rlt_module.") for key in state_dict):
         raise ValueError(
             "openpi RLT checkpoint has no rlt_module.* weights. "
@@ -180,6 +242,37 @@ def load_full_weights(model, weights_path, *, expect_rlt: bool) -> None:
         raise RuntimeError(
             f"RLT checkpoint {weights_path} did not load all rlt_module weights; "
             f"missing={missing[:8]}"
+        )
+    if expect_semantic_motor:
+        if any(".motor_lora." in key for key in missing):
+            missing_lora = [key for key in missing if ".motor_lora." in key]
+            raise RuntimeError(
+                f"Semantic-motor checkpoint {weights_path} did not load all motor_lora "
+                f"weights; missing={missing_lora[:8]}"
+            )
+        inferred_sm = infer_semantic_motor_config(state_dict)
+        model_sm = getattr(model, "semantic_motor_cfg", None)
+        if inferred_sm is not None and model_sm is not None and model_sm.enabled:
+            if (
+                inferred_sm.lora_rank != model_sm.lora_rank
+                or not math.isclose(
+                    inferred_sm.lora_alpha,
+                    model_sm.lora_alpha,
+                    rel_tol=1e-5,
+                    abs_tol=1e-6,
+                )
+                or inferred_sm.state_token_id != model_sm.state_token_id
+            ):
+                raise ValueError(
+                    f"Semantic-motor checkpoint {weights_path} config {inferred_sm} "
+                    f"does not match model config {model_sm}."
+                )
+    elif any(".motor_lora." in key for key in unexpected):
+        unexpected_lora = [key for key in unexpected if ".motor_lora." in key]
+        raise RuntimeError(
+            f"Checkpoint {weights_path} contains semantic-motor adapter weights "
+            f"({unexpected_lora[:4]}), but the target model was built without "
+            "semantic_motor_enabled=True."
         )
 
     if missing or unexpected:

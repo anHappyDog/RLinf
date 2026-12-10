@@ -34,6 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from ..semantic_motor import MotorLayerLoRA
 from . import lora
 from .flash_attention import (
     FlashAttentionMetadata,
@@ -323,16 +324,25 @@ class Attention(nn.Module):
             )
 
     def _project_qkv(
-        self, i: int, x: torch.Tensor
+        self,
+        i: int,
+        x: torch.Tensor,
+        motor_lora: MotorLayerLoRA | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
         if self.k_proj[i] is None:
             qkv = self.q_proj[i](x)
             qkv = qkv.reshape(B, T, 3, self.num_heads, self.head_dim)
-            return qkv.unbind(dim=2)
-        q = self.q_proj[i](x).reshape(B, T, self.num_heads, self.head_dim)
-        k = self.k_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
-        v = self.v_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
+            q, k, v = qkv.unbind(dim=2)
+        else:
+            q = self.q_proj[i](x).reshape(B, T, self.num_heads, self.head_dim)
+            k = self.k_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
+            v = self.v_proj[i](x).reshape(B, T, self.num_kv_heads, self.head_dim)
+        if i == 0 and motor_lora is not None:
+            dq, dk, dv = motor_lora.project_qkv(x)
+            q = q + dq.reshape(B, T, self.num_heads, self.head_dim)
+            k = k + dk.reshape(B, T, self.num_kv_heads, self.head_dim)
+            v = v + dv.reshape(B, T, self.num_kv_heads, self.head_dim)
         return q, k, v
 
     def forward(
@@ -348,6 +358,7 @@ class Attention(nn.Module):
         return_prefix_kv: bool = False,
         rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
         | None = None,
+        motor_lora: MotorLayerLoRA | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -482,7 +493,7 @@ class Attention(nn.Module):
                 v_parts.append(None)
                 continue
 
-            q, k, v = self._project_qkv(i, x)
+            q, k, v = self._project_qkv(i, x, motor_lora=motor_lora)
             q_parts.append(q)
             k_parts.append(k)
             v_parts.append(v)
@@ -598,8 +609,10 @@ class Attention(nn.Module):
         for i, x in enumerate(xs):
             if x is not None:
                 end = start + x.shape[1]
-                expert_out = encoded[:, start:end].reshape(x.shape[0], x.shape[1], -1)
-                expert_out = self.o_proj[i](expert_out)
+                expert_in = encoded[:, start:end].reshape(x.shape[0], x.shape[1], -1)
+                expert_out = self.o_proj[i](expert_in)
+                if i == 0 and motor_lora is not None:
+                    expert_out = expert_out + motor_lora.project_o(expert_in)
                 outputs.append(expert_out)
                 start = end
             else:
@@ -661,6 +674,7 @@ class Block(nn.Module):
         pytorch_numerics: bool = False,
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
+        motor_lora_cfg: tuple[int, float] | None = None,
     ):
         super().__init__()
         self.configs = configs
@@ -697,6 +711,20 @@ class Block(nn.Module):
                     )
                 )
 
+        if motor_lora_cfg is not None:
+            rank, alpha = motor_lora_cfg
+            c0 = configs[0]
+            self.motor_lora: MotorLayerLoRA | None = MotorLayerLoRA(
+                width=c0.width,
+                num_heads=c0.num_heads,
+                num_kv_heads=c0.num_kv_heads,
+                head_dim=c0.head_dim,
+                rank=rank,
+                alpha=alpha,
+            )
+        else:
+            self.motor_lora = None
+
     def forward(
         self,
         xs: list[torch.Tensor | None],
@@ -713,6 +741,7 @@ class Block(nn.Module):
         return_prefix_kv: bool = False,
         rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
         | None = None,
+        use_motor_lora: bool = False,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -752,6 +781,7 @@ class Block(nn.Module):
                 gates.append(None)
 
         # Attention
+        active_motor_lora = self.motor_lora if use_motor_lora else None
         prefix_attn: torch.Tensor | None = None
         prefix_kv: tuple[torch.Tensor, torch.Tensor] | None = None
         if return_prefix_attn_len is not None:
@@ -764,6 +794,7 @@ class Block(nn.Module):
                 packed_prefix_metadata=packed_prefix_metadata,
                 return_prefix_attn_len=return_prefix_attn_len,
                 rope_cos_sin=rope_cos_sin,
+                motor_lora=active_motor_lora,
             )
         elif return_prefix_kv:
             post_attn, kv_cache, prefix_kv = self.attn(
@@ -775,6 +806,7 @@ class Block(nn.Module):
                 packed_prefix_metadata=packed_prefix_metadata,
                 return_prefix_kv=True,
                 rope_cos_sin=rope_cos_sin,
+                motor_lora=active_motor_lora,
             )
         else:
             post_attn, kv_cache = self.attn(
@@ -785,6 +817,7 @@ class Block(nn.Module):
                 flash_attention_metadata=flash_attention_metadata,
                 packed_prefix_metadata=packed_prefix_metadata,
                 rope_cos_sin=rope_cos_sin,
+                motor_lora=active_motor_lora,
             )
 
         if skip_all_ffn:
@@ -817,6 +850,8 @@ class Block(nn.Module):
                 ):
                     x_norm, gate = self.pre_ffw_norms[i](x, adarms_cond[i])
                     x_ffn = self.mlps[i](x_norm)
+                    if i == 0 and active_motor_lora is not None:
+                        x_ffn = x_ffn + active_motor_lora.project_mlp(x_norm)
                 out.append(x_ffn)
                 gates.append(gate)
             else:
@@ -848,6 +883,7 @@ class Module(nn.Module):
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
         use_gradient_checkpointing: bool = True,
+        motor_lora_cfg: tuple[int, float] | None = None,
     ):
         super().__init__()
         self.configs = configs
@@ -869,6 +905,7 @@ class Module(nn.Module):
                     adarms=self.adarms,
                     pytorch_numerics=pytorch_numerics,
                     dropout=dropout,
+                    motor_lora_cfg=motor_lora_cfg,
                 )
                 for _ in range(configs[0].depth)
             ]
@@ -902,6 +939,7 @@ class Module(nn.Module):
         return_prefix_attn_layers: set[int] | None = None,
         return_prefix_attn_only: bool = False,
         return_prefix_kv_layers: set[int] | None = None,
+        use_motor_lora: bool = False,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
         | tuple[
@@ -965,6 +1003,10 @@ class Module(nn.Module):
                     "positions is required when packed_prefix_metadata is None"
                 )
         else:
+            if use_motor_lora:
+                raise ValueError(
+                    "packed_prefix_metadata does not support use_motor_lora"
+                )
             if kv_cache is not None:
                 raise ValueError("packed_prefix_metadata does not support kv_cache")
             if return_prefix:
@@ -1082,6 +1124,7 @@ class Module(nn.Module):
                     packed_prefix_metadata,
                     want_kv,
                     rope_cos_sin,
+                    use_motor_lora,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             elif attn_prefix_len is not None or skip_all_ffn or want_kv:
@@ -1099,6 +1142,7 @@ class Module(nn.Module):
                     packed_prefix_metadata,
                     want_kv,
                     rope_cos_sin,
+                    use_motor_lora,
                 )
             else:
                 layer_out = layer(
@@ -1115,6 +1159,7 @@ class Module(nn.Module):
                     packed_prefix_metadata,
                     False,
                     rope_cos_sin,
+                    use_motor_lora,
                 )
             if attn_prefix_len is not None:
                 xs, new_kv, prefix_attn = layer_out
