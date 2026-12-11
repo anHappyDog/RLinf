@@ -44,7 +44,10 @@ def load_train_config(model_path: str, config_name: str | None = None) -> Any:
         raise ValueError(
             "A checkpoint train_config.pkl or explicit config_name is required"
         )
-    return dataclasses.replace(
-        train_config,
-        model=dataclasses.replace(train_config.model, pytorch_compile_mode=None),
-    )
+    model_fields = {field.name for field in dataclasses.fields(train_config.model)}
+    if "pytorch_compile_mode" in model_fields:
+        return dataclasses.replace(
+            train_config,
+            model=dataclasses.replace(train_config.model, pytorch_compile_mode=None),
+        )
+    return train_config
