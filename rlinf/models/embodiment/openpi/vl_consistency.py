@@ -60,6 +60,9 @@ class VLConsistencyConfig:
     base_v_anchor_weight: float = 0.0
     base_k_anchor_weight: float = 0.0
     base_v_anchor_ckpt_path: str = ""
+    geom_anchor_layer: int = -1
+    geom_anchor_weight: float = 0.0
+    geom_anchor_pool_grid: int = 4
 
     @property
     def aug_enabled(self) -> bool:
@@ -74,8 +77,12 @@ class VLConsistencyConfig:
         return self.base_v_anchor_weight > 0.0 or self.base_k_anchor_weight > 0.0
 
     @property
+    def geom_anchor_enabled(self) -> bool:
+        return self.geom_anchor_weight > 0.0
+
+    @property
     def enabled(self) -> bool:
-        return self.aug_enabled or self.base_anchor_enabled
+        return self.aug_enabled or self.base_anchor_enabled or self.geom_anchor_enabled
 
     @property
     def needs_prefix_kv(self) -> bool:
@@ -189,6 +196,19 @@ def build_vl_consistency_config(
             )
     base_v_anchor_weight = _parse_nonneg_float(model_cfg, "base_v_anchor_weight", 0.0)
     base_k_anchor_weight = _parse_nonneg_float(model_cfg, "base_k_anchor_weight", 0.0)
+    geom_anchor_layer = _parse_int(model_cfg, "geom_anchor_layer", -1)
+    geom_anchor_weight = _parse_nonneg_float(model_cfg, "geom_anchor_weight", 0.0)
+    geom_anchor_pool_grid = _parse_int(model_cfg, "geom_anchor_pool_grid", 4)
+    if geom_anchor_weight > 0.0:
+        if geom_anchor_layer < 0:
+            raise ValueError(
+                "Expected geom_anchor_layer >= 0 when geom_anchor_weight > 0, "
+                f"got {geom_anchor_layer}"
+            )
+        if geom_anchor_pool_grid < 2:
+            raise ValueError(
+                f"Expected geom_anchor_pool_grid >= 2, got {geom_anchor_pool_grid}"
+            )
 
     if not (0.0 < aug_act_low_t_cutoff <= 1.0):
         raise ValueError(
@@ -207,7 +227,11 @@ def build_vl_consistency_config(
 
     raw_ckpt = OmegaConf.select(model_cfg, "base_v_anchor_ckpt_path", default="")
     ckpt_path = "" if raw_ckpt is None else str(raw_ckpt).strip()
-    if not ckpt_path and (base_v_anchor_weight > 0.0 or base_k_anchor_weight > 0.0):
+    if not ckpt_path and (
+        base_v_anchor_weight > 0.0
+        or base_k_anchor_weight > 0.0
+        or geom_anchor_weight > 0.0
+    ):
         ckpt_path = str(default_base_ckpt_path).strip()
 
     return VLConsistencyConfig(
@@ -230,6 +254,9 @@ def build_vl_consistency_config(
         base_v_anchor_weight=base_v_anchor_weight,
         base_k_anchor_weight=base_k_anchor_weight,
         base_v_anchor_ckpt_path=ckpt_path,
+        geom_anchor_layer=geom_anchor_layer,
+        geom_anchor_weight=geom_anchor_weight,
+        geom_anchor_pool_grid=geom_anchor_pool_grid,
     )
 
 
@@ -849,3 +876,114 @@ def compute_time_weighted_velocity_consistency_loss(
         w_conf = torch.exp(-c_loss / float(conf_tau))
         w_t = w_t * w_conf
     return (w_t * sample_losses).mean()
+
+
+def _unpack_clean_prefix_hidden(
+    hidden: torch.Tensor,
+    *,
+    packed_meta: Any | None,
+    batch_size: int,
+) -> torch.Tensor:
+    """Return dense ``(batch_size, prefix_length, D)`` clean prefix hidden states."""
+    if packed_meta is None:
+        return hidden[:batch_size]
+    prefix_len = int(packed_meta.prefix_length)
+    if packed_meta.prefix_cu_seqlens.shape[0] == batch_size + 1:
+        clean_flat_idx = packed_meta.flat_valid_indices
+        clean_tok = hidden[0]
+    else:
+        n_clean = int(packed_meta.prefix_cu_seqlens[batch_size].item())
+        clean_flat_idx = packed_meta.flat_valid_indices[:n_clean]
+        clean_tok = hidden[0, :n_clean]
+    dense = clean_tok.new_zeros((batch_size * prefix_len, clean_tok.shape[-1]))
+    dense.index_copy_(0, clean_flat_idx, clean_tok)
+    return dense.view(batch_size, prefix_len, clean_tok.shape[-1])
+
+
+def compute_external_gram_geometry_loss(
+    student_h: torch.Tensor,
+    base_h: torch.Tensor,
+    image_slices: dict[str, slice],
+    image_masks: dict[str, torch.Tensor],
+    *,
+    batch_size: int,
+    student_packed_meta: Any | None = None,
+    base_packed_meta: Any | None = None,
+    pool_grid: int = 4,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Coordinate-free external-view patch Gram geometry anchor.
+
+    Zero host sync when ``student_packed_meta`` contains only clean rows
+    (``aug_enabled=False``). Pools each present external camera's patch tokens
+    to ``pool_grid x pool_grid``, centers across the pooled spatial tokens,
+    row-normalizes in FP32, and matches off-diagonal entries of ``G = H @ H.T``
+    against the frozen base teacher.
+    """
+    stu_dense = _unpack_clean_prefix_hidden(
+        student_h, packed_meta=student_packed_meta, batch_size=batch_size
+    )
+    base_dense = _unpack_clean_prefix_hidden(
+        base_h.detach(), packed_meta=base_packed_meta, batch_size=batch_size
+    )
+    ext_keys = [
+        k for k in image_slices if "wrist" not in k.lower() and k in image_masks
+    ]
+    if not ext_keys:
+        zero = student_h.sum(dtype=torch.float32) * 0.0
+        return zero, {
+            "vl/geom_h_loss": zero.detach(),
+            "vl/geom_h_views": torch.zeros(
+                (), device=stu_dense.device, dtype=torch.float32
+            ),
+        }
+
+    p_tok = pool_grid * pool_grid
+    offdiag = ~torch.eye(p_tok, dtype=torch.bool, device=stu_dense.device)
+    weighted_sum = student_h.sum(dtype=torch.float32) * 0.0
+    total_views = torch.zeros((), device=stu_dense.device, dtype=torch.float32)
+
+    for key in ext_keys:
+        valid_f = image_masks[key][:batch_size].to(
+            device=stu_dense.device, dtype=torch.float32
+        )
+        sl = image_slices[key]
+        hs = stu_dense[:, sl, :].float()
+        hb = base_dense[:, sl, :].float()
+        bsz, n_patches, dim = hs.shape
+        g_in = math.isqrt(n_patches)
+        if g_in * g_in != n_patches:
+            raise ValueError(
+                f"Expected square patch count for {key!r}, got {n_patches}"
+            )
+        hs_pool = (
+            F.adaptive_avg_pool2d(
+                hs.view(bsz, g_in, g_in, dim).permute(0, 3, 1, 2),
+                (pool_grid, pool_grid),
+            )
+            .flatten(2)
+            .transpose(1, 2)
+        )
+        hb_pool = (
+            F.adaptive_avg_pool2d(
+                hb.view(bsz, g_in, g_in, dim).permute(0, 3, 1, 2),
+                (pool_grid, pool_grid),
+            )
+            .flatten(2)
+            .transpose(1, 2)
+        )
+        hs_c = hs_pool - hs_pool.mean(dim=1, keepdim=True)
+        hb_c = hb_pool - hb_pool.mean(dim=1, keepdim=True)
+        hs_n = F.normalize(hs_c, p=2, dim=-1, eps=eps)
+        hb_n = F.normalize(hb_c, p=2, dim=-1, eps=eps)
+        gs = torch.bmm(hs_n, hs_n.transpose(1, 2))
+        gb = torch.bmm(hb_n, hb_n.transpose(1, 2))
+        per_sample_mse = (gs - gb).square()[:, offdiag].mean(dim=-1)
+        weighted_sum = weighted_sum + (per_sample_mse * valid_f).sum()
+        total_views = total_views + valid_f.sum()
+
+    loss = weighted_sum / total_views.clamp_min(1.0)
+    return loss, {
+        "vl/geom_h_loss": loss.detach(),
+        "vl/geom_h_views": total_views.detach(),
+    }

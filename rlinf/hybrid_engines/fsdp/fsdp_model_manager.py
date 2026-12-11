@@ -520,6 +520,9 @@ class FSDPModelManager:
             num_warmup_steps_ratio = optim_config.get("lr_warmup_steps_ratio", 0.0)
             num_warmup_steps = int(num_warmup_steps_ratio * total_steps)
 
+        raw_vlm_start = optim_config.get("vlm_lr_consolidate_start_step", 0)
+        raw_vlm_end = optim_config.get("vlm_lr_consolidate_end_step", 0)
+        raw_vlm_min = optim_config.get("vlm_lr_consolidate_min_mult", 1.0)
         return get_lr_scheduler(
             lr_scheduler=lr_scheduler,
             optimizer=optimizer,
@@ -532,6 +535,15 @@ class FSDPModelManager:
             resume_lr_multiplier=optim_config.get("resume_lr_multiplier", 1.0),
             resume_lr_ramp_steps=optim_config.get("resume_lr_ramp_steps", 0),
             resume_lr_ramp_start_step=optim_config.get("resume_lr_ramp_start_step", 0),
+            vlm_lr_consolidate_start_step=(
+                0 if raw_vlm_start is None else int(raw_vlm_start)
+            ),
+            vlm_lr_consolidate_end_step=(
+                0 if raw_vlm_end is None else int(raw_vlm_end)
+            ),
+            vlm_lr_consolidate_min_mult=(
+                1.0 if raw_vlm_min is None else float(raw_vlm_min)
+            ),
         )
 
     def build_optimizer(
@@ -579,25 +591,67 @@ class FSDPModelManager:
                         actor_params_names.append(name)
 
         lr_multipliers = getattr(model, "lr_multipliers", None)
+        raw_vlm_min_mult = self._cfg.optim.get("vlm_lr_consolidate_min_mult", 1.0)
+        vlm_consolidate_min_mult = (
+            1.0 if raw_vlm_min_mult is None else float(raw_vlm_min_mult)
+        )
+        split_vlm_groups = vlm_consolidate_min_mult < 1.0
+        vlm_lr_patterns = getattr(model, "vlm_lr_patterns", None)
+        if split_vlm_groups:
+            if not self._cfg.fsdp_config.get("use_orig_params", False):
+                raise ValueError(
+                    "vlm_lr_consolidate_min_mult < 1.0 requires fsdp_config.use_orig_params=True "
+                    "so VLM and Action Expert parameters do not share a FlatParameter."
+                )
+            if not vlm_lr_patterns:
+                raise ValueError(
+                    "vlm_lr_consolidate_min_mult < 1.0 requires model.vlm_lr_patterns."
+                )
 
         param_groups = []
-        if lr_multipliers:
+        if lr_multipliers or split_vlm_groups:
             base_lr = self._cfg.optim.lr
-            grouped: dict[float, list] = {}
+            grouped: dict[tuple[str, float], list] = {}
             for name, param in zip(actor_params_names, params_actor):
                 clean_name = name.replace("_fsdp_wrapped_module.", "")
                 mult = 1.0
-                for pattern, value in lr_multipliers.items():
-                    if pattern in clean_name:
-                        mult = float(value)
-                        break
-                grouped.setdefault(base_lr * mult, []).append(param)
-            for lr_value, params in sorted(grouped.items(), reverse=True):
-                param_groups.append({"params": params, "lr": lr_value, "betas": betas})
+                if lr_multipliers:
+                    for pattern, value in lr_multipliers.items():
+                        if pattern in clean_name:
+                            mult = float(value)
+                            break
+                tag = "default"
+                if split_vlm_groups and any(p in clean_name for p in vlm_lr_patterns):
+                    tag = "vlm"
+                grouped.setdefault((tag, base_lr * mult), []).append(param)
+            if split_vlm_groups:
+                present_tags = {tag for tag, _ in grouped}
+                if "vlm" not in present_tags or "default" not in present_tags:
+                    raise ValueError(
+                        "vlm_lr_consolidate requires both 'vlm' and 'default' trainable "
+                        f"param groups, got tags={sorted(present_tags)}"
+                    )
+            for (tag, lr_value), params in sorted(
+                grouped.items(),
+                key=lambda item: (item[0][0] != "default", -item[0][1]),
+            ):
+                group_dict: dict[str, object] = {
+                    "params": params,
+                    "lr": lr_value,
+                    "betas": betas,
+                }
+                if split_vlm_groups:
+                    group_dict["lr_schedule_tag"] = tag
+                param_groups.append(group_dict)
+            summary = [
+                f"{tag}@lr={lr_val:g}({len(ps)} tensors, {sum(p.numel() for p in ps) / 1e6:.1f}M)"
+                for (tag, lr_val), ps in sorted(
+                    grouped.items(),
+                    key=lambda item: (item[0][0] != "default", -item[0][1]),
+                )
+            ]
             self._logger.info(
-                f"[FSDP] Applied lr_multipliers={dict(lr_multipliers)} -> "
-                f"{len(param_groups)} actor param group(s): "
-                f"{sorted(grouped.keys())}"
+                f"[FSDP] Built {len(param_groups)} actor param group(s): {', '.join(summary)}"
             )
         elif len(params_actor) > 0:
             param_groups.append(

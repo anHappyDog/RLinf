@@ -115,7 +115,9 @@ def create_device_mesh(world_size: int, fsdp_config=None) -> DeviceMesh:
         # Explicit groups retain the collective timeout on both mesh dimensions.
         groups = []
         for dim in range(2):
-            for ranks in rank_mesh.movedim(dim, -1).reshape(-1, mesh_shape[dim]).tolist():
+            for ranks in (
+                rank_mesh.movedim(dim, -1).reshape(-1, mesh_shape[dim]).tolist()
+            ):
                 group = torch.distributed.new_group(ranks=ranks, timeout=timeout)
                 if rank in ranks:
                     groups.append(group)
@@ -680,6 +682,9 @@ class _OpenPiCosineLR(LambdaLR):
         "resume_lr_multiplier",
         "resume_lr_ramp_steps",
         "resume_lr_ramp_start_step",
+        "vlm_lr_consolidate_start_step",
+        "vlm_lr_consolidate_end_step",
+        "vlm_lr_consolidate_min_mult",
     )
 
     def __init__(
@@ -692,6 +697,9 @@ class _OpenPiCosineLR(LambdaLR):
         resume_lr_multiplier: float,
         resume_lr_ramp_steps: int,
         resume_lr_ramp_start_step: int,
+        vlm_lr_consolidate_start_step: int = 0,
+        vlm_lr_consolidate_end_step: int = 0,
+        vlm_lr_consolidate_min_mult: float = 1.0,
     ) -> None:
         if resume_lr_multiplier <= 0 or resume_lr_ramp_steps < 0:
             raise ValueError(
@@ -699,13 +707,62 @@ class _OpenPiCosineLR(LambdaLR):
             )
         if resume_lr_ramp_start_step < 0:
             raise ValueError("Expected a nonnegative LR ramp start step")
+        if not (0.0 < vlm_lr_consolidate_min_mult <= 1.0):
+            raise ValueError(
+                "Expected vlm_lr_consolidate_min_mult in (0, 1], "
+                f"got {vlm_lr_consolidate_min_mult}"
+            )
+        if vlm_lr_consolidate_min_mult < 1.0:
+            if (
+                vlm_lr_consolidate_start_step < 0
+                or vlm_lr_consolidate_end_step <= vlm_lr_consolidate_start_step
+            ):
+                raise ValueError(
+                    "Expected 0 <= vlm_lr_consolidate_start_step < "
+                    f"vlm_lr_consolidate_end_step, got [{vlm_lr_consolidate_start_step}, "
+                    f"{vlm_lr_consolidate_end_step}]"
+                )
+            if not any(
+                group.get("lr_schedule_tag") == "vlm"
+                for group in optimizer.param_groups
+            ):
+                raise ValueError(
+                    "vlm_lr_consolidate_min_mult < 1.0 requires at least one optimizer "
+                    "param group tagged with lr_schedule_tag='vlm'"
+                )
         self.num_warmup_steps = num_warmup_steps
         self.num_training_steps = num_training_steps
         self.min_mult = min_mult
         self.resume_lr_multiplier = resume_lr_multiplier
         self.resume_lr_ramp_steps = resume_lr_ramp_steps
         self.resume_lr_ramp_start_step = resume_lr_ramp_start_step
-        super().__init__(optimizer, lambda step: self._multiplier(step), last_epoch)
+        self.vlm_lr_consolidate_start_step = vlm_lr_consolidate_start_step
+        self.vlm_lr_consolidate_end_step = vlm_lr_consolidate_end_step
+        self.vlm_lr_consolidate_min_mult = vlm_lr_consolidate_min_mult
+        if vlm_lr_consolidate_min_mult < 1.0:
+            lambdas = [
+                (
+                    self._vlm_multiplier
+                    if group.get("lr_schedule_tag") == "vlm"
+                    else self._multiplier
+                )
+                for group in optimizer.param_groups
+            ]
+        else:
+            lambdas = self._multiplier
+        super().__init__(optimizer, lambdas, last_epoch)
+
+    def _vlm_multiplier(self, step: int) -> float:
+        return self._multiplier(step) * self._vlm_consolidate_mult(step)
+
+    def _vlm_consolidate_mult(self, step: int) -> float:
+        if self.vlm_lr_consolidate_min_mult >= 1.0:
+            return 1.0
+        span = max(
+            1, self.vlm_lr_consolidate_end_step - self.vlm_lr_consolidate_start_step
+        )
+        u = min(1.0, max(0.0, (step - self.vlm_lr_consolidate_start_step) / span))
+        return float(self.vlm_lr_consolidate_min_mult**u)
 
     def _multiplier(self, step: int) -> float:
         if step < self.num_warmup_steps:
@@ -734,7 +791,7 @@ class _OpenPiCosineLR(LambdaLR):
         state = super().state_dict()
         schedule = {key: state.pop(key) for key in self._schedule_fields}
         # Tuples remain one DCP leaf, matching old LambdaLR's lr_lambdas key.
-        state["lr_lambdas"] = (schedule,)
+        state["lr_lambdas"] = (schedule,) + (None,) * max(0, len(self.lr_lambdas) - 1)
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -755,8 +812,18 @@ class _OpenPiCosineLR(LambdaLR):
         # Explicit configuration starts a new ramp; otherwise retain the saved ramp.
         if configured_ramp["resume_lr_multiplier"] != 1.0:
             self.__dict__.update(configured_ramp)
+        base_mult = self._multiplier(self.last_epoch)
+        vlm_mult = self._vlm_consolidate_mult(self.last_epoch)
         self._last_lr = [
-            base_lr * self._multiplier(self.last_epoch) for base_lr in self.base_lrs
+            base_lr
+            * (
+                base_mult * vlm_mult
+                if group.get("lr_schedule_tag") == "vlm"
+                else base_mult
+            )
+            for base_lr, group in zip(
+                self.base_lrs, self.optimizer.param_groups, strict=True
+            )
         ]
         for group, lr in zip(self.optimizer.param_groups, self._last_lr, strict=True):
             group["lr"] = lr
@@ -774,12 +841,19 @@ def get_lr_scheduler(
     resume_lr_multiplier: float = 1.0,
     resume_lr_ramp_steps: int = 0,
     resume_lr_ramp_start_step: int = 0,
+    vlm_lr_consolidate_start_step: int = 0,
+    vlm_lr_consolidate_end_step: int = 0,
+    vlm_lr_consolidate_min_mult: float = 1.0,
 ):
-    if resume_lr_multiplier != 1.0 and lr_scheduler not in (
+    if (
+        resume_lr_multiplier != 1.0 or vlm_lr_consolidate_min_mult != 1.0
+    ) and lr_scheduler not in (
         "openpi_cosine",
         "ref_warmup_cosine",
     ):
-        raise ValueError("Resume LR multipliers require the OpenPI cosine scheduler")
+        raise ValueError(
+            "Resume/VLM-consolidation LR multipliers require the OpenPI cosine scheduler"
+        )
     # only one of min_lr and min_lr_rate should be set. If min_lr_rate is set, min_lr will be ignored.
     if min_lr_rate is not None:
         min_lr = None
@@ -832,6 +906,9 @@ def get_lr_scheduler(
             resume_lr_multiplier,
             resume_lr_ramp_steps,
             resume_lr_ramp_start_step,
+            vlm_lr_consolidate_start_step=vlm_lr_consolidate_start_step,
+            vlm_lr_consolidate_end_step=vlm_lr_consolidate_end_step,
+            vlm_lr_consolidate_min_mult=vlm_lr_consolidate_min_mult,
         )
     elif lr_scheduler == "fastwam_cosine":
         # FastWAM's official trainer uses a LinearLR warmup followed by a

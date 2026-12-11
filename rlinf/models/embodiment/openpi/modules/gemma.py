@@ -356,6 +356,7 @@ class Attention(nn.Module):
         packed_prefix_metadata: PackedPrefixAttentionMetadata | None = None,
         return_prefix_attn_len: int | None = None,
         return_prefix_kv: bool = False,
+        return_kv_cache: bool = True,
         rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
         | None = None,
         motor_lora: MotorLayerLoRA | None = None,
@@ -462,6 +463,8 @@ class Attention(nn.Module):
 
             if return_prefix_kv:
                 return [out_p, None], None, (k_p, v_p)
+            if not return_kv_cache:
+                return [out_p, None], None
 
             batch_size = packed_prefix_metadata.batch_size
             prefix_len = packed_prefix_metadata.prefix_length
@@ -742,6 +745,7 @@ class Block(nn.Module):
         rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
         | None = None,
         use_motor_lora: bool = False,
+        return_kv_cache: bool = True,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -816,6 +820,7 @@ class Block(nn.Module):
                 kv_cache,
                 flash_attention_metadata=flash_attention_metadata,
                 packed_prefix_metadata=packed_prefix_metadata,
+                return_kv_cache=return_kv_cache,
                 rope_cos_sin=rope_cos_sin,
                 motor_lora=active_motor_lora,
             )
@@ -939,13 +944,24 @@ class Module(nn.Module):
         return_prefix_attn_layers: set[int] | None = None,
         return_prefix_attn_only: bool = False,
         return_prefix_kv_layers: set[int] | None = None,
+        return_prefix_hidden_layer: int | None = None,
+        stop_after_layer: int | None = None,
         use_motor_lora: bool = False,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
         | tuple[
             list[torch.Tensor | None],
             tuple[torch.Tensor, torch.Tensor],
-            dict[int, torch.Tensor] | dict[int, tuple[torch.Tensor, torch.Tensor]],
+            dict[int, torch.Tensor]
+            | dict[int, tuple[torch.Tensor, torch.Tensor]]
+            | torch.Tensor
+            | None,
+        ]
+        | tuple[
+            list[torch.Tensor | None],
+            tuple[torch.Tensor, torch.Tensor],
+            dict[int, tuple[torch.Tensor, torch.Tensor]],
+            torch.Tensor | None,
         ]
     ):
         """Full transformer forward pass.
@@ -973,12 +989,36 @@ class Module(nn.Module):
         """
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
-        if (
-            return_prefix_attn_layers is not None
-            and return_prefix_kv_layers is not None
+        if return_prefix_attn_layers is not None and (
+            return_prefix_kv_layers is not None
+            or return_prefix_hidden_layer is not None
         ):
             raise ValueError(
-                "return_prefix_attn_layers and return_prefix_kv_layers are mutually exclusive"
+                "return_prefix_attn_layers is mutually exclusive with "
+                "return_prefix_kv_layers and return_prefix_hidden_layer"
+            )
+        if return_prefix_hidden_layer is not None and not (
+            0 <= return_prefix_hidden_layer < len(self.layers)
+        ):
+            raise ValueError(
+                f"Expected 0 <= return_prefix_hidden_layer < {len(self.layers)}, "
+                f"got {return_prefix_hidden_layer}"
+            )
+        if stop_after_layer is not None and not (
+            0 <= stop_after_layer < len(self.layers)
+        ):
+            raise ValueError(
+                f"Expected 0 <= stop_after_layer < {len(self.layers)}, "
+                f"got {stop_after_layer}"
+            )
+        if (
+            return_prefix_hidden_layer is not None
+            and stop_after_layer is not None
+            and return_prefix_hidden_layer > stop_after_layer
+        ):
+            raise ValueError(
+                f"return_prefix_hidden_layer={return_prefix_hidden_layer} exceeds "
+                f"stop_after_layer={stop_after_layer}"
             )
 
         if (
@@ -1051,11 +1091,14 @@ class Module(nn.Module):
         prefix_kv_maps: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = (
             {} if return_prefix_kv_layers is not None else None
         )
+        prefix_hidden: torch.Tensor | None = None
         max_layer_idx = (
             max(return_prefix_attn_layers)
             if (return_prefix_attn_only and return_prefix_attn_layers)
             else len(self.layers) - 1
         )
+        if stop_after_layer is not None:
+            max_layer_idx = min(max_layer_idx, int(stop_after_layer))
 
         # Precompute RoPE (cos, sin) once per forward instead of recomputing per layer.
         rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...] | None = None
@@ -1084,7 +1127,11 @@ class Module(nn.Module):
             if i > max_layer_idx:
                 break
             layer_kv = layer_kv_caches[i] if i < len(layer_kv_caches) else None
-            skip_prefix_ffn = not return_prefix and i == len(self.layers) - 1
+            skip_prefix_ffn = (
+                not return_prefix
+                and i == len(self.layers) - 1
+                and return_prefix_hidden_layer != i
+            )
             layer_prefix_grad = prefix_requires_grad or i != len(self.layers) - 1
             want_attn = (
                 return_prefix_attn_layers is not None and i in return_prefix_attn_layers
@@ -1127,7 +1174,12 @@ class Module(nn.Module):
                     use_motor_lora,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
-            elif attn_prefix_len is not None or skip_all_ffn or want_kv:
+            elif (
+                attn_prefix_len is not None
+                or skip_all_ffn
+                or want_kv
+                or stop_after_layer is not None
+            ):
                 layer_out = layer(
                     xs,
                     layer_kv,
@@ -1143,6 +1195,7 @@ class Module(nn.Module):
                     want_kv,
                     rope_cos_sin,
                     use_motor_lora,
+                    stop_after_layer is None,
                 )
             else:
                 layer_out = layer(
@@ -1171,6 +1224,11 @@ class Module(nn.Module):
                 prefix_kv_maps[i] = prefix_kv
             else:
                 xs, new_kv = layer_out
+            if (
+                return_prefix_hidden_layer is not None
+                and i == return_prefix_hidden_layer
+            ):
+                prefix_hidden = xs[0]
             new_layer_kv_caches.append(new_kv)
 
         # Return the list of per-layer KV caches
@@ -1179,10 +1237,20 @@ class Module(nn.Module):
         if return_prefix_attn_only and prefix_attn_maps is not None:
             return [None] * len(self.configs), kv_cache, prefix_attn_maps
 
+        if stop_after_layer is not None:
+            empty_out: list[torch.Tensor | None] = [None] * len(self.configs)
+            if prefix_kv_maps is not None and return_prefix_hidden_layer is not None:
+                return empty_out, kv_cache, prefix_kv_maps, prefix_hidden
+            if prefix_kv_maps is not None:
+                return empty_out, kv_cache, prefix_kv_maps
+            if return_prefix_hidden_layer is not None:
+                return empty_out, kv_cache, prefix_hidden
+            return empty_out, kv_cache
+
         # Final norm
         outputs = []
         for i in range(len(self.configs)):
-            if xs[i] is not None:
+            if xs[i] is not None and i < len(self.final_norms):
                 with torch.set_grad_enabled(
                     torch.is_grad_enabled() and (i != 0 or prefix_requires_grad)
                 ):
@@ -1193,8 +1261,12 @@ class Module(nn.Module):
 
         if prefix_attn_maps is not None:
             return outputs, kv_cache, prefix_attn_maps
+        if prefix_kv_maps is not None and return_prefix_hidden_layer is not None:
+            return outputs, kv_cache, prefix_kv_maps, prefix_hidden
         if prefix_kv_maps is not None:
             return outputs, kv_cache, prefix_kv_maps
+        if return_prefix_hidden_layer is not None:
+            return outputs, kv_cache, prefix_hidden
         return outputs, kv_cache
 
 

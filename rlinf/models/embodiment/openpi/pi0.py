@@ -62,6 +62,7 @@ from rlinf.models.embodiment.openpi.semantic_motor import (
 from rlinf.models.embodiment.openpi.vl_consistency import (
     VLConsistencyConfig,
     apply_appearance_aug,
+    compute_external_gram_geometry_loss,
     compute_prefix_base_direction_loss,
     compute_prefix_v_consistency_loss,
     compute_time_weighted_velocity_consistency_loss,
@@ -1849,6 +1850,43 @@ class Pi0(model.BaseModel):
         else:
             assert safetensors_path is not None
             load_base_safetensors(teacher, safetensors_path)
+        cfg = self.vl_consistency_cfg
+        if cfg.geom_anchor_enabled and not cfg.base_anchor_enabled:
+            keep_layers = cfg.geom_anchor_layer + 1
+            if not (1 <= keep_layers <= len(teacher.llm.layers)):
+                raise ValueError(
+                    f"Expected 0 <= geom_anchor_layer < {len(teacher.llm.layers)}, "
+                    f"got {cfg.geom_anchor_layer}"
+                )
+            teacher.llm.layers = nn.ModuleList(list(teacher.llm.layers[:keep_layers]))
+            teacher.llm.final_norms = nn.ModuleList()
+            for attr in (
+                "action_in_proj",
+                "action_out_proj",
+                "state_proj",
+                "action_time_mlp_in",
+                "action_time_mlp_out",
+                "time_mlp_in",
+                "time_mlp_out",
+            ):
+                if hasattr(teacher, attr):
+                    setattr(teacher, attr, None)
+        # Frozen VL teacher only runs prefix expert-0; drop dead expert-1 weights (~777 MB).
+        for blk in teacher.llm.layers:
+            if len(blk.pre_attention_norms) > 1:
+                blk.pre_attention_norms[1] = None
+            if len(blk.pre_ffw_norms) > 1:
+                blk.pre_ffw_norms[1] = None
+            if len(blk.mlps) > 1:
+                blk.mlps[1] = None
+            for proj_list in (
+                blk.attn.q_proj,
+                blk.attn.k_proj,
+                blk.attn.v_proj,
+                blk.attn.o_proj,
+            ):
+                if len(proj_list) > 1:
+                    proj_list[1] = None
         teacher.requires_grad_(False)
         teacher.eval()
         teacher.to(device=device)
@@ -1944,9 +1982,11 @@ class Pi0(model.BaseModel):
         (safe under ``gradient_checkpointing=True`` and halves FSDP collectives).
         """
         cfg = self.vl_consistency_cfg
-        if self._is_prefix_frozen() and cfg.needs_prefix_kv:
+        if self._is_prefix_frozen() and (
+            cfg.needs_prefix_kv or cfg.geom_anchor_enabled
+        ):
             raise ValueError(
-                "VL consistency prefix KV alignment requires an unfrozen VLM prefix"
+                "VL consistency prefix KV/geometry alignment requires an unfrozen VLM prefix"
             )
 
         batch_size = actions.shape[0]
@@ -1983,6 +2023,12 @@ class Pi0(model.BaseModel):
         kv_layers = (
             cfg.target_layers(len(self.llm.layers)) if cfg.needs_prefix_kv else None
         )
+        geom_layer = cfg.geom_anchor_layer if cfg.geom_anchor_enabled else None
+        if geom_layer is not None and not (0 <= geom_layer < len(self.llm.layers)):
+            raise ValueError(
+                f"Expected 0 <= geom_anchor_layer < {len(self.llm.layers)}, "
+                f"got {geom_layer}"
+            )
 
         aug_active: torch.Tensor | None = None
         aug_indices: torch.Tensor | None = None
@@ -2065,6 +2111,7 @@ class Pi0(model.BaseModel):
                 adarms_cond=[None, fwd_adarms],
                 return_prefix=False,
                 return_prefix_kv_layers=kv_layers,
+                return_prefix_hidden_layer=geom_layer,
             )
         else:
             attn = self.prepare_attention(
@@ -2080,10 +2127,17 @@ class Pi0(model.BaseModel):
                 adarms_cond=[None, fwd_adarms],
                 return_prefix=False,
                 return_prefix_kv_layers=kv_layers,
+                return_prefix_hidden_layer=geom_layer,
             )
 
-        if kv_layers is not None:
+        student_geom_h: torch.Tensor | None = None
+        if kv_layers is not None and geom_layer is not None:
+            (_, suffix_out_all), _, all_kv_map, student_geom_h = llm_out
+        elif kv_layers is not None:
             (_, suffix_out_all), _, all_kv_map = llm_out
+        elif geom_layer is not None:
+            (_, suffix_out_all), _, student_geom_h = llm_out
+            all_kv_map = None
         else:
             (_, suffix_out_all), _ = llm_out
             all_kv_map = None
@@ -2154,42 +2208,83 @@ class Pi0(model.BaseModel):
         }
         kv_mask = None if packed_meta is not None else prefix_mask_clean
 
-        if cfg.base_anchor_enabled:
-            assert clean_kv_map is not None and kv_layers is not None
+        if cfg.base_anchor_enabled or cfg.geom_anchor_enabled:
             teacher = self._get_vl_teacher(device)
+            t_kv_layers = kv_layers if cfg.base_anchor_enabled else None
+            t_stop_layer = (
+                geom_layer
+                if (cfg.geom_anchor_enabled and not cfg.base_anchor_enabled)
+                else None
+            )
             with torch.no_grad():
                 t_prefix, t_mask, _ = teacher.embed_prefix_with_layout(clean_obs)
+                t_packed_meta = None
                 if packed_meta is not None:
-                    t_packed, t_packed_meta = teacher._maybe_prepare_packed_prefix(
-                        t_prefix, t_mask
-                    )
+                    if n_aug == 0:
+                        t_packed = t_prefix.reshape(-1, t_prefix.shape[-1])[
+                            packed_meta.flat_valid_indices
+                        ].unsqueeze(0)
+                        t_packed_meta = packed_meta
+                    else:
+                        t_packed, t_packed_meta = teacher._maybe_prepare_packed_prefix(
+                            t_prefix, t_mask
+                        )
                     assert t_packed is not None and t_packed_meta is not None
-                    _, _, base_kv_map = teacher.llm(
+                    t_out = teacher.llm(
                         [t_packed, None],
                         packed_prefix_metadata=t_packed_meta,
                         return_prefix=False,
-                        return_prefix_kv_layers=kv_layers,
+                        return_prefix_kv_layers=t_kv_layers,
+                        return_prefix_hidden_layer=geom_layer,
+                        stop_after_layer=t_stop_layer,
                     )
                 else:
                     t_attn = teacher.prepare_attention(t_mask)
-                    _, _, base_kv_map = teacher.llm(
+                    t_out = teacher.llm(
                         [t_prefix, None],
                         positions=t_attn.positions,
                         mask=t_attn.mask,
                         flash_attention_metadata=t_attn.flash_attention_metadata,
                         return_prefix=False,
-                        return_prefix_kv_layers=kv_layers,
+                        return_prefix_kv_layers=t_kv_layers,
+                        return_prefix_hidden_layer=geom_layer,
+                        stop_after_layer=t_stop_layer,
                     )
-            base_loss, base_metrics = compute_prefix_base_direction_loss(
-                clean_kv_map,
-                base_kv_map,
-                kv_layers,
-                v_weight=cfg.base_v_anchor_weight,
-                k_weight=cfg.base_k_anchor_weight,
-                prefix_mask=kv_mask,
-            )
-            total_loss = total_loss + base_loss
-            vl_metrics.update(base_metrics)
+            base_kv_map = None
+            base_geom_h: torch.Tensor | None = None
+            if t_kv_layers is not None and geom_layer is not None:
+                _, _, base_kv_map, base_geom_h = t_out
+            elif t_kv_layers is not None:
+                _, _, base_kv_map = t_out
+            elif geom_layer is not None:
+                _, _, base_geom_h = t_out
+            if cfg.base_anchor_enabled:
+                assert clean_kv_map is not None and kv_layers is not None
+                assert base_kv_map is not None
+                base_loss, base_metrics = compute_prefix_base_direction_loss(
+                    clean_kv_map,
+                    base_kv_map,
+                    kv_layers,
+                    v_weight=cfg.base_v_anchor_weight,
+                    k_weight=cfg.base_k_anchor_weight,
+                    prefix_mask=kv_mask,
+                )
+                total_loss = total_loss + base_loss
+                vl_metrics.update(base_metrics)
+            if cfg.geom_anchor_enabled:
+                assert student_geom_h is not None and base_geom_h is not None
+                geom_loss, geom_metrics = compute_external_gram_geometry_loss(
+                    student_geom_h,
+                    base_geom_h,
+                    prefix_layout.image_slices,
+                    clean_obs.image_masks,
+                    batch_size=batch_size,
+                    student_packed_meta=packed_meta,
+                    base_packed_meta=t_packed_meta,
+                    pool_grid=cfg.geom_anchor_pool_grid,
+                )
+                total_loss = total_loss + float(cfg.geom_anchor_weight) * geom_loss
+                vl_metrics.update(geom_metrics)
 
         if cfg.aug_enabled:
             if aug_active is not None:

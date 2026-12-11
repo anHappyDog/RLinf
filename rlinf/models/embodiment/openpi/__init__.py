@@ -493,6 +493,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     if lr_multipliers:
         model.lr_multipliers = lr_multipliers
+    model.vlm_lr_patterns = ("img.head", "img.") + _PALIGEMMA_VLM_LR_PATTERNS
 
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path

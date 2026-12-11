@@ -207,13 +207,15 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             grad_norm_value = (
                 float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm
             )
-            append_to_dict(
-                metrics,
-                {
-                    "learning_rate": lr_value,
-                    "grad_norm": grad_norm_value,
-                },
-            )
+            lr_metrics: dict[str, float] = {
+                "learning_rate": lr_value,
+                "grad_norm": grad_norm_value,
+            }
+            if len(self.optimizer.param_groups) > 1:
+                for g_idx, group in enumerate(self.optimizer.param_groups):
+                    tag = group.get("lr_schedule_tag", "default")
+                    lr_metrics[f"lr/group_{g_idx}_{tag}"] = float(group["lr"])
+            append_to_dict(metrics, lr_metrics)
 
             if self.global_step > 0 and self.global_step % 1000 == 0:
                 clear_memory()
