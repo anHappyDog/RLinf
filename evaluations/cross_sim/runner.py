@@ -42,6 +42,7 @@ from evaluations.cross_sim.maniskill_env import (
     run_maniskill_tracking_gate,
     settle_maniskill_env,
 )
+from evaluations.cross_sim.vec_eval import run_vectorized_eval
 from evaluations.vla_sim.policy import VlaSimPolicy, prepare_qtarget_obs_dict
 from evaluations.vla_sim.rollout import EE_LOCAL_REPRESENTATION
 
@@ -387,6 +388,8 @@ def run_eval(
     camera_view: CameraView = "native",
     eval_seed: int = 0,
     max_videos: int = 10,
+    num_envs: int | None = None,
+    pipeline_waves: int = 1,
     limit: int | None = None,
 ) -> Path:
     """Evaluate one checkpoint on a frozen ManiSkill3 or LIBERO panel."""
@@ -394,6 +397,11 @@ def run_eval(
     panel = json.loads(panel_path.read_text(encoding="utf-8"))
     panel_sha = verify_panel_digest(panel, expected_env=env_name)
     cases = _slice_cases(panel["cases"], limit)
+    eff_num_envs = (
+        num_envs if num_envs is not None else (16 if env_name == "maniskill3" else 20)
+    )
+    if eff_num_envs <= 0:
+        raise ValueError(f"Expected positive --num-envs, got {eff_num_envs}")
 
     t0 = time.monotonic()
     policy = VlaSimPolicy(
@@ -403,56 +411,86 @@ def run_eval(
         precision="bf16",
     )
     _assert_policy_contract(policy)
-    records: list[dict[str, Any]] = []
-    vid_ok = 0
-    vid_fail = 0
     eff_cam = camera_view if env_name == "maniskill3" else "native"
     run_tag = f"{label}_{env_name}_{eff_cam}_{state_mode}"
     vid_dir = out_dir / "videos" / run_tag
     vid_fps = 7.5 if env_name == "maniskill3" else 10.0
+    vid_ok = 0
+    vid_fail = 0
+    ok_counter = 0
 
-    for idx, c in enumerate(cases):
-        want_vid = (vid_ok < max_videos // 2) or (
-            vid_fail < max_videos - max_videos // 2
-        )
-        if env_name == "maniskill3":
-            m, meta, frames = run_maniskill_episode(
-                c,
-                policy=policy,
-                state_mode=state_mode,
-                camera_view=camera_view,
-                eval_seed=eval_seed,
-                capture_frames=want_vid,
-            )
-        else:
-            m, meta, frames = run_libero_episode(
-                c,
-                policy=policy,
-                state_mode=state_mode,
-                eval_seed=eval_seed,
-                capture_frames=want_vid,
-            )
-        records.append({"meta": meta, "metrics": dataclasses.asdict(m)})
-        try:
-            if m.strict_success and vid_ok < max_videos // 2:
-                _save_video(frames, vid_dir / f"ok_{c['case_id']}.mp4", fps=vid_fps)
-                vid_ok += 1
-            elif (not m.strict_success) and vid_fail < (max_videos - max_videos // 2):
-                _save_video(
-                    frames,
-                    vid_dir / f"fail_{m.failure_bucket}_{c['case_id']}.mp4",
-                    fps=vid_fps,
-                )
-                vid_fail += 1
-        except Exception as exc:
-            print(f"[warn] video save failed for {c['case_id']}: {exc}", flush=True)
-        if (idx + 1) % 10 == 0 or (idx + 1) == len(cases):
-            ok_so_far = sum(1 for r in records if r["metrics"]["strict_success"])
+    def _on_case_done(
+        rec: dict[str, Any], frames: list[np.ndarray], done_cnt: int, total_cnt: int
+    ) -> None:
+        nonlocal vid_ok, vid_fail, ok_counter
+        m = rec["metrics"]
+        cid = rec["meta"]["case_id"]
+        if m["strict_success"]:
+            ok_counter += 1
+        if frames:
+            try:
+                if m["strict_success"] and vid_ok < max_videos // 2:
+                    _save_video(frames, vid_dir / f"ok_{cid}.mp4", fps=vid_fps)
+                    vid_ok += 1
+                elif (not m["strict_success"]) and vid_fail < (
+                    max_videos - max_videos // 2
+                ):
+                    _save_video(
+                        frames,
+                        vid_dir / f"fail_{m['failure_bucket']}_{cid}.mp4",
+                        fps=vid_fps,
+                    )
+                    vid_fail += 1
+            except Exception as exc:
+                print(f"[warn] video save failed for {cid}: {exc}", flush=True)
+        if done_cnt % 10 == 0 or done_cnt == total_cnt:
+            dt = time.monotonic() - t0
             print(
-                f"[{env_name}:{label}] {idx + 1}/{len(cases)} ok={ok_so_far} "
-                f"({100.0 * ok_so_far / (idx + 1):.1f}%)",
+                f"[{env_name}:{label}:{eff_cam}:{state_mode}] {done_cnt}/{total_cnt} "
+                f"ok={ok_counter} ({100.0 * ok_counter / done_cnt:.1f}%) "
+                f"elapsed={dt:.1f}s ({done_cnt / max(dt, 1e-3) * 60.0:.1f} ep/min)",
                 flush=True,
             )
+
+    if eff_num_envs == 1:
+        records: list[dict[str, Any]] = []
+        for idx, c in enumerate(cases):
+            want_vid = (vid_ok < max_videos // 2) or (
+                vid_fail < max_videos - max_videos // 2
+            )
+            if env_name == "maniskill3":
+                m, meta, frames = run_maniskill_episode(
+                    c,
+                    policy=policy,
+                    state_mode=state_mode,
+                    camera_view=camera_view,
+                    eval_seed=eval_seed,
+                    capture_frames=want_vid,
+                )
+            else:
+                m, meta, frames = run_libero_episode(
+                    c,
+                    policy=policy,
+                    state_mode=state_mode,
+                    eval_seed=eval_seed,
+                    capture_frames=want_vid,
+                )
+            rec = {"meta": meta, "metrics": dataclasses.asdict(m)}
+            records.append(rec)
+            _on_case_done(rec, frames, idx + 1, len(cases))
+    else:
+        records = run_vectorized_eval(
+            env_name=env_name,
+            cases=cases,
+            policy=policy,
+            state_mode=state_mode,
+            camera_view=camera_view,
+            eval_seed=eval_seed,
+            num_envs=eff_num_envs,
+            pipeline_waves=pipeline_waves,
+            max_videos=max_videos,
+            on_case_done=_on_case_done,
+        )
 
     summary = _summarize_results(records)
     out_json = out_dir / f"{run_tag}.json"
@@ -523,6 +561,8 @@ def main() -> int:
     )
     p_ev.add_argument("--eval-seed", type=int, default=0)
     p_ev.add_argument("--max-videos", type=int, default=10)
+    p_ev.add_argument("--num-envs", type=int, default=None)
+    p_ev.add_argument("--pipeline-waves", type=int, default=1)
     p_ev.add_argument("--limit", type=int, default=None)
 
     args = ap.parse_args()
@@ -574,6 +614,8 @@ def main() -> int:
             camera_view=args.camera_view,
             eval_seed=args.eval_seed,
             max_videos=args.max_videos,
+            num_envs=args.num_envs,
+            pipeline_waves=args.pipeline_waves,
             limit=args.limit,
         )
         return 0
