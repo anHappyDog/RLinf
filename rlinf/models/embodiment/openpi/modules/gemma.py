@@ -246,6 +246,36 @@ class Embedder(nn.Module):
         return F.linear(x, self.embedding.weight)
 
 
+def _apply_suffix_prefix_kv_mods(
+    k_p: torch.Tensor,
+    v_p: torch.Tensor,
+    *,
+    prefix_kv_grad_scale: torch.Tensor | None,
+    prefix_v_cads_gamma: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply VLM->AE flow-time gradient gate and/or CADS-V noise on suffix KV read."""
+    k_s = k_p
+    v_s = v_p
+    if prefix_kv_grad_scale is not None:
+        g = prefix_kv_grad_scale.to(device=k_s.device, dtype=k_s.dtype)
+        k_s = k_s.detach() + g * (k_s - k_s.detach())
+        v_s = v_s.detach() + g * (v_s - v_s.detach())
+    if prefix_v_cads_gamma is not None:
+        gamma = prefix_v_cads_gamma.to(device=v_s.device, dtype=torch.float32)
+        rms = (
+            v_s.detach()
+            .float()
+            .pow(2)
+            .mean(dim=-1, keepdim=True)
+            .sqrt()
+            .clamp_min(1e-6)
+        )
+        scale_sig = torch.sqrt((1.0 - gamma).clamp_min(0.0)).to(v_s.dtype)
+        scale_noi = (torch.sqrt(gamma.clamp_min(0.0)) * rms).to(v_s.dtype)
+        v_s = scale_sig * v_s + scale_noi * torch.randn_like(v_s)
+    return k_s, v_s
+
+
 class Attention(nn.Module):
     """Multi-expert Grouped Query Attention with RoPE and LoRA."""
 
@@ -360,6 +390,8 @@ class Attention(nn.Module):
         rope_cos_sin: tuple[tuple[torch.Tensor, torch.Tensor] | None, ...]
         | None = None,
         motor_lora: MotorLayerLoRA | None = None,
+        prefix_kv_grad_scale: torch.Tensor | None = None,
+        prefix_v_cads_gamma: torch.Tensor | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -443,6 +475,18 @@ class Attention(nn.Module):
             else:
                 q_s_scaled = k_s = v_s = None
 
+            k_p_s: torch.Tensor | None = None
+            v_p_s: torch.Tensor | None = None
+            if xs[1] is not None and (
+                prefix_kv_grad_scale is not None or prefix_v_cads_gamma is not None
+            ):
+                k_p_s, v_p_s = _apply_suffix_prefix_kv_mods(
+                    k_p,
+                    v_p,
+                    prefix_kv_grad_scale=prefix_kv_grad_scale,
+                    prefix_v_cads_gamma=prefix_v_cads_gamma,
+                )
+
             enc_p, enc_s = flash_attention_packed(
                 q_p_scaled,
                 k_p,
@@ -451,6 +495,8 @@ class Attention(nn.Module):
                 k_s,
                 v_s,
                 packed_prefix_metadata,
+                k_prefix_suffix=k_p_s,
+                v_prefix_suffix=v_p_s,
             )
             out_p = self.o_proj[0](enc_p.reshape(1, enc_p.shape[1], -1))
             if enc_s is not None:
@@ -535,7 +581,60 @@ class Attention(nn.Module):
         G = self.num_heads // K
         prefix_attn_probs: torch.Tensor | None = None
 
-        if return_prefix_attn_len is not None:
+        has_suffix_kv_mod = (
+            (prefix_kv_grad_scale is not None or prefix_v_cads_gamma is not None)
+            and len(xs) == 2
+            and xs[0] is not None
+            and xs[1] is not None
+            and kv_cache is None
+        )
+        if has_suffix_kv_mod:
+            if (
+                flash_attention_metadata is not None
+                or return_prefix_attn_len is not None
+            ):
+                raise ValueError(
+                    "Dense prefix_kv_grad_scale/prefix_v_cads_gamma requires eager/SDPA "
+                    "or packed_prefix_metadata"
+                )
+            assert attn_mask is not None
+            prefix_len = xs[0].shape[1]
+            k_p_s, v_p_s = _apply_suffix_prefix_kv_mods(
+                k[:, :prefix_len],
+                v[:, :prefix_len],
+                prefix_kv_grad_scale=prefix_kv_grad_scale,
+                prefix_v_cads_gamma=prefix_v_cads_gamma,
+            )
+            k_for_s = torch.cat([k_p_s, k[:, prefix_len:]], dim=1)
+            v_for_s = torch.cat([v_p_s, v[:, prefix_len:]], dim=1)
+            q_p_h = q[:, :prefix_len].transpose(1, 2).float() * (self.head_dim**-0.5)
+            k_p_h = (
+                k[:, :prefix_len].transpose(1, 2).repeat_interleave(G, dim=1).float()
+            )
+            v_p_h = v[:, :prefix_len].transpose(1, 2).repeat_interleave(G, dim=1)
+            mask_p = attn_mask[:, :, :prefix_len, :prefix_len].bool()
+            logits_p = torch.matmul(q_p_h, k_p_h.transpose(-1, -2)).masked_fill(
+                ~mask_p, -2.3819763e38
+            )
+            enc_p = (
+                torch.matmul(F.softmax(logits_p, dim=-1).to(dtype), v_p_h.to(dtype))
+                .transpose(1, 2)
+                .contiguous()
+            )
+            q_s_h = q[:, prefix_len:].transpose(1, 2).float() * (self.head_dim**-0.5)
+            k_s_h = k_for_s.transpose(1, 2).repeat_interleave(G, dim=1).float()
+            v_s_h = v_for_s.transpose(1, 2).repeat_interleave(G, dim=1)
+            mask_s = attn_mask[:, :, prefix_len:, :].bool()
+            logits_s = torch.matmul(q_s_h, k_s_h.transpose(-1, -2)).masked_fill(
+                ~mask_s, -2.3819763e38
+            )
+            enc_s = (
+                torch.matmul(F.softmax(logits_s, dim=-1).to(dtype), v_s_h.to(dtype))
+                .transpose(1, 2)
+                .contiguous()
+            )
+            encoded = torch.cat([enc_p, enc_s], dim=1)
+        elif return_prefix_attn_len is not None:
             if attn_mask is None:
                 raise ValueError(
                     "return_prefix_attn_len requires a dense attn_mask "
@@ -746,6 +845,8 @@ class Block(nn.Module):
         | None = None,
         use_motor_lora: bool = False,
         return_kv_cache: bool = True,
+        prefix_kv_grad_scale: torch.Tensor | None = None,
+        prefix_v_cads_gamma: torch.Tensor | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor] | None]
         | tuple[
@@ -811,6 +912,8 @@ class Block(nn.Module):
                 return_prefix_kv=True,
                 rope_cos_sin=rope_cos_sin,
                 motor_lora=active_motor_lora,
+                prefix_kv_grad_scale=prefix_kv_grad_scale,
+                prefix_v_cads_gamma=prefix_v_cads_gamma,
             )
         else:
             post_attn, kv_cache = self.attn(
@@ -823,6 +926,8 @@ class Block(nn.Module):
                 return_kv_cache=return_kv_cache,
                 rope_cos_sin=rope_cos_sin,
                 motor_lora=active_motor_lora,
+                prefix_kv_grad_scale=prefix_kv_grad_scale,
+                prefix_v_cads_gamma=prefix_v_cads_gamma,
             )
 
         if skip_all_ffn:
@@ -947,6 +1052,8 @@ class Module(nn.Module):
         return_prefix_hidden_layer: int | None = None,
         stop_after_layer: int | None = None,
         use_motor_lora: bool = False,
+        prefix_kv_grad_scale: torch.Tensor | None = None,
+        prefix_v_cads_gamma: torch.Tensor | None = None,
     ) -> (
         tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]
         | tuple[
@@ -1172,6 +1279,9 @@ class Module(nn.Module):
                     want_kv,
                     rope_cos_sin,
                     use_motor_lora,
+                    stop_after_layer is None,
+                    prefix_kv_grad_scale,
+                    prefix_v_cads_gamma,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             elif (
@@ -1179,6 +1289,8 @@ class Module(nn.Module):
                 or skip_all_ffn
                 or want_kv
                 or stop_after_layer is not None
+                or prefix_kv_grad_scale is not None
+                or prefix_v_cads_gamma is not None
             ):
                 layer_out = layer(
                     xs,
@@ -1196,6 +1308,8 @@ class Module(nn.Module):
                     rope_cos_sin,
                     use_motor_lora,
                     stop_after_layer is None,
+                    prefix_kv_grad_scale,
+                    prefix_v_cads_gamma,
                 )
             else:
                 layer_out = layer(

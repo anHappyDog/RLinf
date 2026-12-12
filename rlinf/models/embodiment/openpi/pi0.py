@@ -62,7 +62,10 @@ from rlinf.models.embodiment.openpi.semantic_motor import (
 from rlinf.models.embodiment.openpi.vl_consistency import (
     VLConsistencyConfig,
     apply_appearance_aug,
+    build_prefix_kv_grad_scale,
+    build_prefix_v_cads_gamma,
     compute_external_gram_geometry_loss,
+    compute_external_repa_loss,
     compute_prefix_base_direction_loss,
     compute_prefix_v_consistency_loss,
     compute_time_weighted_velocity_consistency_loss,
@@ -278,6 +281,15 @@ class Pi0(model.BaseModel):
             )
 
         self.action_out_proj = nn.Linear(action_expert_width, config.action_dim)
+
+        # Optional trainable linear projector for middle-layer REPA alignment (SFT-only).
+        if vl_consistency_cfg is not None and vl_consistency_cfg.repa_enabled:
+            self.repa_proj: nn.Linear | None = nn.Linear(
+                paligemma_config.width, paligemma_config.width, bias=False
+            )
+            nn.init.eye_(self.repa_proj.weight)
+        else:
+            self.repa_proj = None
 
         # Optional PointNet
         if config.pcd:
@@ -775,6 +787,7 @@ class Pi0(model.BaseModel):
         *,
         suffix_len: int = 0,
         suffix_prefix_mask: torch.Tensor | None = None,
+        allow_full_valid: bool = False,
     ) -> tuple[torch.Tensor | None, PackedPrefixAttentionMetadata | None]:
         """Pack valid prefix tokens for Pi0.5 FlashAttention when eligible."""
         if (
@@ -789,6 +802,7 @@ class Pi0(model.BaseModel):
             suffix_len,
             backend=self._config.attention_backend,
             suffix_prefix_mask=suffix_prefix_mask,
+            allow_full_valid=allow_full_valid,
         )
         if packed_meta is None:
             return None, None
@@ -1851,12 +1865,17 @@ class Pi0(model.BaseModel):
             assert safetensors_path is not None
             load_base_safetensors(teacher, safetensors_path)
         cfg = self.vl_consistency_cfg
-        if cfg.geom_anchor_enabled and not cfg.base_anchor_enabled:
-            keep_layers = cfg.geom_anchor_layer + 1
+        if (
+            cfg.geom_anchor_enabled or cfg.repa_enabled
+        ) and not cfg.base_anchor_enabled:
+            target_hidden_layer = (
+                cfg.geom_anchor_layer if cfg.geom_anchor_enabled else cfg.repa_layer
+            )
+            keep_layers = target_hidden_layer + 1
             if not (1 <= keep_layers <= len(teacher.llm.layers)):
                 raise ValueError(
-                    f"Expected 0 <= geom_anchor_layer < {len(teacher.llm.layers)}, "
-                    f"got {cfg.geom_anchor_layer}"
+                    f"Expected 0 <= target_hidden_layer < {len(teacher.llm.layers)}, "
+                    f"got {target_hidden_layer}"
                 )
             teacher.llm.layers = nn.ModuleList(list(teacher.llm.layers[:keep_layers]))
             teacher.llm.final_norms = nn.ModuleList()
@@ -1983,10 +2002,10 @@ class Pi0(model.BaseModel):
         """
         cfg = self.vl_consistency_cfg
         if self._is_prefix_frozen() and (
-            cfg.needs_prefix_kv or cfg.geom_anchor_enabled
+            cfg.needs_prefix_kv or cfg.geom_anchor_enabled or cfg.repa_enabled
         ):
             raise ValueError(
-                "VL consistency prefix KV/geometry alignment requires an unfrozen VLM prefix"
+                "VL consistency prefix KV/geometry/REPA alignment requires an unfrozen VLM prefix"
             )
 
         batch_size = actions.shape[0]
@@ -2023,10 +2042,14 @@ class Pi0(model.BaseModel):
         kv_layers = (
             cfg.target_layers(len(self.llm.layers)) if cfg.needs_prefix_kv else None
         )
-        geom_layer = cfg.geom_anchor_layer if cfg.geom_anchor_enabled else None
+        geom_layer = (
+            cfg.geom_anchor_layer
+            if cfg.geom_anchor_enabled
+            else (cfg.repa_layer if cfg.repa_enabled else None)
+        )
         if geom_layer is not None and not (0 <= geom_layer < len(self.llm.layers)):
             raise ValueError(
-                f"Expected 0 <= geom_anchor_layer < {len(self.llm.layers)}, "
+                f"Expected 0 <= hidden_align_layer < {len(self.llm.layers)}, "
                 f"got {geom_layer}"
             )
 
@@ -2067,10 +2090,14 @@ class Pi0(model.BaseModel):
                 fwd_adarms = torch.cat((adarms_cond, aug_adarms), dim=0)
             else:
                 fwd_adarms = None
+            fwd_time = torch.cat(
+                (time, time if aug_indices is None else time[aug_indices]), dim=0
+            )
         else:
             fwd_obs = clean_obs
             fwd_suffix = suffix_tokens
             fwd_adarms = adarms_cond
+            fwd_time = time
 
         prefix_tokens, prefix_mask_fwd, prefix_layout = self.embed_prefix_with_layout(
             fwd_obs
@@ -2098,12 +2125,37 @@ class Pi0(model.BaseModel):
         else:
             fwd_suffix_prefix_mask = suffix_prefix_mask
 
+        allow_full_valid_pack = bool(
+            train and (cfg.time_gate_enabled or cfg.cads_enabled)
+        )
         packed_prefix, packed_meta = self._maybe_prepare_packed_prefix(
             prefix_tokens,
             prefix_mask_fwd,
             suffix_len=fwd_suffix.shape[1],
             suffix_prefix_mask=fwd_suffix_prefix_mask,
+            allow_full_valid=allow_full_valid_pack,
         )
+        prefix_kv_grad_scale: torch.Tensor | None = None
+        time_gate_mean: torch.Tensor | None = None
+        if train and cfg.time_gate_enabled:
+            prefix_kv_grad_scale, time_gate_mean = build_prefix_kv_grad_scale(
+                fwd_time,
+                prefix_length=prefix_tokens.shape[1],
+                floor=cfg.vlm_time_gate_floor,
+                power=cfg.vlm_time_gate_power,
+                packed_meta=packed_meta,
+            )
+        prefix_v_cads_gamma: torch.Tensor | None = None
+        cads_gamma_mean: torch.Tensor | None = None
+        if train and cfg.cads_enabled:
+            prefix_v_cads_gamma, cads_gamma_mean = build_prefix_v_cads_gamma(
+                fwd_time,
+                prefix_layout.image_slices,
+                prefix_length=prefix_tokens.shape[1],
+                max_gamma=cfg.cads_v_max_gamma,
+                tau=cfg.cads_tau,
+                packed_meta=packed_meta,
+            )
         if packed_meta is not None:
             llm_out = self.llm(
                 [packed_prefix, fwd_suffix],
@@ -2112,12 +2164,18 @@ class Pi0(model.BaseModel):
                 return_prefix=False,
                 return_prefix_kv_layers=kv_layers,
                 return_prefix_hidden_layer=geom_layer,
+                prefix_kv_grad_scale=prefix_kv_grad_scale,
+                prefix_v_cads_gamma=prefix_v_cads_gamma,
             )
         else:
+            force_eager_mod = (
+                prefix_kv_grad_scale is not None or prefix_v_cads_gamma is not None
+            )
             attn = self.prepare_attention(
                 prefix_mask_fwd,
                 suffix_len=fwd_suffix.shape[1],
                 suffix_prefix_mask=fwd_suffix_prefix_mask,
+                force_eager=force_eager_mod,
             )
             llm_out = self.llm(
                 [prefix_tokens, fwd_suffix],
@@ -2128,6 +2186,8 @@ class Pi0(model.BaseModel):
                 return_prefix=False,
                 return_prefix_kv_layers=kv_layers,
                 return_prefix_hidden_layer=geom_layer,
+                prefix_kv_grad_scale=prefix_kv_grad_scale,
+                prefix_v_cads_gamma=prefix_v_cads_gamma,
             )
 
         student_geom_h: torch.Tensor | None = None
@@ -2206,14 +2266,21 @@ class Pi0(model.BaseModel):
         vl_metrics: dict[str, torch.Tensor] = {
             "vl/clean_fm_loss": total_loss.detach(),
         }
+        if time_gate_mean is not None:
+            vl_metrics["vl/time_gate_mean"] = time_gate_mean
+        if cads_gamma_mean is not None:
+            vl_metrics["vl/cads_gamma_mean"] = cads_gamma_mean
         kv_mask = None if packed_meta is not None else prefix_mask_clean
 
-        if cfg.base_anchor_enabled or cfg.geom_anchor_enabled:
+        if cfg.base_anchor_enabled or cfg.geom_anchor_enabled or cfg.repa_enabled:
             teacher = self._get_vl_teacher(device)
             t_kv_layers = kv_layers if cfg.base_anchor_enabled else None
             t_stop_layer = (
                 geom_layer
-                if (cfg.geom_anchor_enabled and not cfg.base_anchor_enabled)
+                if (
+                    (cfg.geom_anchor_enabled or cfg.repa_enabled)
+                    and not cfg.base_anchor_enabled
+                )
                 else None
             )
             with torch.no_grad():
@@ -2227,7 +2294,7 @@ class Pi0(model.BaseModel):
                         t_packed_meta = packed_meta
                     else:
                         t_packed, t_packed_meta = teacher._maybe_prepare_packed_prefix(
-                            t_prefix, t_mask
+                            t_prefix, t_mask, allow_full_valid=allow_full_valid_pack
                         )
                     assert t_packed is not None and t_packed_meta is not None
                     t_out = teacher.llm(
@@ -2285,6 +2352,24 @@ class Pi0(model.BaseModel):
                 )
                 total_loss = total_loss + float(cfg.geom_anchor_weight) * geom_loss
                 vl_metrics.update(geom_metrics)
+            if cfg.repa_enabled:
+                assert (
+                    student_geom_h is not None
+                    and base_geom_h is not None
+                    and self.repa_proj is not None
+                )
+                repa_loss, repa_metrics = compute_external_repa_loss(
+                    student_geom_h,
+                    base_geom_h,
+                    self.repa_proj,
+                    prefix_layout.image_slices,
+                    clean_obs.image_masks,
+                    batch_size=batch_size,
+                    student_packed_meta=packed_meta,
+                    base_packed_meta=t_packed_meta,
+                )
+                total_loss = total_loss + float(cfg.repa_weight) * repa_loss
+                vl_metrics.update(repa_metrics)
 
         if cfg.aug_enabled:
             if aug_active is not None:

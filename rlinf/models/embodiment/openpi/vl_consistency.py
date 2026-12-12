@@ -63,6 +63,12 @@ class VLConsistencyConfig:
     geom_anchor_layer: int = -1
     geom_anchor_weight: float = 0.0
     geom_anchor_pool_grid: int = 4
+    repa_layer: int = -1
+    repa_weight: float = 0.0
+    cads_v_max_gamma: float = 0.0
+    cads_tau: float = 0.3
+    vlm_time_gate_floor: float = 1.0
+    vlm_time_gate_power: float = 2.0
 
     @property
     def aug_enabled(self) -> bool:
@@ -81,8 +87,27 @@ class VLConsistencyConfig:
         return self.geom_anchor_weight > 0.0
 
     @property
+    def repa_enabled(self) -> bool:
+        return self.repa_weight > 0.0
+
+    @property
+    def cads_enabled(self) -> bool:
+        return self.cads_v_max_gamma > 0.0
+
+    @property
+    def time_gate_enabled(self) -> bool:
+        return self.vlm_time_gate_floor < 1.0
+
+    @property
     def enabled(self) -> bool:
-        return self.aug_enabled or self.base_anchor_enabled or self.geom_anchor_enabled
+        return (
+            self.aug_enabled
+            or self.base_anchor_enabled
+            or self.geom_anchor_enabled
+            or self.repa_enabled
+            or self.cads_enabled
+            or self.time_gate_enabled
+        )
 
     @property
     def needs_prefix_kv(self) -> bool:
@@ -210,6 +235,38 @@ def build_vl_consistency_config(
                 f"Expected geom_anchor_pool_grid >= 2, got {geom_anchor_pool_grid}"
             )
 
+    repa_layer = _parse_int(model_cfg, "repa_layer", -1)
+    repa_weight = _parse_nonneg_float(model_cfg, "repa_weight", 0.0)
+    if repa_weight > 0.0 and repa_layer < 0:
+        raise ValueError(
+            f"Expected repa_layer >= 0 when repa_weight > 0, got {repa_layer}"
+        )
+    if (
+        geom_anchor_weight > 0.0
+        and repa_weight > 0.0
+        and geom_anchor_layer != repa_layer
+    ):
+        raise ValueError(
+            "geom_anchor_layer and repa_layer must match when both are enabled, "
+            f"got {geom_anchor_layer} vs {repa_layer}"
+        )
+
+    cads_v_max_gamma = _parse_nonneg_float(model_cfg, "cads_v_max_gamma", 0.0)
+    cads_tau = _parse_nonneg_float(model_cfg, "cads_tau", 0.3)
+    if cads_v_max_gamma >= 1.0:
+        raise ValueError(f"Expected cads_v_max_gamma in [0, 1), got {cads_v_max_gamma}")
+    if cads_tau >= 1.0:
+        raise ValueError(f"Expected cads_tau in [0, 1), got {cads_tau}")
+
+    vlm_time_gate_floor = _parse_nonneg_float(model_cfg, "vlm_time_gate_floor", 1.0)
+    vlm_time_gate_power = _parse_nonneg_float(model_cfg, "vlm_time_gate_power", 2.0)
+    if vlm_time_gate_floor > 1.0:
+        raise ValueError(
+            f"Expected vlm_time_gate_floor in [0, 1], got {vlm_time_gate_floor}"
+        )
+    if vlm_time_gate_power <= 0.0:
+        raise ValueError(f"Expected vlm_time_gate_power > 0, got {vlm_time_gate_power}")
+
     if not (0.0 < aug_act_low_t_cutoff <= 1.0):
         raise ValueError(
             f"Expected aug_act_low_t_cutoff in (0, 1], got {aug_act_low_t_cutoff}"
@@ -231,6 +288,7 @@ def build_vl_consistency_config(
         base_v_anchor_weight > 0.0
         or base_k_anchor_weight > 0.0
         or geom_anchor_weight > 0.0
+        or repa_weight > 0.0
     ):
         ckpt_path = str(default_base_ckpt_path).strip()
 
@@ -257,6 +315,12 @@ def build_vl_consistency_config(
         geom_anchor_layer=geom_anchor_layer,
         geom_anchor_weight=geom_anchor_weight,
         geom_anchor_pool_grid=geom_anchor_pool_grid,
+        repa_layer=repa_layer,
+        repa_weight=repa_weight,
+        cads_v_max_gamma=cads_v_max_gamma,
+        cads_tau=cads_tau,
+        vlm_time_gate_floor=vlm_time_gate_floor,
+        vlm_time_gate_power=vlm_time_gate_power,
     )
 
 
@@ -987,3 +1051,125 @@ def compute_external_gram_geometry_loss(
         "vl/geom_h_loss": loss.detach(),
         "vl/geom_h_views": total_views.detach(),
     }
+
+
+def compute_external_repa_loss(
+    student_h: torch.Tensor,
+    base_h: torch.Tensor,
+    repa_proj: torch.nn.Module,
+    image_slices: dict[str, slice],
+    image_masks: dict[str, torch.Tensor],
+    *,
+    batch_size: int,
+    student_packed_meta: Any | None = None,
+    base_packed_meta: Any | None = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Non-rigid REPA token-wise cosine alignment on external visual tokens.
+
+    Projects student middle-layer hidden states through a trainable linear map
+    ``repa_proj`` so the VLM may rotate representations for the action interface
+    while preserving linear decodability of pretrained base visual features.
+    """
+    stu_dense = _unpack_clean_prefix_hidden(
+        student_h, packed_meta=student_packed_meta, batch_size=batch_size
+    )
+    base_dense = _unpack_clean_prefix_hidden(
+        base_h.detach(), packed_meta=base_packed_meta, batch_size=batch_size
+    )
+    ext_keys = [
+        k for k in image_slices if "wrist" not in k.lower() and k in image_masks
+    ]
+    if not ext_keys:
+        zero = student_h.sum(dtype=torch.float32) * 0.0
+        return zero, {
+            "vl/repa_loss": zero.detach(),
+            "vl/repa_views": torch.zeros(
+                (), device=stu_dense.device, dtype=torch.float32
+            ),
+        }
+
+    proj_dtype = next(repa_proj.parameters()).dtype
+    weighted_sum = student_h.sum(dtype=torch.float32) * 0.0
+    total_views = torch.zeros((), device=stu_dense.device, dtype=torch.float32)
+
+    for key in ext_keys:
+        valid_f = image_masks[key][:batch_size].to(
+            device=stu_dense.device, dtype=torch.float32
+        )
+        sl = image_slices[key]
+        hs = stu_dense[:, sl, :].to(dtype=proj_dtype)
+        hb = base_dense[:, sl, :].float()
+        pred = repa_proj(hs).float()
+        pred_n = F.normalize(pred, p=2, dim=-1, eps=eps)
+        base_n = F.normalize(hb, p=2, dim=-1, eps=eps)
+        per_sample_loss = (1.0 - (pred_n * base_n).sum(dim=-1)).mean(dim=-1)
+        weighted_sum = weighted_sum + (per_sample_loss * valid_f).sum()
+        total_views = total_views + valid_f.sum()
+
+    loss = weighted_sum / total_views.clamp_min(1.0)
+    return loss, {
+        "vl/repa_loss": loss.detach(),
+        "vl/repa_views": total_views.detach(),
+    }
+
+
+def build_prefix_kv_grad_scale(
+    time: torch.Tensor,
+    *,
+    prefix_length: int,
+    floor: float,
+    power: float,
+    packed_meta: Any | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build per-token VLM->AE flow-time gradient gate ``g(t) = floor + (1-floor)*t^p``.
+
+    Returns ``(token_gate, mean_gate)`` shaped ``(1, N_valid, 1, 1)`` for packed
+    attention or ``(B, prefix_length, 1, 1)`` for dense attention.
+    """
+    t = time.detach().float().clamp(0.0, 1.0)
+    g_sample = float(floor) + (1.0 - float(floor)) * t.pow(float(power))
+    if packed_meta is not None:
+        rows = packed_meta.flat_valid_indices // int(packed_meta.prefix_length)
+        token_gate = g_sample[rows].view(1, -1, 1, 1)
+    else:
+        token_gate = g_sample.view(-1, 1, 1, 1).expand(-1, int(prefix_length), 1, 1)
+    return token_gate, g_sample.mean().detach()
+
+
+def build_prefix_v_cads_gamma(
+    time: torch.Tensor,
+    image_slices: dict[str, slice],
+    *,
+    prefix_length: int,
+    max_gamma: float,
+    tau: float,
+    packed_meta: Any | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Build per-token CADS-V annealing schedule restricted to external visual tokens.
+
+    Returns ``(token_gamma, mean_gamma)`` where non-external tokens (wrist,
+    language, state) have exact ``gamma = 0.0``.
+    """
+    device = time.device
+    t = time.detach().float().clamp(0.0, 1.0)
+    gamma_sample = float(max_gamma) * ((t - float(tau)) / (1.0 - float(tau))).clamp(
+        0.0, 1.0
+    )
+    ext_slices = [sl for key, sl in image_slices.items() if "wrist" not in key.lower()]
+    if not ext_slices:
+        return None, torch.zeros((), device=device, dtype=torch.float32)
+    ext_token_mask = torch.zeros(
+        (int(prefix_length),), dtype=torch.float32, device=device
+    )
+    for sl in ext_slices:
+        ext_token_mask[sl] = 1.0
+
+    dense_gamma = gamma_sample[:, None] * ext_token_mask[None, :]
+    if packed_meta is not None:
+        token_gamma = dense_gamma.reshape(-1)[packed_meta.flat_valid_indices].view(
+            1, -1, 1, 1
+        )
+    else:
+        token_gamma = dense_gamma.unsqueeze(-1).unsqueeze(-1)
+    return token_gamma, gamma_sample.mean().detach()

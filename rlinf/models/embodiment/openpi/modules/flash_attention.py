@@ -230,6 +230,7 @@ def prepare_packed_prefix_attention(
     *,
     backend: str = "flash_attention_2",
     suffix_prefix_mask: torch.Tensor | None = None,
+    allow_full_valid: bool = False,
 ) -> PackedPrefixAttentionMetadata | None:
     """Build packed valid-token prefix metadata for Pi0.5 FlashAttention.
 
@@ -237,7 +238,9 @@ def prepare_packed_prefix_attention(
     caller can fall back to the dense attention path without extra work.
     """
     if prefix_mask.dtype != torch.bool or prefix_mask.ndim != 2:
-        raise ValueError("Packed prefix attention expects a boolean [batch, prefix] mask")
+        raise ValueError(
+            "Packed prefix attention expects a boolean [batch, prefix] mask"
+        )
     batch, prefix_length = prefix_mask.shape
     if batch <= 0 or prefix_length <= 0 or suffix_len < 0:
         raise ValueError(
@@ -294,7 +297,7 @@ def prepare_packed_prefix_attention(
         )
 
     n_valid = int(flat_valid_indices.numel())
-    if n_valid == 0 or n_valid == batch * prefix_length:
+    if n_valid == 0 or (not allow_full_valid and n_valid == batch * prefix_length):
         return None
 
     suffix_mask = prefix_mask.new_ones((batch, suffix_len))
@@ -332,9 +335,7 @@ def prepare_packed_prefix_attention(
         vis_p_rows = p_rows
     else:
         keep_mask = suffix_prefix_mask.reshape(-1)[flat_valid_indices]
-        vis_p_idx = (
-            keep_mask.nonzero(as_tuple=False).squeeze(-1).to(dtype=torch.int64)
-        )
+        vis_p_idx = keep_mask.nonzero(as_tuple=False).squeeze(-1).to(dtype=torch.int64)
         vis_p_rows = p_rows[vis_p_idx]
 
     vis_cu = torch.zeros(batch + 1, dtype=torch.int64, device=device)
@@ -353,8 +354,7 @@ def prepare_packed_prefix_attention(
     )
     if n_vis > 0:
         local_p = (
-            torch.arange(n_vis, device=device, dtype=torch.int64)
-            - vis_cu[vis_p_rows]
+            torch.arange(n_vis, device=device, dtype=torch.int64) - vis_cu[vis_p_rows]
         )
         p_dst = joint_cu64[vis_p_rows] + local_p
         joint_kv_gather_indices[p_dst] = vis_p_idx
@@ -393,6 +393,9 @@ def flash_attention_packed(
     k_suffix: torch.Tensor | None,
     v_suffix: torch.Tensor | None,
     metadata: PackedPrefixAttentionMetadata,
+    *,
+    k_prefix_suffix: torch.Tensor | None = None,
+    v_prefix_suffix: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run varlen FlashAttention on packed prefix and optional dense suffix Q/K/V.
 
@@ -486,8 +489,10 @@ def flash_attention_packed(
     q_s = q_suffix.reshape(batch * suffix_len, heads, head_dim)
     k_s = k_suffix.reshape(batch * suffix_len, kv_heads, head_dim)
     v_s = v_suffix.reshape(batch * suffix_len, kv_heads, head_dim)
-    joint_k = torch.cat([k_p, k_s], dim=0)[metadata.joint_kv_gather_indices]
-    joint_v = torch.cat([v_p, v_s], dim=0)[metadata.joint_kv_gather_indices]
+    k_p_s = k_prefix_suffix.squeeze(0) if k_prefix_suffix is not None else k_p
+    v_p_s = v_prefix_suffix.squeeze(0) if v_prefix_suffix is not None else v_p
+    joint_k = torch.cat([k_p_s, k_s], dim=0)[metadata.joint_kv_gather_indices]
+    joint_v = torch.cat([v_p_s, v_s], dim=0)[metadata.joint_kv_gather_indices]
     enc_s = flash_attention_varlen(
         q_s,
         joint_k,
