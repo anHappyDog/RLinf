@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .utils import _str_to_dtype
+from .utils import _str_to_dtype, torch_compile_enabled
 
 
 def posemb_sincos_2d(
@@ -79,6 +79,46 @@ class MlpBlock(nn.Module):
         return x
 
 
+def _siglip_encoder_block_eager(
+    x: torch.Tensor,
+    n1_w: torch.Tensor,
+    n1_b: torch.Tensor,
+    qkv_w: torch.Tensor,
+    qkv_b: torch.Tensor,
+    o_w: torch.Tensor,
+    o_b: torch.Tensor,
+    n2_w: torch.Tensor,
+    n2_b: torch.Tensor,
+    fc1_w: torch.Tensor,
+    fc1_b: torch.Tensor,
+    fc2_w: torch.Tensor,
+    fc2_b: torch.Tensor,
+    num_heads: int,
+) -> torch.Tensor:
+    bsz, seq_len, dim = x.shape
+    head_dim = dim // num_heads
+    y = F.layer_norm(x.to(n1_w.dtype), (dim,), n1_w, n1_b, 1e-6).to(qkv_w.dtype)
+    qkv = (
+        F.linear(y, qkv_w, qkv_b)
+        .reshape(bsz, seq_len, 3, num_heads, head_dim)
+        .permute(2, 0, 3, 1, 4)
+    )
+    attn_out = (
+        F.scaled_dot_product_attention(qkv[0], qkv[1], qkv[2])
+        .transpose(1, 2)
+        .reshape(bsz, seq_len, dim)
+    )
+    x = x + F.linear(attn_out.to(o_w.dtype), o_w, o_b)
+    y = F.layer_norm(x.to(n2_w.dtype), (dim,), n2_w, n2_b, 1e-6).to(fc1_w.dtype)
+    y = F.linear(F.gelu(F.linear(y, fc1_w, fc1_b)), fc2_w, fc2_b)
+    return x + y
+
+
+_siglip_encoder_block_compiled = torch.compile(
+    _siglip_encoder_block_eager, dynamic=True
+)
+
+
 class Encoder1DBlock(nn.Module):
     """Single transformer encoder block (MHSA + MLP)."""
 
@@ -100,6 +140,35 @@ class Encoder1DBlock(nn.Module):
         self.dropout2 = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            torch_compile_enabled()
+            and type(self.norm1) is nn.LayerNorm
+            and type(self.norm2) is nn.LayerNorm
+            and type(self.attn) is nn.MultiheadAttention
+            and type(self.mlp) is MlpBlock
+            and self.dropout1.p == 0.0
+            and self.dropout2.p == 0.0
+            and self.attn.dropout == 0.0
+            and self.mlp.dropout.p == 0.0
+            and self.attn._qkv_same_embed_dim
+            and self.attn.in_proj_weight is not None
+        ):
+            return _siglip_encoder_block_compiled(
+                x,
+                self.norm1.weight,
+                self.norm1.bias,
+                self.attn.in_proj_weight,
+                self.attn.in_proj_bias,
+                self.attn.out_proj.weight,
+                self.attn.out_proj.bias,
+                self.norm2.weight,
+                self.norm2.bias,
+                self.mlp.fc1.weight,
+                self.mlp.fc1.bias,
+                self.mlp.fc2.weight,
+                self.mlp.fc2.bias,
+                self.attn.num_heads,
+            )
         # Cast only the LayerNorm input. Keep residual dtype (OpenPI mixed precision).
         norm_dtype = self.norm1.weight.dtype
         y = self.norm1(x.to(norm_dtype))
@@ -146,7 +215,11 @@ class Encoder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
-            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+            ):
                 x = torch.utils.checkpoint.checkpoint(
                     layer, x, use_reentrant=self.gradient_checkpointing_use_reentrant
                 )

@@ -16,6 +16,7 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -55,11 +56,47 @@ OFFICIAL_FULL32_SAMPLER_CONTRACT = {
 
 
 class EpochIndexedQtargetSampler(MixtureSampler):
-    """Send the sampler epoch to persistent dataset workers with each index."""
+    """Send sampler epoch and rank-balanced auxiliary-view flags to dataset workers."""
+
+    def _aux_keep_flags(
+        self, batch_idx: int, batch_len: int, prob: float
+    ) -> list[bool]:
+        expected = prob * batch_len
+        k_lo = int(math.floor(expected))
+        frac = expected - k_lo
+        seed_u32 = int(self.seed) & 0xFFFFFFFF
+        step_rng = np.random.default_rng([seed_u32, self.epoch, batch_idx, 0x5A17_A0C3])
+        k = k_lo + (1 if step_rng.random() < frac else 0)
+        flags = [True] * k + [False] * (batch_len - k)
+        rank_rng = np.random.default_rng(
+            [seed_u32, self.epoch, batch_idx, self.rank, 0x5A17_B1D4]
+        )
+        rank_rng.shuffle(flags)
+        return flags
 
     def __iter__(self):
+        prob = getattr(self.dataset, "auxiliary_view_keep_prob", None)
+        balance = (
+            prob is not None and 0.0 < float(prob) < 1.0 and int(self.batch_size) > 1
+        )
+        if not balance:
+            for index in super().__iter__():
+                yield index, None, self.epoch
+            return
+
+        bsz = int(self.batch_size)
+        total_len = len(self)
+        cached_batch = -1
+        cached_flags: list[bool] = []
         for index in super().__iter__():
-            yield index, None, self.epoch
+            pos = self.position - 1
+            batch_idx = pos // bsz
+            slot = pos % bsz
+            if batch_idx != cached_batch:
+                batch_len = min(bsz, total_len - batch_idx * bsz)
+                cached_flags = self._aux_keep_flags(batch_idx, batch_len, float(prob))
+                cached_batch = batch_idx
+            yield index, None, self.epoch, cached_flags[slot]
 
 
 def pad_qtarget_actions(actions, loss_mask, model_action_dim, loss_contract=None):
@@ -419,7 +456,13 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             )
         return out
 
-    def __getitem__(self, index: int | tuple[int, int] | tuple[int, None, int]) -> dict:
+    def __getitem__(
+        self,
+        index: int
+        | tuple[int, int]
+        | tuple[int, None, int]
+        | tuple[int, None, int, bool],
+    ) -> dict:
         from openpi import transforms
         from openpi.training.config import ModelTransformFactory
 
@@ -427,8 +470,12 @@ class CanonicalQtargetDataset(MixtureSftDataset):
 
         rng = None
         epoch = 0
+        keep_auxiliary: bool | None = None
         if isinstance(index, tuple):
-            if len(index) == 3:
+            if len(index) == 4:
+                index, _, epoch, keep_aux_flag = index
+                keep_auxiliary = bool(keep_aux_flag)
+            elif len(index) == 3:
                 index, _, epoch = index
             else:
                 index, global_position = index
@@ -455,11 +502,16 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         )
         # Apply qpos perturbation only after ee_local encoding uses exact physical state.
         state = self._apply_train_state_perturbation(state, sample_rng)
+        include_aux = (
+            keep_auxiliary
+            if keep_auxiliary is not None
+            else self._keep_auxiliary_view(row["catalog_id"], epoch)
+        )
         images, camera_features, heatmap = self.read_images(
             row,
             frame,
             rng=rng,
-            include_auxiliary=self._keep_auxiliary_view(row["catalog_id"], epoch),
+            include_auxiliary=include_aux,
             swap_external_slots=self._swap_external_slots(row["catalog_id"], epoch),
             aug_rng=sample_rng,
         )
