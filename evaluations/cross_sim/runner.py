@@ -34,9 +34,13 @@ from evaluations.cross_sim.libero_env import (
     settle_libero_env,
 )
 from evaluations.cross_sim.maniskill_env import (
+    DEFAULT_ROBOT_UID,
+    SUPPORTED_ROBOT_UIDS,
     CameraView,
+    RobotUid,
     _get_ms_state,
     _make_single_episode_env,
+    _wrist_rotate_180_for_env,
     build_maniskill_panel,
     run_maniskill_episode,
     run_maniskill_tracking_gate,
@@ -123,6 +127,7 @@ def run_preflight(
     model_path: Path,
     ref_assets: Path,
     out_dir: Path,
+    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
     oracle_limit: int | None = None,
 ) -> dict[str, Any]:
     """Execute Preflight Gates 0 (injected tracking), 1 (visual), 2 (diagnostic), and 3 (Oracle)."""
@@ -256,12 +261,14 @@ def run_preflight(
         lib_oracle_recs.append({"meta": meta, "metrics": dataclasses.asdict(m)})
 
     # ---------- NOW ManiSkill3 (SAPIEN Vulkan): Gate 0, Gate 1 (native+d18), Gate 2 ----------
-    gate0_ms = run_maniskill_tracking_gate(ms_panel["cases"][0])
+    gate0_ms = run_maniskill_tracking_gate(ms_panel["cases"][0], robot_uid=robot_uid)
     gate0_passed = bool(gate0_ms["passed"] and gate0_lib["passed"])
 
     ms_case0 = ms_panel["cases"][0]
     for cam_view in ("native", "d18_aligned"):
-        ms_env = _make_single_episode_env(ms_case0, camera_view=cam_view)
+        ms_env = _make_single_episode_env(
+            ms_case0, camera_view=cam_view, robot_uid=robot_uid
+        )
         try:
             ms_env.reset(seed=int(ms_case0["seed"]))
             obs = settle_maniskill_env(ms_env, settle_steps=10)
@@ -269,7 +276,12 @@ def run_preflight(
             ext = obs["sensor_data"]["base_camera"]["rgb"][0].detach().cpu().numpy()
             wri = obs["sensor_data"]["hand_camera"]["rgb"][0].detach().cpu().numpy()
             p_obs = make_policy_obs(
-                ext, wri, prompt=ms_case0["prompt"], joint_qpos7=q0, gripper_width_m=gw0
+                ext,
+                wri,
+                prompt=ms_case0["prompt"],
+                joint_qpos7=q0,
+                gripper_width_m=gw0,
+                rotate_wrist_180=_wrist_rotate_180_for_env(ms_env),
             )
             prep = prepare_qtarget_obs_dict(
                 p_obs, crop_mode=policy.crop_mode, source_schema=policy.source_schema
@@ -293,7 +305,7 @@ def run_preflight(
     ):
         probe_case = json.loads(json.dumps(ms_case0))
         probe_case["objects"][0]["xy"] = xy
-        env_s = _make_single_episode_env(probe_case)
+        env_s = _make_single_episode_env(probe_case, robot_uid=robot_uid)
         try:
             env_s.reset(seed=0)
             obs_s = settle_maniskill_env(env_s, settle_steps=10)
@@ -314,6 +326,7 @@ def run_preflight(
                 prompt=probe_case["prompt"],
                 joint_qpos7=q_s,
                 gripper_width_m=gw_s,
+                rotate_wrist_180=_wrist_rotate_180_for_env(env_s),
             )
             # Fixed case_id across probes keeps FM initial noise identical across placements.
             raw = policy.predict_batch([po], ["ms_diag_fixed_noise"], [0], eval_seed=0)[
@@ -352,12 +365,13 @@ def run_preflight(
     ms_cases = _slice_cases(ms_panel["cases"], oracle_limit)
     ms_oracle_recs = []
     for c in ms_cases:
-        m, meta, _ = run_maniskill_episode(c, oracle=True)
+        m, meta, _ = run_maniskill_episode(c, oracle=True, robot_uid=robot_uid)
         ms_oracle_recs.append({"meta": meta, "metrics": dataclasses.asdict(m)})
 
     report = {
         "ms_panel_sha256": ms_sha,
         "lib_panel_sha256": lib_sha,
+        "robot_uid": robot_uid,
         "policy_metadata": policy_meta,
         "gate0_tracking_passed": gate0_passed,
         "gate0_maniskill_tracking": gate0_ms,
@@ -386,6 +400,7 @@ def run_eval(
     out_dir: Path,
     state_mode: StateMode = "real_qpos",
     camera_view: CameraView = "native",
+    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
     eval_seed: int = 0,
     max_videos: int = 10,
     num_envs: int | None = None,
@@ -412,7 +427,12 @@ def run_eval(
     )
     _assert_policy_contract(policy)
     eff_cam = camera_view if env_name == "maniskill3" else "native"
-    run_tag = f"{label}_{env_name}_{eff_cam}_{state_mode}"
+    robot_suffix = (
+        f"_{robot_uid}"
+        if (env_name == "maniskill3" and robot_uid != DEFAULT_ROBOT_UID)
+        else ""
+    )
+    run_tag = f"{label}_{env_name}{robot_suffix}_{eff_cam}_{state_mode}"
     vid_dir = out_dir / "videos" / run_tag
     vid_fps = 7.5 if env_name == "maniskill3" else 10.0
     vid_ok = 0
@@ -464,6 +484,7 @@ def run_eval(
                     policy=policy,
                     state_mode=state_mode,
                     camera_view=camera_view,
+                    robot_uid=robot_uid,
                     eval_seed=eval_seed,
                     capture_frames=want_vid,
                 )
@@ -485,6 +506,7 @@ def run_eval(
             policy=policy,
             state_mode=state_mode,
             camera_view=camera_view,
+            robot_uid=robot_uid,
             eval_seed=eval_seed,
             num_envs=eff_num_envs,
             pipeline_waves=pipeline_waves,
@@ -506,6 +528,7 @@ def run_eval(
                 "panel_sha256": panel_sha,
                 "state_mode": state_mode,
                 "camera_view": camera_view if env_name == "maniskill3" else "native",
+                "robot_uid": robot_uid if env_name == "maniskill3" else "panda",
                 "eval_seed": eval_seed,
                 "elapsed_s": round(time.monotonic() - t0, 2),
                 "summary": summary,
@@ -540,6 +563,11 @@ def main() -> int:
     p_pf.add_argument("--model", type=Path, required=True)
     p_pf.add_argument("--ref-assets", type=Path, required=True)
     p_pf.add_argument("--out-dir", type=Path, required=True)
+    p_pf.add_argument(
+        "--robot-uid",
+        choices=SUPPORTED_ROBOT_UIDS,
+        default=DEFAULT_ROBOT_UID,
+    )
     p_pf.add_argument("--oracle-limit", type=int, default=None)
 
     p_ev = sub.add_parser("eval")
@@ -558,6 +586,11 @@ def main() -> int:
         "--camera-view",
         choices=("native", "d18_aligned"),
         default="native",
+    )
+    p_ev.add_argument(
+        "--robot-uid",
+        choices=SUPPORTED_ROBOT_UIDS,
+        default=DEFAULT_ROBOT_UID,
     )
     p_ev.add_argument("--eval-seed", type=int, default=0)
     p_ev.add_argument("--max-videos", type=int, default=10)
@@ -585,6 +618,7 @@ def main() -> int:
             model_path=args.model,
             ref_assets=args.ref_assets,
             out_dir=args.out_dir,
+            robot_uid=args.robot_uid,
             oracle_limit=args.oracle_limit,
         )
         print("Gate 0 tracking passed:", rep["gate0_tracking_passed"])
@@ -612,6 +646,7 @@ def main() -> int:
             out_dir=args.out_dir,
             state_mode=args.state_mode,
             camera_view=args.camera_view,
+            robot_uid=args.robot_uid,
             eval_seed=args.eval_seed,
             max_videos=args.max_videos,
             num_envs=args.num_envs,

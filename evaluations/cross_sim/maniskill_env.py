@@ -38,6 +38,39 @@ CUBE_COLORS: list[tuple[str, list[float]]] = [
 NAME_NORMALIZATION = {"zuchinni": "zucchini"}
 CONTACT_FORCE_THRESHOLD_N = 0.05
 CameraView = Literal["native", "d18_aligned"]
+RobotUid = Literal["panda_wristcam", "fr3_robotiq_2f85_wristcam"]
+SUPPORTED_ROBOT_UIDS: tuple[RobotUid, ...] = (
+    "panda_wristcam",
+    "fr3_robotiq_2f85_wristcam",
+)
+DEFAULT_ROBOT_UID: RobotUid = "panda_wristcam"
+
+
+def _ensure_robot_registered(robot_uid: RobotUid) -> None:
+    if robot_uid not in SUPPORTED_ROBOT_UIDS:
+        raise ValueError(
+            f"Unsupported ManiSkill robot_uid={robot_uid!r}; expected one of {SUPPORTED_ROBOT_UIDS}"
+        )
+    if robot_uid == "fr3_robotiq_2f85_wristcam":
+        import evaluations.cross_sim.fr3_robotiq_agent  # noqa: F401
+
+
+def _reset_qpos_for_robot(robot_uid: RobotUid) -> np.ndarray:
+    if robot_uid == "panda_wristcam":
+        return ALIGNED_PANDA_RESET_QPOS
+    if robot_uid == "fr3_robotiq_2f85_wristcam":
+        from evaluations.cross_sim.fr3_robotiq_agent import (
+            ALIGNED_FR3_ROBOTIQ_RESET_QPOS,
+        )
+
+        return ALIGNED_FR3_ROBOTIQ_RESET_QPOS
+    raise ValueError(f"Unsupported ManiSkill robot_uid: {robot_uid!r}")
+
+
+def _wrist_rotate_180_for_env(env) -> bool:
+    return bool(getattr(env.unwrapped.agent, "wrist_camera_rotate_180", True))
+
+
 # D18 calibrated primary camera relative to robot base (config.py:DEFAULT_PRIMARY_CAM2WORLD_CV),
 # translated to ManiSkill3 robot base at [-0.615, 0.0, 0.0], with fovy = 2*atan(360/907.59) = 43.3 deg.
 D18_ALIGNED_CAM_EYE = (-0.7325, 0.3516, 0.5939)
@@ -246,9 +279,13 @@ def _assert_ms_controller_contract(env) -> dict[str, Any]:
 
 
 def _make_single_episode_env(
-    case: dict[str, Any], *, camera_view: CameraView = "native"
+    case: dict[str, Any],
+    *,
+    camera_view: CameraView = "native",
+    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
 ):
     """Construct a clean single-episode ManiSkill3 SAPIEN/PhysX env for ``case``."""
+    _ensure_robot_registered(robot_uid)
     import sapien
     import torch
     from mani_skill.envs.sapien_env import BaseEnv
@@ -276,7 +313,7 @@ def _make_single_episode_env(
         raise ValueError(f"Unsupported ManiSkill camera_view: {camera_view!r}")
 
     class _CasePickEnv(BaseEnv):
-        SUPPORTED_ROBOTS = ["panda_wristcam"]
+        SUPPORTED_ROBOTS = list(SUPPORTED_ROBOT_UIDS)
 
         @property
         def _default_sensor_configs(self):
@@ -350,7 +387,11 @@ def _make_single_episode_env(
 
         def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
             self.table_scene.initialize(env_idx)
-            q = torch.tensor(ALIGNED_PANDA_RESET_QPOS, device=self.device).unsqueeze(0)
+            if robot_uid != "panda_wristcam":
+                self.agent.robot.set_pose(sapien.Pose([-0.615, 0.0, 0.0]))
+            q = torch.tensor(
+                _reset_qpos_for_robot(robot_uid), device=self.device
+            ).unsqueeze(0)
             self.agent.reset(q)
 
         def evaluate(self):
@@ -365,7 +406,7 @@ def _make_single_episode_env(
         obs_mode="rgb",
         reward_mode="none",
         control_mode="pd_ee_pose",
-        robot_uids="panda_wristcam",
+        robot_uids=robot_uid,
         sim_config=SimConfig(sim_freq=120, control_freq=15),
         enable_shadow=True,
         sim_backend="cpu",
@@ -395,14 +436,14 @@ def _get_ms_state(
         [rq_wxyz[1], rq_wxyz[2], rq_wxyz[3], rq_wxyz[0]]
     ).as_matrix()
 
-    qpos = (
-        env.unwrapped.agent.robot.get_qpos()[0]
-        .detach()
-        .cpu()
-        .numpy()
-        .astype(np.float64)
+    agent = env.unwrapped.agent
+    qpos = agent.robot.get_qpos()[0].detach().cpu().numpy().astype(np.float64)
+    grip_width = (
+        float(agent.get_gripper_width_m())
+        if hasattr(agent, "get_gripper_width_m")
+        else float(qpos[7] + qpos[8])
     )
-    return p_w, r_w, qpos[:7], float(qpos[7] + qpos[8]), rp_w, rr_w
+    return p_w, r_w, qpos[:7], grip_width, rp_w, rr_w
 
 
 def _check_ms_finger_contact(env, target_actor) -> bool:
@@ -450,9 +491,13 @@ def settle_maniskill_env(env, *, settle_steps: int = 10) -> dict[str, Any]:
     return obs
 
 
-def run_maniskill_tracking_gate(sample_case: dict[str, Any]) -> dict[str, Any]:
+def run_maniskill_tracking_gate(
+    sample_case: dict[str, Any],
+    *,
+    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
+) -> dict[str, Any]:
     """Deterministic injected-action tracking gate (no VLM) verifying frames & controller."""
-    env = _make_single_episode_env(sample_case)
+    env = _make_single_episode_env(sample_case, robot_uid=robot_uid)
     try:
         ctrl_info = _assert_ms_controller_contract(env)
         env.reset(seed=int(sample_case["seed"]))
@@ -531,7 +576,12 @@ def run_maniskill_tracking_gate(sample_case: dict[str, Any]) -> dict[str, Any]:
                     "passed": ok,
                 }
             )
-        return {"passed": all_ok, "controller": ctrl_info, "probes": results}
+        return {
+            "passed": all_ok,
+            "robot_uid": robot_uid,
+            "controller": ctrl_info,
+            "probes": results,
+        }
     finally:
         env.close()
 
@@ -609,6 +659,7 @@ def run_maniskill_episode(
     oracle: bool = False,
     state_mode: StateMode = "real_qpos",
     camera_view: CameraView = "native",
+    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
     max_steps: int = 300,
     eval_seed: int = 0,
     capture_frames: bool = False,
@@ -620,7 +671,10 @@ def run_maniskill_episode(
     tracker: LiftHoldTracker | None = None
     err_msg: str | None = None
     try:
-        env = _make_single_episode_env(case, camera_view=camera_view)
+        env = _make_single_episode_env(
+            case, camera_view=camera_view, robot_uid=robot_uid
+        )
+        rotate_wrist = _wrist_rotate_180_for_env(env)
         env.reset(seed=int(case["seed"]))
         obs = settle_maniskill_env(env, settle_steps=10)
 
@@ -671,7 +725,7 @@ def run_maniskill_episode(
                     joint_qpos7=q_cur,
                     gripper_width_m=gw_cur,
                     state_mode=state_mode,
-                    rotate_wrist_180=True,
+                    rotate_wrist_180=rotate_wrist,
                 )
                 raw_chunk = policy.predict_batch(
                     [p_obs], [case["case_id"]], [gen_idx], eval_seed=eval_seed
@@ -720,8 +774,10 @@ def run_maniskill_episode(
                         obs["sensor_data"]["hand_camera"]["rgb"][0]
                         .detach()
                         .cpu()
-                        .numpy()[::-1, ::-1]
+                        .numpy()
                     )
+                    if rotate_wrist:
+                        w_f = w_f[::-1, ::-1]
                     frames.append(np.concatenate([e_f, w_f], axis=1))
 
                 if tracker.update(
@@ -749,6 +805,7 @@ def run_maniskill_episode(
         "suite": case["suite"],
         "prompt": case["prompt"],
         "camera_view": camera_view,
+        "robot_uid": robot_uid,
         "state_bounds": bounds_info,
     }
     return metrics, meta, frames

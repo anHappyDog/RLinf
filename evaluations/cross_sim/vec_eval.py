@@ -33,11 +33,14 @@ from evaluations.cross_sim.libero_env import (
     _resolve_object_geom_ids,
 )
 from evaluations.cross_sim.maniskill_env import (
+    DEFAULT_ROBOT_UID,
     CameraView,
+    RobotUid,
     _check_ms_finger_contact,
     _get_ms_state,
     _make_single_episode_env,
     _world_pose_to_ms_action,
+    _wrist_rotate_180_for_env,
 )
 
 
@@ -46,6 +49,7 @@ def _step_ms_case_in_worker(
     case: dict[str, Any],
     *,
     camera_view: CameraView,
+    robot_uid: RobotUid,
     state_mode: StateMode,
     max_steps: int,
     capture_frames: bool,
@@ -57,7 +61,10 @@ def _step_ms_case_in_worker(
     tracker: LiftHoldTracker | None = None
     err_msg: str | None = None
     try:
-        env = _make_single_episode_env(case, camera_view=camera_view)
+        env = _make_single_episode_env(
+            case, camera_view=camera_view, robot_uid=robot_uid
+        )
+        rotate_wrist = _wrist_rotate_180_for_env(env)
         env.reset(seed=int(case["seed"]))
         p0, r0, _, _, rp_w, rr_w = _get_ms_state(env)
         hold_act = _world_pose_to_ms_action(p0, r0, 0.0, rp_w, rr_w)
@@ -96,7 +103,7 @@ def _step_ms_case_in_worker(
                 joint_qpos7=q_cur,
                 gripper_width_m=gw_cur,
                 state_mode=state_mode,
-                rotate_wrist_180=True,
+                rotate_wrist_180=rotate_wrist,
             )
             conn.send(
                 {
@@ -157,8 +164,10 @@ def _step_ms_case_in_worker(
                         obs["sensor_data"]["hand_camera"]["rgb"][0]
                         .detach()
                         .cpu()
-                        .numpy()[::-1, ::-1]
+                        .numpy()
                     )
+                    if rotate_wrist:
+                        w_f = w_f[::-1, ::-1]
                     frames.append(np.concatenate([e_f, w_f], axis=1))
                 if tracker.update(
                     tcp_pos=p_now,
@@ -185,6 +194,7 @@ def _step_ms_case_in_worker(
             "suite": case["suite"],
             "prompt": case["prompt"],
             "camera_view": camera_view,
+            "robot_uid": robot_uid,
             "state_bounds": bounds_info,
         },
         "metrics": dataclasses.asdict(tracker.finalize(sim_or_policy_error=err_msg)),
@@ -195,6 +205,7 @@ def _step_ms_case_in_worker(
 def _maniskill_worker_main(
     conn: Any,
     camera_view: CameraView,
+    robot_uid: RobotUid,
     state_mode: StateMode,
     max_steps: int,
 ) -> None:
@@ -209,6 +220,7 @@ def _maniskill_worker_main(
                     conn,
                     msg["case"],
                     camera_view=camera_view,
+                    robot_uid=robot_uid,
                     state_mode=state_mode,
                     max_steps=max_steps,
                     capture_frames=bool(msg["capture_frames"]),
@@ -447,6 +459,7 @@ def run_vectorized_eval(
     policy: Any,
     state_mode: StateMode,
     camera_view: CameraView,
+    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
     eval_seed: int,
     num_envs: int,
     pipeline_waves: int,
@@ -492,7 +505,7 @@ def run_vectorized_eval(
         if env_name == "maniskill3":
             proc = ctx.Process(
                 target=_maniskill_worker_main,
-                args=(child_c, camera_view, state_mode, max_steps),
+                args=(child_c, camera_view, robot_uid, state_mode, max_steps),
                 daemon=True,
             )
         else:
