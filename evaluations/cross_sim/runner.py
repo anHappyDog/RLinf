@@ -26,12 +26,22 @@ from evaluations.cross_sim.contract import (
     wilson_ci,
 )
 from evaluations.cross_sim.libero_env import (
+    LiberoCameraView,
     _ensure_libero_importable,
     _get_libero_body_pos,
+    _make_libero_env,
+    _reset_libero_episode,
+    _wrist_rotate_180_for_libero,
     build_libero_panel,
     run_libero_episode,
     run_libero_tracking_gate,
-    settle_libero_env,
+)
+from evaluations.cross_sim.libero_robotiq_gripper import (
+    LIBERO_PANDA_UID,
+    LIBERO_SUPPORTED_ROBOT_UIDS,
+    LiberoRobotUid,
+    get_libero_gripper_width_m,
+    resolve_libero_pad_geom_ids,
 )
 from evaluations.cross_sim.maniskill_env import (
     DEFAULT_ROBOT_UID,
@@ -120,6 +130,26 @@ def _slice_cases(
     return cases[:limit]
 
 
+def _resolve_robot_uid(
+    env_name: Literal["maniskill3", "libero"],
+    robot_uid: str | None,
+) -> RobotUid | LiberoRobotUid:
+    """Resolve and validate ``robot_uid`` against the target simulator's supported UIDs."""
+    if env_name == "maniskill3":
+        eff = DEFAULT_ROBOT_UID if robot_uid is None else robot_uid
+        if eff not in SUPPORTED_ROBOT_UIDS:
+            raise ValueError(
+                f"Unsupported ManiSkill robot_uid={eff!r}; expected one of {SUPPORTED_ROBOT_UIDS}"
+            )
+        return eff  # type: ignore[return-value]
+    eff = LIBERO_PANDA_UID if robot_uid is None else robot_uid
+    if eff not in LIBERO_SUPPORTED_ROBOT_UIDS:
+        raise ValueError(
+            f"Unsupported LIBERO robot_uid={eff!r}; expected one of {LIBERO_SUPPORTED_ROBOT_UIDS}"
+        )
+    return eff  # type: ignore[return-value]
+
+
 def run_preflight(
     *,
     ms_panel_path: Path,
@@ -128,6 +158,8 @@ def run_preflight(
     ref_assets: Path,
     out_dir: Path,
     robot_uid: RobotUid = DEFAULT_ROBOT_UID,
+    libero_robot_uid: LiberoRobotUid = LIBERO_PANDA_UID,
+    libero_camera_view: LiberoCameraView = "native",
     oracle_limit: int | None = None,
 ) -> dict[str, Any]:
     """Execute Preflight Gates 0 (injected tracking), 1 (visual), 2 (diagnostic), and 3 (Oracle)."""
@@ -139,7 +171,11 @@ def run_preflight(
 
     # Run ALL LIBERO phases (robosuite EGL) BEFORE ManiSkill3 (SAPIEN Vulkan) so SAPIEN
     # teardown never invalidates robosuite's process-global EGL_DISPLAY on GPU 0.
-    gate0_lib = run_libero_tracking_gate(lib_panel["cases"][0])
+    gate0_lib = run_libero_tracking_gate(
+        lib_panel["cases"][0],
+        robot_uid=libero_robot_uid,
+        camera_view=libero_camera_view,
+    )
 
     policy = VlaSimPolicy(
         model_path=model_path,
@@ -155,65 +191,84 @@ def run_preflight(
 
     _ensure_libero_importable()
     from libero.libero import benchmark, get_libero_path
-    from libero.libero.envs import OffScreenRenderEnv
 
     # ---------- GATE 1 (LIBERO): Export 224x224 model-seen images AFTER settling ----------
     lib_case0 = lib_panel["cases"][0]
     lb = benchmark.get_benchmark_dict()[lib_case0["suite"]]()
-    lenv = OffScreenRenderEnv(
-        bddl_file_name=os.path.join(
-            get_libero_path("bddl_files"), lib_case0["bddl_rel"]
-        ),
-        camera_heights=360,
-        camera_widths=640,
+    lib_bddl0 = os.path.join(get_libero_path("bddl_files"), lib_case0["bddl_rel"])
+    lenv = _make_libero_env(
+        lib_bddl0, robot_uid=libero_robot_uid, camera_heights=360, camera_widths=640
     )
     try:
-        lenv.seed(0)
-        lenv.reset()
-        lenv.set_init_state(lb.get_task_init_states(int(lib_case0["task_id"]))[0])
-        lobs = settle_libero_env(lenv, settle_steps=10)
-        lext = np.ascontiguousarray(lobs["agentview_image"][::-1])
-        lwri = np.ascontiguousarray(lobs["robot0_eye_in_hand_image"][::-1])
-        lq = lobs["robot0_joint_pos"].astype(np.float64)
-        lgw = float(lobs["robot0_gripper_qpos"][0] - lobs["robot0_gripper_qpos"][1])
-        lp_obs = make_policy_obs(
-            lext, lwri, prompt=lib_case0["prompt"], joint_qpos7=lq, gripper_width_m=lgw
-        )
-        lprep = prepare_qtarget_obs_dict(
-            lp_obs, crop_mode=policy.crop_mode, source_schema=policy.source_schema
-        )
-        Image.fromarray(lprep["image"]["base_0_rgb"]).save(
-            gate1_dir / "lib_seen_ext_224.png"
-        )
-        Image.fromarray(lprep["image"]["left_wrist_0_rgb"]).save(
-            gate1_dir / "lib_seen_wri_224.png"
-        )
+        l_pads = resolve_libero_pad_geom_ids(lenv)
+        for lcam in ("native", "d18_aligned"):
+            lobs = _reset_libero_episode(
+                lenv,
+                seed=0,
+                init_state=lb.get_task_init_states(int(lib_case0["task_id"]))[0],
+                robot_uid=libero_robot_uid,
+                camera_view=lcam,
+                settle_steps=10,
+            )
+            lext = np.ascontiguousarray(lobs["agentview_image"][::-1])
+            lwri = np.ascontiguousarray(lobs["robot0_eye_in_hand_image"][::-1])
+            lq = lobs["robot0_joint_pos"].astype(np.float64)
+            lgw = get_libero_gripper_width_m(
+                lenv, lobs, robot_uid=libero_robot_uid, pad_geom_ids=l_pads
+            )
+            lp_obs = make_policy_obs(
+                lext,
+                lwri,
+                prompt=lib_case0["prompt"],
+                joint_qpos7=lq,
+                gripper_width_m=lgw,
+                rotate_wrist_180=_wrist_rotate_180_for_libero(lcam),
+            )
+            lprep = prepare_qtarget_obs_dict(
+                lp_obs, crop_mode=policy.crop_mode, source_schema=policy.source_schema
+            )
+            lprefix = "lib_seen" if lcam == "native" else "lib_d18cam_seen"
+            Image.fromarray(lprep["image"]["base_0_rgb"]).save(
+                gate1_dir / f"{lprefix}_ext_224.png"
+            )
+            Image.fromarray(lprep["image"]["left_wrist_0_rgb"]).save(
+                gate1_dir / f"{lprefix}_wri_224.png"
+            )
     finally:
         lenv.close()
 
     # ---------- GATE 2 (LIBERO diagnostic) ----------
     lib_sign_checks: list[dict[str, Any]] = []
     seen_tasks: set[int] = set()
+    lib_rotate_wrist = _wrist_rotate_180_for_libero(libero_camera_view)
     for lc in lib_panel["cases"]:
         if lc["suite"] != "libero_object" or lc["task_id"] in seen_tasks:
             continue
         seen_tasks.add(lc["task_id"])
         lb_t = benchmark.get_benchmark_dict()[lc["suite"]]()
-        lenv_s = OffScreenRenderEnv(
-            bddl_file_name=os.path.join(get_libero_path("bddl_files"), lc["bddl_rel"]),
+        lenv_s = _make_libero_env(
+            os.path.join(get_libero_path("bddl_files"), lc["bddl_rel"]),
+            robot_uid=libero_robot_uid,
             camera_heights=360,
             camera_widths=640,
         )
         try:
-            lenv_s.seed(int(lc["task_id"]) * 100)
-            lenv_s.reset()
-            lenv_s.set_init_state(lb_t.get_task_init_states(int(lc["task_id"]))[0])
-            lobs_s = settle_libero_env(lenv_s, settle_steps=10)
+            lobs_s = _reset_libero_episode(
+                lenv_s,
+                seed=int(lc["task_id"]) * 100,
+                init_state=lb_t.get_task_init_states(int(lc["task_id"]))[0],
+                robot_uid=libero_robot_uid,
+                camera_view=libero_camera_view,
+                settle_steps=10,
+            )
             p_l = lobs_s["robot0_eef_pos"].astype(np.float64)
             r_l = Rotation.from_quat(lobs_s["robot0_eef_quat"]).as_matrix()
             q_l = lobs_s["robot0_joint_pos"].astype(np.float64)
-            gw_l = float(
-                lobs_s["robot0_gripper_qpos"][0] - lobs_s["robot0_gripper_qpos"][1]
+            gw_l = get_libero_gripper_width_m(
+                lenv_s,
+                lobs_s,
+                robot_uid=libero_robot_uid,
+                pad_geom_ids=resolve_libero_pad_geom_ids(lenv_s),
             )
             t_l = _get_libero_body_pos(lenv_s, lc["target_object"])
             lext_s = np.ascontiguousarray(lobs_s["agentview_image"][::-1])
@@ -224,6 +279,7 @@ def run_preflight(
                 prompt=lc["prompt"],
                 joint_qpos7=q_l,
                 gripper_width_m=gw_l,
+                rotate_wrist_180=lib_rotate_wrist,
             )
             lraw = policy.predict_batch(
                 [lpo], ["lib_diag_fixed_noise"], [0], eval_seed=0
@@ -257,7 +313,12 @@ def run_preflight(
     lib_cases = _slice_cases(lib_panel["cases"], oracle_limit)
     lib_oracle_recs = []
     for c in lib_cases:
-        m, meta, _ = run_libero_episode(c, oracle=True)
+        m, meta, _ = run_libero_episode(
+            c,
+            oracle=True,
+            robot_uid=libero_robot_uid,
+            camera_view=libero_camera_view,
+        )
         lib_oracle_recs.append({"meta": meta, "metrics": dataclasses.asdict(m)})
 
     # ---------- NOW ManiSkill3 (SAPIEN Vulkan): Gate 0, Gate 1 (native+d18), Gate 2 ----------
@@ -372,6 +433,8 @@ def run_preflight(
         "ms_panel_sha256": ms_sha,
         "lib_panel_sha256": lib_sha,
         "robot_uid": robot_uid,
+        "libero_robot_uid": libero_robot_uid,
+        "libero_camera_view": libero_camera_view,
         "policy_metadata": policy_meta,
         "gate0_tracking_passed": gate0_passed,
         "gate0_maniskill_tracking": gate0_ms,
@@ -400,7 +463,7 @@ def run_eval(
     out_dir: Path,
     state_mode: StateMode = "real_qpos",
     camera_view: CameraView = "native",
-    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
+    robot_uid: str | None = None,
     eval_seed: int = 0,
     max_videos: int = 10,
     num_envs: int | None = None,
@@ -412,6 +475,7 @@ def run_eval(
     panel = json.loads(panel_path.read_text(encoding="utf-8"))
     panel_sha = verify_panel_digest(panel, expected_env=env_name)
     cases = _slice_cases(panel["cases"], limit)
+    eff_robot_uid = _resolve_robot_uid(env_name, robot_uid)
     eff_num_envs = (
         num_envs if num_envs is not None else (16 if env_name == "maniskill3" else 20)
     )
@@ -426,12 +490,9 @@ def run_eval(
         precision="bf16",
     )
     _assert_policy_contract(policy)
-    eff_cam = camera_view if env_name == "maniskill3" else "native"
-    robot_suffix = (
-        f"_{robot_uid}"
-        if (env_name == "maniskill3" and robot_uid != DEFAULT_ROBOT_UID)
-        else ""
-    )
+    eff_cam = camera_view
+    default_uid = DEFAULT_ROBOT_UID if env_name == "maniskill3" else LIBERO_PANDA_UID
+    robot_suffix = f"_{eff_robot_uid}" if eff_robot_uid != default_uid else ""
     run_tag = f"{label}_{env_name}{robot_suffix}_{eff_cam}_{state_mode}"
     vid_dir = out_dir / "videos" / run_tag
     vid_fps = 7.5 if env_name == "maniskill3" else 10.0
@@ -484,7 +545,7 @@ def run_eval(
                     policy=policy,
                     state_mode=state_mode,
                     camera_view=camera_view,
-                    robot_uid=robot_uid,
+                    robot_uid=eff_robot_uid,  # type: ignore[arg-type]
                     eval_seed=eval_seed,
                     capture_frames=want_vid,
                 )
@@ -493,6 +554,8 @@ def run_eval(
                     c,
                     policy=policy,
                     state_mode=state_mode,
+                    camera_view=camera_view,
+                    robot_uid=eff_robot_uid,  # type: ignore[arg-type]
                     eval_seed=eval_seed,
                     capture_frames=want_vid,
                 )
@@ -506,7 +569,7 @@ def run_eval(
             policy=policy,
             state_mode=state_mode,
             camera_view=camera_view,
-            robot_uid=robot_uid,
+            robot_uid=eff_robot_uid,
             eval_seed=eval_seed,
             num_envs=eff_num_envs,
             pipeline_waves=pipeline_waves,
@@ -527,8 +590,8 @@ def run_eval(
                 "panel_path": str(panel_path),
                 "panel_sha256": panel_sha,
                 "state_mode": state_mode,
-                "camera_view": camera_view if env_name == "maniskill3" else "native",
-                "robot_uid": robot_uid if env_name == "maniskill3" else "panda",
+                "camera_view": eff_cam,
+                "robot_uid": eff_robot_uid,
                 "eval_seed": eval_seed,
                 "elapsed_s": round(time.monotonic() - t0, 2),
                 "summary": summary,
@@ -568,6 +631,16 @@ def main() -> int:
         choices=SUPPORTED_ROBOT_UIDS,
         default=DEFAULT_ROBOT_UID,
     )
+    p_pf.add_argument(
+        "--libero-robot-uid",
+        choices=LIBERO_SUPPORTED_ROBOT_UIDS,
+        default=LIBERO_PANDA_UID,
+    )
+    p_pf.add_argument(
+        "--libero-camera-view",
+        choices=("native", "d18_aligned"),
+        default="native",
+    )
     p_pf.add_argument("--oracle-limit", type=int, default=None)
 
     p_ev = sub.add_parser("eval")
@@ -589,8 +662,8 @@ def main() -> int:
     )
     p_ev.add_argument(
         "--robot-uid",
-        choices=SUPPORTED_ROBOT_UIDS,
-        default=DEFAULT_ROBOT_UID,
+        choices=(*SUPPORTED_ROBOT_UIDS, *LIBERO_SUPPORTED_ROBOT_UIDS),
+        default=None,
     )
     p_ev.add_argument("--eval-seed", type=int, default=0)
     p_ev.add_argument("--max-videos", type=int, default=10)
@@ -619,6 +692,8 @@ def main() -> int:
             ref_assets=args.ref_assets,
             out_dir=args.out_dir,
             robot_uid=args.robot_uid,
+            libero_robot_uid=args.libero_robot_uid,
+            libero_camera_view=args.libero_camera_view,
             oracle_limit=args.oracle_limit,
         )
         print("Gate 0 tracking passed:", rep["gate0_tracking_passed"])

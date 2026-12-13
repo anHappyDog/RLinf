@@ -23,14 +23,25 @@ from evaluations.cross_sim.contract import (
     make_policy_obs,
 )
 from evaluations.cross_sim.libero_env import (
-    _assert_libero_runtime_contract,
+    LiberoCameraView,
     _check_libero_gripper_contact,
     _ensure_libero_importable,
     _get_libero_body_pos,
+    _make_libero_env,
+    _max_open_width_for_libero,
     _osc_pose_feedback_action,
     _resample_chunk_for_20hz,
+    _reset_libero_episode,
     _resolve_gripper_finger_geom_ids,
     _resolve_object_geom_ids,
+    _wrist_rotate_180_for_libero,
+)
+from evaluations.cross_sim.libero_robotiq_gripper import (
+    LIBERO_PANDA_UID,
+    LIBERO_ROBOTIQ_UID,
+    LiberoRobotUid,
+    get_libero_gripper_width_m,
+    resolve_libero_pad_geom_ids,
 )
 from evaluations.cross_sim.maniskill_env import (
     DEFAULT_ROBOT_UID,
@@ -235,20 +246,26 @@ def _maniskill_worker_main(
 
 def _libero_worker_main(
     conn: Any,
+    camera_view: LiberoCameraView,
+    robot_uid: LiberoRobotUid,
     state_mode: StateMode,
     max_steps: int,
 ) -> None:
     """Persistent LIBERO worker that reuses OffScreenRenderEnv per BDDL & skips intermediate renders."""
     _ensure_libero_importable()
     from libero.libero import benchmark, get_libero_path
-    from libero.libero.envs import OffScreenRenderEnv
 
     from rlinf.envs.sim.libero.venv import _set_camera_rendering
+
+    rotate_wrist = _wrist_rotate_180_for_libero(camera_view)
+    max_open_w = _max_open_width_for_libero(robot_uid)
+    cont_grip = robot_uid == LIBERO_ROBOTIQ_UID
 
     bench_cache: dict[str, Any] = {}
     cached_bddl: str | None = None
     cached_env: Any = None
     cached_fingers: tuple[set[int], set[int]] | None = None
+    cached_pads: tuple[int, int] | None = None
 
     try:
         while True:
@@ -280,28 +297,33 @@ def _libero_worker_main(
                 if cached_bddl != bddl_abs or cached_env is None:
                     if cached_env is not None:
                         cached_env.close()
-                    cached_env = OffScreenRenderEnv(
-                        bddl_file_name=bddl_abs, camera_heights=360, camera_widths=640
+                    cached_env = _make_libero_env(
+                        bddl_abs,
+                        robot_uid=robot_uid,
+                        camera_heights=360,
+                        camera_widths=640,
                     )
-                    _assert_libero_runtime_contract(cached_env)
                     cached_fingers = _resolve_gripper_finger_geom_ids(cached_env)
+                    cached_pads = resolve_libero_pad_geom_ids(cached_env)
                     cached_bddl = bddl_abs
                 env = cached_env
-                assert cached_fingers is not None
+                assert cached_fingers is not None and cached_pads is not None
                 left_gids, right_gids = cached_fingers
+                pad_gids = cached_pads
 
-                env.seed(int(case["task_id"]) * 100 + int(case["init_idx"]))
-                _set_camera_rendering(env, False)
-                env.reset()
-                env.set_init_state(init_states[int(case["init_idx"])])
-                obs = None
-                for s_i in range(10):
-                    _set_camera_rendering(env, s_i == 9)
-                    obs, _, _, _ = env.step([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])
+                obs = _reset_libero_episode(
+                    env,
+                    seed=int(case["task_id"]) * 100 + int(case["init_idx"]),
+                    init_state=init_states[int(case["init_idx"])],
+                    robot_uid=robot_uid,
+                    camera_view=camera_view,
+                    settle_steps=10,
+                    skip_intermediate_renders=True,
+                )
 
                 q0 = obs["robot0_joint_pos"].astype(np.float64)
-                gw0 = float(
-                    obs["robot0_gripper_qpos"][0] - obs["robot0_gripper_qpos"][1]
+                gw0 = get_libero_gripper_width_m(
+                    env, obs, robot_uid=robot_uid, pad_geom_ids=pad_gids
                 )
                 bounds_info = check_state_bounds(np.append(q0, gw0))
 
@@ -330,8 +352,8 @@ def _libero_worker_main(
                     p_cur = obs["robot0_eef_pos"].astype(np.float64)
                     r_cur = Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix()
                     q_cur = obs["robot0_joint_pos"].astype(np.float64)
-                    gw_cur = float(
-                        obs["robot0_gripper_qpos"][0] - obs["robot0_gripper_qpos"][1]
+                    gw_cur = get_libero_gripper_width_m(
+                        env, obs, robot_uid=robot_uid, pad_geom_ids=pad_gids
                     )
                     ext_rgb = np.ascontiguousarray(obs["agentview_image"][::-1])
                     wri_rgb_true = np.ascontiguousarray(
@@ -344,7 +366,7 @@ def _libero_worker_main(
                         joint_qpos7=q_cur,
                         gripper_width_m=gw_cur,
                         state_mode=state_mode,
-                        rotate_wrist_180=True,
+                        rotate_wrist_180=rotate_wrist,
                     )
                     conn.send(
                         {
@@ -371,7 +393,7 @@ def _libero_worker_main(
                         decoded.target_positions is not None
                         and decoded.target_rotations is not None
                     )
-                    cur_closedness = float(np.clip(1.0 - gw_cur / 0.08, 0.0, 1.0))
+                    cur_closedness = float(np.clip(1.0 - gw_cur / max_open_w, 0.0, 1.0))
                     pos_10, rot_10, grip_10 = _resample_chunk_for_20hz(
                         p_cur,
                         r_cur,
@@ -390,7 +412,12 @@ def _libero_worker_main(
                         cur_p = obs["robot0_eef_pos"].astype(np.float64)
                         cur_r = Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix()
                         act = _osc_pose_feedback_action(
-                            cur_p, cur_r, pos_10[k], rot_10[k], float(grip_10[k])
+                            cur_p,
+                            cur_r,
+                            pos_10[k],
+                            rot_10[k],
+                            float(grip_10[k]),
+                            continuous_gripper=cont_grip,
                         )
                         obs, _, _, _ = env.step(act)
                         step += 1
@@ -405,7 +432,11 @@ def _libero_worker_main(
                         )
                         if capture_frames and (step % 2 == 0):
                             e_f = obs["agentview_image"][::-1]
-                            w_f = obs["robot0_eye_in_hand_image"][:, ::-1]
+                            w_f = (
+                                obs["robot0_eye_in_hand_image"][:, ::-1]
+                                if rotate_wrist
+                                else obs["robot0_eye_in_hand_image"][::-1]
+                            )
                             frames.append(np.concatenate([e_f, w_f], axis=1))
                         if tracker.update(
                             tcp_pos=p_now,
@@ -425,6 +456,8 @@ def _libero_worker_main(
                         pass
                     cached_env = None
                     cached_bddl = None
+                    cached_fingers = None
+                    cached_pads = None
 
             if tracker is None:
                 tracker = LiftHoldTracker(
@@ -436,6 +469,8 @@ def _libero_worker_main(
                     "suite": case["suite"],
                     "prompt": case["prompt"],
                     "target_object": target_name,
+                    "camera_view": camera_view,
+                    "robot_uid": robot_uid,
                     "state_bounds": bounds_info,
                 },
                 "metrics": dataclasses.asdict(
@@ -459,7 +494,7 @@ def run_vectorized_eval(
     policy: Any,
     state_mode: StateMode,
     camera_view: CameraView,
-    robot_uid: RobotUid = DEFAULT_ROBOT_UID,
+    robot_uid: RobotUid | LiberoRobotUid | None = None,
     eval_seed: int,
     num_envs: int,
     pipeline_waves: int,
@@ -499,19 +534,24 @@ def run_vectorized_eval(
     ctx = mp.get_context("spawn")
     conns: list[Any] = []
     procs: list[Any] = []
+    eff_robot_uid: RobotUid | LiberoRobotUid = (
+        (DEFAULT_ROBOT_UID if env_name == "maniskill3" else LIBERO_PANDA_UID)
+        if robot_uid is None
+        else robot_uid
+    )
     max_steps = 300 if env_name == "maniskill3" else 400
     for _ in range(n_slots):
         parent_c, child_c = ctx.Pipe()
         if env_name == "maniskill3":
             proc = ctx.Process(
                 target=_maniskill_worker_main,
-                args=(child_c, camera_view, robot_uid, state_mode, max_steps),
+                args=(child_c, camera_view, eff_robot_uid, state_mode, max_steps),
                 daemon=True,
             )
         else:
             proc = ctx.Process(
                 target=_libero_worker_main,
-                args=(child_c, state_mode, max_steps),
+                args=(child_c, camera_view, eff_robot_uid, state_mode, max_steps),
                 daemon=True,
             )
         proc.start()
