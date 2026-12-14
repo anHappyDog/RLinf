@@ -237,6 +237,7 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         wrist_geom_aug: bool = False,
         wrist_geom_aug_scale: float = 1.0,
         image_crop_mode: str = "default",
+        image_target_size: int = 224,
         sim2real_photometric_aug: bool = False,
         external_bg_aug: bool = False,
         state_qpos_dropout_prob: float = 0.0,
@@ -275,6 +276,11 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         self.wrist_geom_aug = bool(wrist_geom_aug)
         self.wrist_geom_aug_scale = float(wrist_geom_aug_scale)
         self.image_crop_mode = str(image_crop_mode)
+        self.image_target_size = int(image_target_size)
+        if self.image_target_size <= 0:
+            raise ValueError(
+                f"Expected positive image_target_size, got {self.image_target_size}"
+            )
         self.sim2real_photometric_aug = bool(sim2real_photometric_aug)
         self.external_bg_aug = bool(external_bg_aug)
         self.state_qpos_dropout_prob = float(state_qpos_dropout_prob)
@@ -301,6 +307,8 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                 self.manifest_fingerprint += f":wrist_scale={self.wrist_geom_aug_scale}"
         if self.image_crop_mode != "default":
             self.manifest_fingerprint += f":crop={self.image_crop_mode}"
+        if self.image_target_size != 224:
+            self.manifest_fingerprint += f":img_size={self.image_target_size}"
         self.action_width = width
         self.time_grid = self.assets["normalization"].get("time_grid")
         self.camera_index_dir = (
@@ -737,12 +745,14 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                     post_crop_fn=apply_aug,
                     slot=slot,
                     crop_mode=self.image_crop_mode,
+                    target_size=self.image_target_size,
                 )
             else:
                 images[slot] = preprocess_molmo_image(
                     pixels,
                     slot=slot,
                     crop_mode=self.image_crop_mode,
+                    target_size=self.image_target_size,
                 )
             features[slot] = feature
         return images, features, heatmap

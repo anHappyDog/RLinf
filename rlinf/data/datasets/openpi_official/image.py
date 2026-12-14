@@ -104,9 +104,7 @@ def augment_sim2real_image(
             out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
         else:
             lut_u8 = np.clip(lut_f, 0.0, 255.0).astype(np.uint8)
-            out = np.asarray(
-                Image.fromarray(out).point(lut_u8.T.ravel().tolist())
-            )
+            out = np.asarray(Image.fromarray(out).point(lut_u8.T.ravel().tolist()))
         if rng.random() < 0.25:
             radius = float(rng.uniform(0.4, 1.1))
             out = np.asarray(
@@ -136,6 +134,47 @@ def crop_dimensions_for_slot(
     return (360, 360)
 
 
+def _resize_with_pad_pil(
+    image: Image.Image, height: int, width: int, method: int
+) -> Image.Image:
+    cur_width, cur_height = image.size
+    if cur_width == width and cur_height == height:
+        return image
+    ratio = max(cur_width / width, cur_height / height)
+    resized_height = int(cur_height / ratio)
+    resized_width = int(cur_width / ratio)
+    resized_image = image.resize((resized_width, resized_height), resample=method)
+    zero_image = Image.new(resized_image.mode, (width, height), 0)
+    pad_height = max(0, int((height - resized_height) / 2))
+    pad_width = max(0, int((width - resized_width) / 2))
+    zero_image.paste(resized_image, (pad_width, pad_height))
+    assert zero_image.size == (width, height)
+    return zero_image
+
+
+def _resize_with_pad(
+    images: np.ndarray, height: int, width: int, method: int = Image.BILINEAR
+) -> np.ndarray:
+    """PIL fallback matching ``openpi_client.image_tools.resize_with_pad``."""
+    try:
+        from openpi_client.image_tools import resize_with_pad
+
+        return resize_with_pad(images, height, width, method=method)
+    except ModuleNotFoundError:
+        pass
+    if images.shape[-3:-1] == (height, width):
+        return images
+    original_shape = images.shape
+    flat = images.reshape(-1, *original_shape[-3:])
+    resized = np.stack(
+        [
+            _resize_with_pad_pil(Image.fromarray(im), height, width, method)
+            for im in flat
+        ]
+    )
+    return resized.reshape(*original_shape[:-3], *resized.shape[-3:])
+
+
 # Crop primitive from allenai/MolmoBot, commit 33c0ca77bf6062a23d60ffd4a6859334c4a46d30,
 # molmobot_pi0/eval/utils.py. Keep its integer rounding and PIL interpolation.
 def preprocess_molmo_image(
@@ -144,15 +183,14 @@ def preprocess_molmo_image(
     post_crop_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     slot: str | None = None,
     crop_mode: str = "default",
+    target_size: int = 224,
 ) -> np.ndarray:
-    """Apply center crop (360x640 default or configured aspect) and 224x224 letterboxing."""
-    from openpi_client.image_tools import resize_with_pad
-
+    """Apply center crop (360x640 default or configured aspect) and square letterboxing."""
     crop_h, crop_w = crop_dimensions_for_slot(slot, crop_mode)
     cropped = _resize_with_crop(image, crop_h, crop_w)
     if post_crop_fn is not None:
         cropped = post_crop_fn(cropped)
-    return resize_with_pad(cropped, 224, 224)
+    return _resize_with_pad(cropped, int(target_size), int(target_size))
 
 
 def _resize_with_crop(images: np.ndarray, height: int, width: int) -> np.ndarray:

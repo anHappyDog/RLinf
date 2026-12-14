@@ -26,7 +26,11 @@ from gr00t.data.embodiment_tags import EmbodimentTag
 from gr00t.model.gr00t_n1d7.gr00t_n1d7 import Gr00tN1d7, Gr00tN1d7ActionHead
 from gr00t.model.gr00t_n1d7.processing_gr00t_n1d7 import Gr00tN1d7Processor
 from torch.distributions import Normal
-from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from transformers import (
+    Qwen3VLConfig,
+    Qwen3VLForConditionalGeneration,
+    Qwen3VLProcessor,
+)
 from transformers.feature_extraction_utils import BatchFeature
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
@@ -46,7 +50,16 @@ logger = get_logger()
 
 
 @contextmanager
-def redirect_qwen3_backbone_to_local(canonical_name: str, local_path: str | None):
+def redirect_qwen3_backbone_to_local(
+    canonical_name: str,
+    local_path: str | None,
+    *,
+    init_backbone_from_config: bool = False,
+):
+    if init_backbone_from_config and local_path is None:
+        raise ValueError(
+            "Config-only backbone initialization requires a local backbone path"
+        )
     if local_path is None:
         yield
         return
@@ -58,11 +71,23 @@ def redirect_qwen3_backbone_to_local(canonical_name: str, local_path: str | None
     original_model_from_pretrained = Qwen3VLForConditionalGeneration.from_pretrained
     original_processor_from_pretrained = Qwen3VLProcessor.from_pretrained
 
-    def _make_local_redirect(original):
+    def _make_local_redirect(original, *, model_weights: bool = False):
         def from_pretrained_with_local_redirect(model_name, *args, **kwargs):
             if str(model_name) == canonical_name:
                 model_name = str(local_path)
                 kwargs["local_files_only"] = True
+                if model_weights and init_backbone_from_config:
+                    config = Qwen3VLConfig.from_pretrained(
+                        model_name, local_files_only=True
+                    )
+                    construction_options = {
+                        key: kwargs[key]
+                        for key in ("torch_dtype", "dtype", "attn_implementation")
+                        if key in kwargs
+                    }
+                    return Qwen3VLForConditionalGeneration._from_config(
+                        config, **construction_options
+                    )
             return original(model_name, *args, **kwargs)
 
         return from_pretrained_with_local_redirect
@@ -74,7 +99,9 @@ def redirect_qwen3_backbone_to_local(canonical_name: str, local_path: str | None
         patch.object(
             Qwen3VLForConditionalGeneration,
             "from_pretrained",
-            side_effect=_make_local_redirect(original_model_from_pretrained),
+            side_effect=_make_local_redirect(
+                original_model_from_pretrained, model_weights=True
+            ),
         ),
         patch.object(
             Qwen3VLProcessor,
@@ -279,6 +306,11 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
         output_action_chunks: int = 1,
     ):
         super().__init__(config)
+        # Keep Beta concentration parameters in FP32 even when from_pretrained sets bf16 default dtype.
+        self.beta_dist = torch.distributions.Beta(
+            torch.tensor(float(config.noise_beta_alpha), dtype=torch.float32),
+            torch.tensor(float(config.noise_beta_beta), dtype=torch.float32),
+        )
         self.config = config
         self.rl_config = rl_head_config
         # Only set defaults if not already specified in config.
@@ -760,6 +792,7 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         denoising_steps: Optional[int] = None,
         obs_converter_type: str = "libero",
         output_action_chunks: int = 1,
+        init_backbone_from_config: bool = False,
         **kwargs,
     ):
         if isinstance(embodiment_tag, str):
@@ -783,11 +816,17 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         original_model_name = str(config.model_name)
 
         if backbone_model_path is not None:
-            logger.info(
-                "Loading backbone locally from %s with canonical model_name=%s",
-                backbone_model_path,
-                original_model_name,
-            )
+            if init_backbone_from_config:
+                logger.info(
+                    "Initializing backbone from local config %s; the GR00T checkpoint restores its weights",
+                    backbone_model_path,
+                )
+            else:
+                logger.info(
+                    "Loading backbone locally from %s with canonical model_name=%s",
+                    backbone_model_path,
+                    original_model_name,
+                )
         else:
             logger.info("Loading backbone from HuggingFace: %s", original_model_name)
 
@@ -797,7 +836,11 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         if kwargs:
             logger.warning("Ignoring unexpected kwargs: %s", sorted(kwargs))
 
-        with redirect_qwen3_backbone_to_local(original_model_name, backbone_model_path):
+        with redirect_qwen3_backbone_to_local(
+            original_model_name,
+            backbone_model_path,
+            init_backbone_from_config=init_backbone_from_config,
+        ):
             super().__init__(config, transformers_loading_kwargs=loading_kwargs)
 
             self._modality_config, self._modality_transform = (
@@ -917,8 +960,143 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
     def forward(self, forward_type=ForwardType.DEFAULT, **kwargs):
         if forward_type == ForwardType.DEFAULT:
             return self.default_forward(**kwargs)
+        elif forward_type == ForwardType.SFT:
+            return self.sft_forward(**kwargs)
         else:
             raise NotImplementedError
+
+    def sft_forward(
+        self,
+        data: dict[str, Any],
+        return_loss_statistics: bool = False,
+        loss_statistic_slices: tuple[slice, ...] = (slice(None),),
+        **kwargs: Any,
+    ) -> dict[str, torch.Tensor]:
+        """Train on the official collator output with the upstream masked FM loss."""
+        del kwargs
+        backbone_inputs, action_inputs = self.prepare_input(data["inputs"])
+        backbone_output = self.backbone(backbone_inputs)
+        output = Gr00tN1d7ActionHead.forward(
+            self.action_head, backbone_output, action_inputs
+        )
+        result: dict[str, torch.Tensor] = {"loss": output["loss"]}
+        if not return_loss_statistics:
+            return result
+
+        with torch.no_grad():
+            horizon = min(
+                int(self.output_action_chunks), int(output["action_loss"].shape[1])
+            )
+            action_dim = min(int(self.action_dim), int(output["action_loss"].shape[-1]))
+            # action_loss is already zeroed where action_mask == 0 in Gr00tN1d7ActionHead.
+            values = output["action_loss"][:, :horizon, :action_dim].detach().double()
+            mask = output["action_mask"][:, :horizon, :action_dim].detach() > 0
+            statistics = []
+            for component in loss_statistic_slices:
+                weights = mask[..., component]
+                counts = weights.sum(dim=(-2, -1))
+                sums = (
+                    values[..., component].masked_fill(~weights, 0.0).sum(dim=(-2, -1))
+                )
+                statistics.append(
+                    torch.stack(
+                        (sums / counts.clamp_min(1), counts > 0, counts), dim=-1
+                    )
+                )
+            result["loss_statistics"] = torch.stack(statistics, dim=1)
+        return result
+
+    @torch.no_grad()
+    def sample_canonical_actions(
+        self,
+        inputs: dict[str, Any],
+        *,
+        noise: torch.Tensor | None = None,
+        num_steps: int | None = None,
+    ) -> torch.Tensor:
+        """Run deterministic Euler flow-matching denoising with optional explicit noise."""
+        device = self.device
+        moved = {
+            k: v.to(device=device) if isinstance(v, torch.Tensor) else v
+            for k, v in inputs.items()
+        }
+        device_type = getattr(device, "type", "cpu")
+        autocast_context = (
+            torch.autocast(device_type=device_type, dtype=self.compute_dtype)
+            if device_type == "cuda"
+            else nullcontext()
+        )
+        with torch.inference_mode(), autocast_context:
+            backbone_inputs, action_inputs = self.prepare_input(moved)
+            backbone_output = self.backbone(backbone_inputs)
+            features = self.action_head._encode_features(backbone_output, action_inputs)
+            vl_embeds = features.backbone_features
+            state_features = features.state_features
+            embodiment_id = action_inputs.embodiment_id
+
+            batch_size = int(vl_embeds.shape[0])
+            expected_shape = (
+                batch_size,
+                int(self.action_head.action_horizon),
+                int(self.action_head.model_action_dim),
+            )
+            if noise is None:
+                actions = torch.randn(
+                    size=expected_shape, dtype=vl_embeds.dtype, device=device
+                )
+            else:
+                if tuple(noise.shape) != expected_shape:
+                    raise ValueError(
+                        f"Expected GR00T initial noise shape {expected_shape}, "
+                        f"got {tuple(noise.shape)}"
+                    )
+                actions = noise.to(device=device, dtype=vl_embeds.dtype).clone()
+
+            steps = (
+                int(self.action_head.num_inference_timesteps)
+                if num_steps is None
+                else int(num_steps)
+            )
+            if steps <= 0:
+                raise ValueError(f"Expected positive denoising steps, got {steps}")
+            dt = 1.0 / float(steps)
+
+            for step_idx in range(steps):
+                t_cont = step_idx / float(steps)
+                t_discretized = int(t_cont * self.action_head.num_timestep_buckets)
+                timesteps_tensor = torch.full(
+                    size=(batch_size,), fill_value=t_discretized, device=device
+                )
+                action_features = self.action_head.action_encoder(
+                    actions, timesteps_tensor, embodiment_id
+                )
+                if getattr(self.action_head.config, "add_pos_embed", False):
+                    pos_ids = torch.arange(
+                        action_features.shape[1], dtype=torch.long, device=device
+                    )
+                    pos_embs = self.action_head.position_embedding(pos_ids).unsqueeze(0)
+                    action_features = action_features + pos_embs
+
+                sa_embs = torch.cat((state_features, action_features), dim=1)
+                if getattr(self.action_head.config, "use_alternate_vl_dit", False):
+                    model_output = self.action_head.model(
+                        hidden_states=sa_embs,
+                        encoder_hidden_states=vl_embeds,
+                        timestep=timesteps_tensor,
+                        image_mask=backbone_output.image_mask,
+                        backbone_attention_mask=backbone_output.backbone_attention_mask,
+                    )
+                else:
+                    model_output = self.action_head.model(
+                        hidden_states=sa_embs,
+                        encoder_hidden_states=vl_embeds,
+                        timestep=timesteps_tensor,
+                    )
+                pred = self.action_head.action_decoder(model_output, embodiment_id)
+                pred_velocity = pred[:, -self.action_head.action_horizon :]
+                actions = actions + dt * pred_velocity
+
+        return actions.float()
 
     def default_forward(
         self,

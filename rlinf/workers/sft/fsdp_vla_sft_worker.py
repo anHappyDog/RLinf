@@ -426,6 +426,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
         model_type = SupportedModel(self.cfg.actor.model.model_type)
+        if model_type == SupportedModel.GR00T_N1D7:
+            from rlinf.data.datasets.gr00t import build_gr00t_sft_dataloader
+
+            return build_gr00t_sft_dataloader(
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+            )
         if model_type == SupportedModel.OPENPI_OFFICIAL or (
             model_type == SupportedModel.OPENPI
             and self.cfg.data.get("type") == "official_mixture"
@@ -552,7 +558,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                                 target_aux_totals = torch.zeros_like(stats)
                             target_aux_totals += stats
                             loss = output["action_loss"]
-                    count = batch["actions"].shape[0]
+                    count = (
+                        batch["inputs"]["action"].shape[0]
+                        if SupportedModel(self.cfg.actor.model.model_type)
+                        == SupportedModel.GR00T_N1D7
+                        else batch["actions"].shape[0]
+                    )
                     totals[0] += loss.detach().double() * count
                     totals[1] += count
             finally:
@@ -726,41 +737,90 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     (root / "data_transform_migrations.json").write_text(
                         json.dumps(self._data_transform_migrations, indent=2) + "\n"
                     )
-                model_path = Path(self.cfg.actor.model.model_path)
-                source_assets = next(
-                    model_path / directory
-                    for directory in (
-                        "assets",
-                        "upstream_assets",
-                        "actor/upstream_assets",
-                    )
-                    if (model_path / directory).is_dir()
+                is_gr00t_n1d7 = (
+                    SupportedModel(self.cfg.actor.model.model_type)
+                    == SupportedModel.GR00T_N1D7
                 )
-                shutil.copytree(
-                    source_assets,
-                    root / "upstream_assets",
-                    dirs_exist_ok=True,
-                )
-                if self.cfg.data.official.get("recipe") == "canonical_qtarget":
+                if is_gr00t_n1d7:
+                    from rlinf.data.datasets.gr00t import build_gr00t_sft_contract
                     from rlinf.data.datasets.openpi_official.qtarget import (
                         save_qtarget_assets,
                     )
 
+                    base_model = getattr(self.model, "module", self.model)
+                    base_model.config.save_pretrained(root)
+                    base_model._modality_transform.save_pretrained(root / "processor")
+                    dataset = self.data_loader.dataset
+                    image_crop_mode = getattr(dataset, "image_crop_mode", "default")
+                    image_target_size = int(getattr(dataset, "image_target_size", 256))
+                    disable_processor_aug = bool(
+                        getattr(dataset, "disable_processor_aug", True)
+                    )
                     save_qtarget_assets(
-                        self.data_loader.dataset.root,
+                        dataset.root,
                         root / "upstream_assets",
-                        image_crop_mode=getattr(
-                            self.data_loader.dataset, "image_crop_mode", "default"
+                        image_crop_mode=image_crop_mode,
+                    )
+                    norm = dataset.assets["normalization"]
+                    target_hz = (
+                        dataset.time_grid["target_hz"]
+                        if dataset.time_grid is not None
+                        else norm["target_recipe"].get("target_hz", "source_native")
+                    )
+                    gr00t_contract = build_gr00t_sft_contract(
+                        action_dim=dataset.action_width,
+                        action_horizon=dataset.action_horizon,
+                        action_representation=dataset.model_adapter.get(
+                            "action_representation", "absolute"
                         ),
+                        target_hz=target_hz,
+                        image_crop_mode=image_crop_mode,
+                        image_target_size=image_target_size,
+                        disable_processor_aug=disable_processor_aug,
+                        backbone_model_name=str(
+                            getattr(base_model.config, "model_name", "")
+                        )
+                        or None,
                     )
-                if self.cfg.data.official.get("recipe") == "realized_trajectory":
-                    from rlinf.models.embodiment.openpi_official.trajectory import (
-                        save_trajectory_assets,
+                    (root / "upstream_assets" / "gr00t_sft_contract.json").write_text(
+                        json.dumps(gr00t_contract, indent=2) + "\n"
                     )
+                else:
+                    model_path = Path(self.cfg.actor.model.model_path)
+                    source_assets = next(
+                        model_path / directory
+                        for directory in (
+                            "assets",
+                            "upstream_assets",
+                            "actor/upstream_assets",
+                        )
+                        if (model_path / directory).is_dir()
+                    )
+                    shutil.copytree(
+                        source_assets,
+                        root / "upstream_assets",
+                        dirs_exist_ok=True,
+                    )
+                    if self.cfg.data.official.get("recipe") == "canonical_qtarget":
+                        from rlinf.data.datasets.openpi_official.qtarget import (
+                            save_qtarget_assets,
+                        )
 
-                    save_trajectory_assets(
-                        self.data_loader.dataset.root, root / "upstream_assets"
-                    )
+                        save_qtarget_assets(
+                            self.data_loader.dataset.root,
+                            root / "upstream_assets",
+                            image_crop_mode=getattr(
+                                self.data_loader.dataset, "image_crop_mode", "default"
+                            ),
+                        )
+                    if self.cfg.data.official.get("recipe") == "realized_trajectory":
+                        from rlinf.models.embodiment.openpi_official.trajectory import (
+                            save_trajectory_assets,
+                        )
+
+                        save_trajectory_assets(
+                            self.data_loader.dataset.root, root / "upstream_assets"
+                        )
 
         if self.cfg.data.get("type") == "mixture":
             exposures = [None] * self._world_size

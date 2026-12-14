@@ -1144,6 +1144,21 @@ def validate_train_config(
                 "expected 0 <= start <= end < 18."
             )
 
+    model_type = str(_safe_select(cfg, "actor.model.model_type", default="openpi"))
+    gr00t_has_frozen = False
+    if model_type == "gr00t_n1d7":
+        gr00t_sft = _safe_select(cfg, "actor.model.sft", default=None) or {}
+        gr00t_has_frozen = any(
+            not bool(gr00t_sft.get(name, True))
+            for name in (
+                "tune_llm",
+                "tune_visual",
+                "tune_projector",
+                "tune_diffusion_model",
+                "tune_vlln",
+            )
+        )
+
     has_frozen_params = any(
         (
             freeze_vision,
@@ -1152,6 +1167,7 @@ def validate_train_config(
             report.vlm_freeze_start is not None,
             report.vlm_freeze_end is not None,
             sm_enabled,
+            gr00t_has_frozen,
         )
     )
     ignore_frozen = bool(
@@ -1163,8 +1179,7 @@ def validate_train_config(
     if ignore_frozen and not has_frozen_params:
         errs.append(
             "[Layer 2: Train] actor.fsdp_config.ignore_frozen_submodules=true is set, "
-            "but NO frozen parameters exist in actor.model.openpi "
-            "(freeze_vision/freeze_vision_head/freeze_vlm_embedder/vlm_freeze_layer_* are all inactive)."
+            "but NO frozen parameters exist in the model configuration."
         )
     if ignore_frozen:
         fsdp_strategy = str(
@@ -1380,6 +1395,8 @@ def validate_cross_config(
         )
 
     # 3b. actor.model.openpi.qtarget_manifest_dir resolves to data.train_data_paths
+    model_type = str(_safe_select(cfg, "actor.model.model_type", default="openpi"))
+    is_gr00t_n1d7 = model_type == "gr00t_n1d7"
     raw_train_path = _safe_select(cfg, "data.train_data_paths", default=None)
     raw_qtarget_dir = _safe_select(
         cfg, "actor.model.openpi.qtarget_manifest_dir", default=None
@@ -1398,7 +1415,43 @@ def validate_cross_config(
             f"[Layer 3: Cross] data.train_data_paths must be a single path string "
             f"for canonical_qtarget SFT, got {type(raw_train_path).__name__}."
         )
-    if qtarget_path is not None and train_path is not None:
+    if is_gr00t_n1d7:
+        report.qtarget_manifest_matches_train_path = train_path is not None
+        raw_backbone = _safe_select(
+            cfg, "actor.model.backbone_model_path", default=None
+        )
+        backbone_path = _as_path_or_none(raw_backbone)
+        init_from_cfg = bool(
+            _safe_select(cfg, "actor.model.init_backbone_from_config", default=False)
+        )
+        if init_from_cfg and backbone_path is None:
+            errs.append(
+                "[Layer 3: Cross] actor.model.init_backbone_from_config=true requires "
+                "actor.model.backbone_model_path to be set."
+            )
+        elif backbone_path is not None and not backbone_path.is_dir():
+            errs.append(
+                f"[Layer 3: Cross] actor.model.backbone_model_path does not exist: "
+                f"{backbone_path}."
+            )
+        gr00t_sft = _safe_select(cfg, "actor.model.sft", default=None) or {}
+        if not bool(gr00t_sft.get("disable_processor_aug", True)):
+            errs.append(
+                "[Layer 3: Cross] GR00T canonical_qtarget SFT requires "
+                "actor.model.sft.disable_processor_aug=true to avoid double image augmentation."
+            )
+        proc_state_drop = float(gr00t_sft.get("state_dropout_prob", 0.0) or 0.0)
+        qpos_drop = float(
+            _safe_select(cfg, "data.official.state_qpos_dropout_prob", default=0.0)
+            or 0.0
+        )
+        if proc_state_drop > 0.0 and qpos_drop > 0.0:
+            errs.append(
+                "[Layer 3: Cross] Double state dropout detected: "
+                f"actor.model.sft.state_dropout_prob={proc_state_drop} and "
+                f"data.official.state_qpos_dropout_prob={qpos_drop} cannot both be > 0."
+            )
+    elif qtarget_path is not None and train_path is not None:
         qt_resolved = qtarget_path.resolve()
         tp_resolved = train_path.resolve()
         report.qtarget_manifest_matches_train_path = qt_resolved == tp_resolved
@@ -1548,7 +1601,7 @@ def validate_cross_config(
         and int(vlm_f0) == 0
         and int(vlm_f1) == 17
     )
-    should_audit_tensors = (
+    should_audit_tensors = (not is_gr00t_n1d7) and (
         stage1_ckpt is not None
         or effective_base_ckpt is not None
         or (is_full_weights_ckpt and is_stage2_frozen)
