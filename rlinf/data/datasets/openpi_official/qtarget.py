@@ -36,7 +36,7 @@ from .action_space import (
     ee_local_to_base_delta,
     encode_actions,
 )
-from .image import PI05_IMAGE_KEYS
+from .image import PI05_IMAGE_KEYS, camera_feature, camera_role
 
 SLOTS = PI05_IMAGE_KEYS
 OFFICIAL_FULL32_LOSS_CONTRACT = {
@@ -128,6 +128,41 @@ RECIPE = {
     "state_mask": "zero after normalization; no model mask channel",
     "prompt": "original task only",
 }
+
+
+def _resolve_prompt_for_camera(
+    row: dict[str, Any], camera_features: dict[str, str]
+) -> str:
+    """Select camera-aligned prompt for ``base_0_rgb`` when per-camera prompts exist."""
+    task_by_camera = row.get("task_by_camera")
+    if not isinstance(task_by_camera, dict) or not task_by_camera:
+        task_by_camera = {
+            role: row[key]
+            for role, key in (
+                ("primary", "task_primary"),
+                ("auxiliary", "task_auxiliary"),
+            )
+            if isinstance(row.get(key), str) and row.get(key).strip()
+        }
+        if not task_by_camera:
+            return row["task"]
+    base_feature = camera_features.get("base_0_rgb", "")
+    if base_feature:
+        direct = task_by_camera.get(base_feature)
+        if isinstance(direct, str) and direct.strip():
+            return direct
+        external_features = [
+            camera_feature(video)
+            for video in (row.get("videos") or {}).values()
+            if camera_role(video) == "external"
+        ]
+        for role_name, feat in zip(("primary", "auxiliary"), external_features):
+            if feat == base_feature:
+                prompt = task_by_camera.get(role_name)
+                if isinstance(prompt, str) and prompt.strip():
+                    return prompt
+                return row["task"]
+    return row["task"]
 
 
 def _apply_model_transform(
@@ -522,7 +557,7 @@ class CanonicalQtargetDataset(MixtureSftDataset):
                 for slot in SLOTS
             },
             "image_mask": {slot: slot in images for slot in SLOTS},
-            "prompt": row["task"],
+            "prompt": _resolve_prompt_for_camera(row, camera_features),
         }
         if self.target_cue_path is not None:
             from rlinf.data.datasets.openpi_official.target_cue import TARGET_PROMPT
