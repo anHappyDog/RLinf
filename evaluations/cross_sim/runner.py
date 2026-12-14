@@ -57,11 +57,14 @@ from evaluations.cross_sim.maniskill_env import (
     settle_maniskill_env,
 )
 from evaluations.cross_sim.vec_eval import run_vectorized_eval
-from evaluations.vla_sim.policy import VlaSimPolicy, prepare_qtarget_obs_dict
+from evaluations.vla_sim.policy import (
+    load_vla_sim_policy,
+    prepare_qtarget_obs_dict,
+)
 from evaluations.vla_sim.rollout import EE_LOCAL_REPRESENTATION
 
 
-def _assert_policy_contract(policy: VlaSimPolicy) -> None:
+def _assert_policy_contract(policy: Any) -> None:
     """Ensure checkpoint action representation matches ``decode_d18_ee_local_for_panda``."""
     if policy.action_representation != EE_LOCAL_REPRESENTATION:
         raise ValueError(
@@ -154,9 +157,10 @@ def run_preflight(
     *,
     ms_panel_path: Path,
     lib_panel_path: Path,
-    model_path: Path,
-    ref_assets: Path,
+    model_path: Path | str,
+    ref_assets: Path | None,
     out_dir: Path,
+    backbone_model_path: Path | None = None,
     robot_uid: RobotUid = DEFAULT_ROBOT_UID,
     libero_robot_uid: LiberoRobotUid = LIBERO_PANDA_UID,
     libero_camera_view: LiberoCameraView = "native",
@@ -177,10 +181,11 @@ def run_preflight(
         camera_view=libero_camera_view,
     )
 
-    policy = VlaSimPolicy(
+    policy = load_vla_sim_policy(
         model_path=model_path,
         attention_backend="flash_attention_2",
         ref_assets_path=ref_assets,
+        backbone_model_path=backbone_model_path,
         precision="bf16",
     )
     _assert_policy_contract(policy)
@@ -458,9 +463,10 @@ def run_eval(
     env_name: Literal["maniskill3", "libero"],
     panel_path: Path,
     label: str,
-    model_path: Path,
-    ref_assets: Path,
+    model_path: Path | str,
+    ref_assets: Path | None,
     out_dir: Path,
+    backbone_model_path: Path | None = None,
     state_mode: StateMode = "real_qpos",
     camera_view: CameraView = "native",
     robot_uid: str | None = None,
@@ -483,10 +489,11 @@ def run_eval(
         raise ValueError(f"Expected positive --num-envs, got {eff_num_envs}")
 
     t0 = time.monotonic()
-    policy = VlaSimPolicy(
+    policy = load_vla_sim_policy(
         model_path=model_path,
         attention_backend="flash_attention_2",
         ref_assets_path=ref_assets,
+        backbone_model_path=backbone_model_path,
         precision="bf16",
     )
     _assert_policy_contract(policy)
@@ -586,7 +593,7 @@ def run_eval(
                 "label": label,
                 "model_path": str(model_path),
                 "policy_metadata": policy.metadata,
-                "ref_assets": str(ref_assets),
+                "ref_assets": str(ref_assets) if ref_assets is not None else None,
                 "panel_path": str(panel_path),
                 "panel_sha256": panel_sha,
                 "state_mode": state_mode,
@@ -623,8 +630,14 @@ def main() -> int:
     p_pf = sub.add_parser("preflight")
     p_pf.add_argument("--ms-panel", type=Path, required=True)
     p_pf.add_argument("--lib-panel", type=Path, required=True)
-    p_pf.add_argument("--model", type=Path, required=True)
-    p_pf.add_argument("--ref-assets", type=Path, required=True)
+    p_pf.add_argument(
+        "--model",
+        type=str,
+        required=True,
+        help="Local checkpoint path or bridge endpoint (http://<host>:<port> or unix:///path).",
+    )
+    p_pf.add_argument("--ref-assets", type=Path, default=None)
+    p_pf.add_argument("--backbone-model-path", type=Path, default=None)
     p_pf.add_argument("--out-dir", type=Path, required=True)
     p_pf.add_argument(
         "--robot-uid",
@@ -647,8 +660,14 @@ def main() -> int:
     p_ev.add_argument("--env", choices=("maniskill3", "libero"), required=True)
     p_ev.add_argument("--panel", type=Path, required=True)
     p_ev.add_argument("--label", required=True)
-    p_ev.add_argument("--model", type=Path, required=True)
-    p_ev.add_argument("--ref-assets", type=Path, required=True)
+    p_ev.add_argument(
+        "--model",
+        type=str,
+        required=True,
+        help="Local checkpoint path or bridge endpoint (http://<host>:<port> or unix:///path).",
+    )
+    p_ev.add_argument("--ref-assets", type=Path, default=None)
+    p_ev.add_argument("--backbone-model-path", type=Path, default=None)
     p_ev.add_argument("--out-dir", type=Path, required=True)
     p_ev.add_argument(
         "--state-mode",
@@ -691,6 +710,7 @@ def main() -> int:
             model_path=args.model,
             ref_assets=args.ref_assets,
             out_dir=args.out_dir,
+            backbone_model_path=args.backbone_model_path,
             robot_uid=args.robot_uid,
             libero_robot_uid=args.libero_robot_uid,
             libero_camera_view=args.libero_camera_view,
@@ -719,6 +739,7 @@ def main() -> int:
             model_path=args.model,
             ref_assets=args.ref_assets,
             out_dir=args.out_dir,
+            backbone_model_path=args.backbone_model_path,
             state_mode=args.state_mode,
             camera_view=args.camera_view,
             robot_uid=args.robot_uid,

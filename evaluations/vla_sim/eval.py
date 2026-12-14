@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import inspect
 import json
 import multiprocessing as mp
 import os
@@ -48,7 +47,9 @@ def now_utc() -> str:
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
     tmp.replace(path)
 
 
@@ -108,13 +109,17 @@ def partition_remote_gpus(
         raise ValueError("local_gpus must be non-empty")
     raw_rem = [str(g).strip() for g in remote_gpus if str(g).strip()]
     if not raw_rem:
-        raise ValueError("--isaac-remote-gpus must be non-empty when remote rendering is enabled")
+        raise ValueError(
+            "--isaac-remote-gpus must be non-empty when remote rendering is enabled"
+        )
     rem: list[str] = []
     for g in raw_rem:
         try:
             gi = int(g)
         except ValueError as exc:
-            raise ValueError(f"Non-integer GPU ID in --isaac-remote-gpus: {g!r}") from exc
+            raise ValueError(
+                f"Non-integer GPU ID in --isaac-remote-gpus: {g!r}"
+            ) from exc
         if gi < 0:
             raise ValueError(f"Negative GPU ID in --isaac-remote-gpus: {g!r}")
         rem.append(str(gi))
@@ -191,7 +196,9 @@ def _resize_rgb_to_height(img: np.ndarray, target_h: int) -> np.ndarray:
         return cv2.resize(img, (new_w, int(target_h)), interpolation=cv2.INTER_LINEAR)
 
 
-def _write_diagnostic_video(frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4) -> None:
+def _write_diagnostic_video(
+    frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4
+) -> None:
     if not frames:
         return
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +374,9 @@ def _env_child_main(
             if msg is None or msg.get("cmd") == "shutdown":
                 break
             if msg.get("cmd") != "start_case":
-                raise RuntimeError(f"Unexpected command in env child: {msg.get('cmd')!r}")
+                raise RuntimeError(
+                    f"Unexpected command in env child: {msg.get('cmd')!r}"
+                )
 
             case = msg["case"]
             eval_seed = int(msg["eval_seed"])
@@ -394,7 +403,9 @@ def _env_child_main(
                     verify=True,
                 ) as ctx:
                     rtx_camera_slots = (
-                        _resolve_rtx_camera_slots(isaac_rtx_cameras, int(eff_cfg["cams"]))
+                        _resolve_rtx_camera_slots(
+                            isaac_rtx_cameras, int(eff_cfg["cams"])
+                        )
                         if use_isaac_rtx
                         else None
                     )
@@ -416,7 +427,9 @@ def _env_child_main(
                         blackout_wrist=bool(eff_cfg["blackout_wrist"]),
                         save_video=bool(eff_cfg["save_video"]) and not use_isaac_rtx,
                         render_observations=not use_isaac_rtx,
-                        asset_cache_dir=isaac_asset_cache_dir if use_isaac_rtx else None,
+                        asset_cache_dir=isaac_asset_cache_dir
+                        if use_isaac_rtx
+                        else None,
                         scene_id=f"{case['case_id']}__{eval_seed}",
                         capture_real_for_video=bool(eff_cfg["save_video"]),
                         rtx_camera_slots=rtx_camera_slots,
@@ -424,7 +437,14 @@ def _env_child_main(
                     )
                     obs = session.get_observation()
                     gen = 0
-                    conn.send({"status": "obs", "case_id": case["case_id"], "gen": gen, "obs": obs})
+                    conn.send(
+                        {
+                            "status": "obs",
+                            "case_id": case["case_id"],
+                            "gen": gen,
+                            "obs": obs,
+                        }
+                    )
 
                     while True:
                         step_msg = conn.recv()
@@ -435,7 +455,11 @@ def _env_child_main(
                         gen += 1
                         if done:
                             assert res is not None
-                            if not use_isaac_rtx and case_video_dir is not None and res.video_frames:
+                            if (
+                                not use_isaac_rtx
+                                and case_video_dir is not None
+                                and res.video_frames
+                            ):
                                 _write_diagnostic_video(
                                     res.video_frames,
                                     case_video_dir / f"{case['case_id']}.mp4",
@@ -520,32 +544,30 @@ def _configure_gpu_worker_env(
 
 
 def _load_worker_policy(model_cfg: dict[str, Any]) -> Any:
-    """Load one ``VlaSimPolicy`` on ``cuda:0`` for the worker's pinned physical GPU."""
-    from evaluations.vla_sim.policy import VlaSimPolicy
+    """Load one policy (Pi0.5, GR00T-N1.7, or remote bridge) on ``cuda:0``."""
+    from evaluations.vla_sim.policy import load_vla_sim_policy
 
     flow_time_wrist_route_mode = str(
         model_cfg.get("flow_time_wrist_route", "none") or "none"
     )
     flow_time_wrist_tau = float(model_cfg.get("flow_time_wrist_tau", 0.6303))
+    raw_num_steps = model_cfg.get("num_steps")
     policy_kwargs: dict[str, Any] = {
         "device": "cuda:0",
         "exec_chunk": int(model_cfg["exec_chunk"]),
-        "num_steps": int(model_cfg["num_steps"]),
+        "num_steps": int(raw_num_steps) if raw_num_steps is not None else None,
         "attention_backend": str(model_cfg["attention_backend"]),
         "merge_mode": model_cfg["merge_mode"],
         "base_ckpt": model_cfg["base_ckpt"],
         "ref_assets_path": model_cfg["ref_assets_path"],
+        "backbone_model_path": model_cfg.get("backbone_model_path"),
         "torch_compile": bool(model_cfg.get("torch_compile", False)),
-    }
-    if (
-        flow_time_wrist_route_mode != "none"
-        or "flow_time_wrist_route" in inspect.signature(VlaSimPolicy.__init__).parameters
-    ):
-        policy_kwargs["flow_time_wrist_route"] = (
+        "flow_time_wrist_route": (
             flow_time_wrist_route_mode,
             flow_time_wrist_tau,
-        )
-    return VlaSimPolicy(model_cfg["model_path"], **policy_kwargs)
+        ),
+    }
+    return load_vla_sim_policy(model_cfg["model_path"], **policy_kwargs)
 
 
 def _spawn_env_children(
@@ -1198,14 +1220,28 @@ def _bucket_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
 def _aggregate_suite(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(records)
     succ = sum(1 for r in records if r["strict_success"])
-    approach_10 = sum(1 for r in records if (r.get("telemetry") or {}).get("approach_10cm"))
-    approach_5 = sum(1 for r in records if (r.get("telemetry") or {}).get("approach_5cm"))
-    contact = sum(
-        1 for r in records if (r.get("telemetry") or {}).get("correct_target_contact_ever")
+    approach_10 = sum(
+        1 for r in records if (r.get("telemetry") or {}).get("approach_10cm")
     )
-    wrong_lift = sum(1 for r in records if (r.get("telemetry") or {}).get("wrong_object_lift"))
-    pol_fail = sum(1 for r in records if str(r["failure_mode"]).startswith("policy_action_failure:"))
-    sim_fail = sum(1 for r in records if str(r["failure_mode"]).startswith("simulation_failure:"))
+    approach_5 = sum(
+        1 for r in records if (r.get("telemetry") or {}).get("approach_5cm")
+    )
+    contact = sum(
+        1
+        for r in records
+        if (r.get("telemetry") or {}).get("correct_target_contact_ever")
+    )
+    wrong_lift = sum(
+        1 for r in records if (r.get("telemetry") or {}).get("wrong_object_lift")
+    )
+    pol_fail = sum(
+        1
+        for r in records
+        if str(r["failure_mode"]).startswith("policy_action_failure:")
+    )
+    sim_fail = sum(
+        1 for r in records if str(r["failure_mode"]).startswith("simulation_failure:")
+    )
 
     by_regime_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     fail_counter: Counter[str] = Counter()
@@ -1229,13 +1265,17 @@ def _aggregate_suite(suite: str, records: list[dict[str, Any]]) -> dict[str, Any
         "wrong_object_lift_rate": _rate(wrong_lift, n),
         "policy_action_failure": pol_fail,
         "simulation_failure": sim_fail,
-        "mean_steps": round(float(np.mean([r["steps"] for r in records])), 2) if n else 0.0,
+        "mean_steps": round(float(np.mean([r["steps"] for r in records])), 2)
+        if n
+        else 0.0,
         "mean_ik_fallback_steps": round(
             float(np.mean([r["ik_fallback_steps"] for r in records])), 2
         )
         if n
         else 0.0,
-        "by_pose_regime": {k: _bucket_summary(v) for k, v in sorted(by_regime_groups.items())},
+        "by_pose_regime": {
+            k: _bucket_summary(v) for k, v in sorted(by_regime_groups.items())
+        },
         "failure_breakdown": dict(sorted(fail_counter.items())),
         "failure_bucket_breakdown": dict(sorted(bucket_counter.items())),
     }
@@ -1274,8 +1314,12 @@ def _aggregate_suite(suite: str, records: list[dict[str, Any]]) -> dict[str, Any
                     pair_wrong_picked += 1
 
         total_pairs = sum(1 for p_recs in pairs.values() if len(p_recs) == 2)
-        out["by_sub_bucket"] = {k: _bucket_summary(v) for k, v in sorted(by_sub.items())}
-        out["by_target_asset"] = {k: _bucket_summary(v) for k, v in sorted(by_asset.items())}
+        out["by_sub_bucket"] = {
+            k: _bucket_summary(v) for k, v in sorted(by_sub.items())
+        }
+        out["by_target_asset"] = {
+            k: _bucket_summary(v) for k, v in sorted(by_asset.items())
+        }
         out["target_switch_pairs"] = {
             "total_pairs": total_pairs,
             "both_targets_strict_success": both_ok,
@@ -1298,7 +1342,9 @@ def _aggregate_suite(suite: str, records: list[dict[str, Any]]) -> dict[str, Any
             "wrist_fov_in": _bucket_summary(by_fov.get("wrist_fov_in", [])),
             "wrist_fov_out": _bucket_summary(by_fov.get("wrist_fov_out", [])),
         }
-        out["by_receptacle_type"] = {k: _bucket_summary(v) for k, v in sorted(by_rec.items())}
+        out["by_receptacle_type"] = {
+            k: _bucket_summary(v) for k, v in sorted(by_rec.items())
+        }
         out["by_split"] = {
             "id": _bucket_summary(by_split.get("id", [])),
             "ood": _bucket_summary(by_split.get("ood", [])),
@@ -1321,8 +1367,12 @@ def _aggregate_suite(suite: str, records: list[dict[str, Any]]) -> dict[str, Any
             "ood_precision": _bucket_summary(by_split.get("ood_precision", [])),
             "ood_visual": _bucket_summary(by_split.get("ood_visual", [])),
         }
-        out["mean_xy_offset_m"] = round(float(np.mean(xy_offsets)), 5) if xy_offsets else None
-        out["mean_settle_drift_m"] = round(float(np.mean(drifts)), 5) if drifts else None
+        out["mean_xy_offset_m"] = (
+            round(float(np.mean(xy_offsets)), 5) if xy_offsets else None
+        )
+        out["mean_settle_drift_m"] = (
+            round(float(np.mean(drifts)), 5) if drifts else None
+        )
 
     return out
 
@@ -1363,10 +1413,14 @@ def build_eval_report(
         1 for r in case_results if (r.get("telemetry") or {}).get("wrong_object_lift")
     )
     total_pol_fail = sum(
-        1 for r in case_results if str(r["failure_mode"]).startswith("policy_action_failure:")
+        1
+        for r in case_results
+        if str(r["failure_mode"]).startswith("policy_action_failure:")
     )
     total_sim_fail = sum(
-        1 for r in case_results if str(r["failure_mode"]).startswith("simulation_failure:")
+        1
+        for r in case_results
+        if str(r["failure_mode"]).startswith("simulation_failure:")
     )
     overall_fail_breakdown = Counter(
         str(r["failure_mode"]) for r in case_results if not r["strict_success"]
@@ -1380,7 +1434,9 @@ def build_eval_report(
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "evaluated_at": now_utc(),
-        "git_provenance": git_provenance if git_provenance is not None else collect_git_provenance(),
+        "git_provenance": git_provenance
+        if git_provenance is not None
+        else collect_git_provenance(),
         "model": {"name": model_name, **policy_meta},
         "panel": {
             "path": str(panel_path),
@@ -1394,7 +1450,9 @@ def build_eval_report(
             "trials": total_trials,
             "strict_success": total_succ,
             "strict_success_rate": _rate(total_succ, total_trials),
-            "macro_suite_success_rate": round(float(np.mean(suite_rates)), 5) if suite_rates else 0.0,
+            "macro_suite_success_rate": round(float(np.mean(suite_rates)), 5)
+            if suite_rates
+            else 0.0,
             "approach_5cm_rate": _rate(total_approach_5, total_trials),
             "wrong_object_lift": total_wrong,
             "policy_action_failure": total_pol_fail,
@@ -1415,11 +1473,15 @@ def _filter_panel_cases(
     limit: int | None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     all_cases = list(panel_data["cases"])
-    available_suites = [s for s in SUITE_ORDER if any(c["suite"] == s for c in all_cases)]
+    available_suites = [
+        s for s in SUITE_ORDER if any(c["suite"] == s for c in all_cases)
+    ]
     if suites:
         unknown = [s for s in suites if s not in SUITE_ORDER]
         if unknown:
-            raise ValueError(f"Unknown --suites entries: {unknown}; expected subset of {SUITE_ORDER}")
+            raise ValueError(
+                f"Unknown --suites entries: {unknown}; expected subset of {SUITE_ORDER}"
+            )
         selected_suites = [s for s in SUITE_ORDER if s in suites]
         filtered = [c for c in all_cases if c["suite"] in selected_suites]
     else:
@@ -1543,13 +1605,15 @@ def _resolve_run_settings(
                     f"Remote Isaac RTX mode requires non-empty {', '.join(missing_remote)}"
                 )
             if remote_ssh_port <= 0:
-                raise ValueError(f"--isaac-remote-ssh-port must be > 0, got {remote_ssh_port}")
+                raise ValueError(
+                    f"--isaac-remote-ssh-port must be > 0, got {remote_ssh_port}"
+                )
             if remote_port_base <= 0:
-                raise ValueError(f"--isaac-remote-port-base must be > 0, got {remote_port_base}")
+                raise ValueError(
+                    f"--isaac-remote-port-base must be > 0, got {remote_port_base}"
+                )
             slices = partition_remote_gpus(gpus, remote_gpus_list)
-            remote_gpu_map = {
-                g: sl for g, sl in zip(gpus, slices, strict=True)
-            }
+            remote_gpu_map = dict(zip(gpus, slices, strict=True))
 
     return {
         "asset_overrides": asset_overrides or None,
@@ -1594,7 +1658,7 @@ def _build_eval_config(
         "controller": str(args.controller),
         "max_joint_delta_rad": float(args.max_joint_delta_rad),
         "exec_chunk": int(args.exec_chunk),
-        "num_steps": int(args.num_steps),
+        "num_steps": int(args.num_steps) if args.num_steps is not None else None,
         "attention_backend": str(args.attention_backend),
         "torch_compile": settings["torch_compile"],
         "flow_time_wrist_route": settings["flow_time_wrist_route"],
@@ -1673,7 +1737,7 @@ def _collect_worker_outputs(
 
 def _make_worker_model_cfg(
     *,
-    model_path: Path,
+    model_path: Path | str,
     merge_mode: str | None,
     base_ckpt: Path | None,
     args: argparse.Namespace,
@@ -1681,13 +1745,17 @@ def _make_worker_model_cfg(
     video_dir: str | None,
     assigned_remote_gpus: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    raw_backbone = getattr(args, "backbone_model_path", None)
     return {
         "model_path": str(model_path),
         "merge_mode": merge_mode,
         "base_ckpt": str(base_ckpt) if base_ckpt is not None else None,
-        "ref_assets_path": str(args.ref_assets) if args.ref_assets is not None else None,
+        "ref_assets_path": str(args.ref_assets)
+        if args.ref_assets is not None
+        else None,
+        "backbone_model_path": str(raw_backbone) if raw_backbone is not None else None,
         "exec_chunk": int(args.exec_chunk),
-        "num_steps": int(args.num_steps),
+        "num_steps": int(args.num_steps) if args.num_steps is not None else None,
         "attention_backend": str(args.attention_backend),
         "controller": str(args.controller),
         "max_joint_delta_rad": float(args.max_joint_delta_rad),
@@ -1739,7 +1807,9 @@ def _finalize_model_report(
     by_case_id: dict[str, dict[str, Any]] = {}
     for wout in worker_outputs:
         if "error" in wout:
-            raise RuntimeError(f"GPU {wout.get('gpu_id')} worker error: {wout['error']}")
+            raise RuntimeError(
+                f"GPU {wout.get('gpu_id')} worker error: {wout['error']}"
+            )
         if policy_meta is None:
             policy_meta = wout["policy_meta"]
         for rec in wout["cases"]:
@@ -1762,8 +1832,8 @@ def _finalize_model_report(
     ov = report["overall"]
     print(
         f"[{now_utc()}] [vla_sim] {model_name}: "
-        f"strict={ov['strict_success']}/{ov['trials']} ({ov['strict_success_rate']*100:.1f}%) "
-        f"macro={ov['macro_suite_success_rate']*100:.1f}% "
+        f"strict={ov['strict_success']}/{ov['trials']} ({ov['strict_success_rate'] * 100:.1f}%) "
+        f"macro={ov['macro_suite_success_rate'] * 100:.1f}% "
         f"wrong_lift={ov['wrong_object_lift']} pol_fail={ov['policy_action_failure']} "
         f"sim_fail={ov['simulation_failure']} ({wall_s:.1f}s) -> {output_path}",
         flush=True,
@@ -1774,7 +1844,7 @@ def _finalize_model_report(
 def evaluate_single_model(
     *,
     model_name: str,
-    model_path: Path,
+    model_path: Path | str,
     merge_mode: str | None,
     base_ckpt: Path | None,
     panel_path: Path,
@@ -1791,12 +1861,16 @@ def evaluate_single_model(
     settings = _resolve_run_settings(args, gpus)
 
     # Sort descending by max_steps for round-robin sharding across GPUs (prevents long-tail stragglers).
-    sorted_cases = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
+    sorted_cases = sorted(
+        cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"]))
+    )
     shards: list[list[dict[str, Any]]] = [[] for _ in gpus]
     for idx, case in enumerate(sorted_cases):
         shards[idx % len(gpus)].append(case)
 
-    active_pairs = [(gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard]
+    active_pairs = [
+        (gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard
+    ]
     if not active_pairs:
         active_pairs = [(gpus[0], [])]
 
@@ -1889,12 +1963,16 @@ def evaluate_models_persistent(
         return {}
     settings = _resolve_run_settings(args, gpus)
 
-    sorted_cases = sorted(cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"])))
+    sorted_cases = sorted(
+        cases, key=lambda c: (-int(c["max_steps"]), str(c["case_id"]))
+    )
     shards: list[list[dict[str, Any]]] = [[] for _ in gpus]
     for idx, case in enumerate(sorted_cases):
         shards[idx % len(gpus)].append(case)
 
-    active_pairs = [(gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard]
+    active_pairs = [
+        (gpu, shard) for gpu, shard in zip(gpus, shards, strict=True) if shard
+    ]
     if not active_pairs:
         active_pairs = [(gpus[0], [])]
     active_gpus = [g for g, _ in active_pairs]
@@ -2014,7 +2092,11 @@ def _parse_suite_counts_arg(raw: str | None) -> dict[str, int] | None:
 
 
 def _cmd_generate_panel(args: argparse.Namespace) -> int:
-    suites = [s.strip() for s in args.suites.split(",") if s.strip()] if args.suites else list(SUITE_ORDER)
+    suites = (
+        [s.strip() for s in args.suites.split(",") if s.strip()]
+        if args.suites
+        else list(SUITE_ORDER)
+    )
     suite_counts = _parse_suite_counts_arg(args.counts)
     asset_overrides: dict[str, Any] = {}
     if args.assets_json:
@@ -2058,22 +2140,34 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     panel_path = Path(args.panel).expanduser().resolve()
     panel_data, panel_sha = load_panel(panel_path)
-    suites = [s.strip() for s in args.suites.split(",") if s.strip()] if args.suites else None
+    suites = (
+        [s.strip() for s in args.suites.split(",") if s.strip()]
+        if args.suites
+        else None
+    )
     cases, selected_suites = _filter_panel_cases(
         panel_data, suites=suites, limit=args.limit
     )
     gpus = parse_gpu_list(args.gpus)
 
     if args.model:
-        model_path, merge_mode = parse_model_spec(args.model)
+        from evaluations.vla_sim.policy_bridge import is_remote_policy_endpoint
+
+        if is_remote_policy_endpoint(args.model):
+            model_path: Path | str = str(args.model).strip()
+            merge_mode = None
+            default_stem = "remote_policy"
+        else:
+            model_path, merge_mode = parse_model_spec(args.model)
+            default_stem = model_path.name
         if args.output is not None:
             out_path = Path(args.output)
         elif args.output_dir is not None:
-            out_path = Path(args.output_dir) / f"{model_path.name}.json"
+            out_path = Path(args.output_dir) / f"{args.model_name or default_stem}.json"
         else:
             raise ValueError("--model requires --output or --output-dir")
         model_name = args.model_name or (
-            f"{model_path.name}@{merge_mode}" if merge_mode else model_path.name
+            f"{default_stem}@{merge_mode}" if merge_mode else default_stem
         )
         evaluate_single_model(
             model_name=model_name,
@@ -2111,7 +2205,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for spec in specs:
         out_json = out_dir / f"{spec.name}.json"
         if args.skip_existing and out_json.is_file() and out_json.stat().st_size > 0:
-            print(f"[{now_utc()}] [vla_sim] Skipping {spec.name} (existing {out_json})", flush=True)
+            print(
+                f"[{now_utc()}] [vla_sim] Skipping {spec.name} (existing {out_json})",
+                flush=True,
+            )
             reports[spec.name] = json.loads(out_json.read_text(encoding="utf-8"))
         else:
             pending_specs.append(spec)
@@ -2171,7 +2268,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 finally:
                     gpu_queue.put(gpu)
 
-            with ThreadPoolExecutor(max_workers=max(1, min(len(gpus), len(pending_specs)))) as pool:
+            with ThreadPoolExecutor(
+                max_workers=max(1, min(len(gpus), len(pending_specs)))
+            ) as pool:
                 futs = [pool.submit(_run_spec, spec) for spec in pending_specs]
                 for fut in futs:
                     name, rep = fut.result()
@@ -2196,15 +2295,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
         },
     }
     atomic_write_json(out_dir / "SUMMARY.json", summary)
-    print(f"[{now_utc()}] [vla_sim] ALL_MODELS_DONE -> {out_dir / 'SUMMARY.json'}", flush=True)
+    print(
+        f"[{now_utc()}] [vla_sim] ALL_MODELS_DONE -> {out_dir / 'SUMMARY.json'}",
+        flush=True,
+    )
     return 0
 
 
 def _add_asset_override_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--assets-json", type=Path, default=None, help="Override VLA_SIM_ASSETS_JSON.")
-    p.add_argument("--textures-dir", type=Path, default=None, help="Override VLA_SIM_TEXTURES_DIR.")
-    p.add_argument("--embodiment-asset", type=Path, default=None, help="Override embodiment model asset path.")
-    p.add_argument("--gripper-lut", type=Path, default=None, help="Override gripper linkage LUT npz path.")
+    p.add_argument(
+        "--assets-json", type=Path, default=None, help="Override VLA_SIM_ASSETS_JSON."
+    )
+    p.add_argument(
+        "--textures-dir", type=Path, default=None, help="Override VLA_SIM_TEXTURES_DIR."
+    )
+    p.add_argument(
+        "--embodiment-asset",
+        type=Path,
+        default=None,
+        help="Override embodiment model asset path.",
+    )
+    p.add_argument(
+        "--gripper-lut",
+        type=Path,
+        default=None,
+        help="Override gripper linkage LUT npz path.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2214,9 +2330,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # Subcommand 1: generate-panel
-    p_gen = sub.add_parser("generate-panel", help="Generate deterministic oracle-verified benchmark panel JSON.")
-    p_gen.add_argument("--output", type=Path, required=True, help="Output PANEL_V1.json path.")
-    p_gen.add_argument("--master-seed", type=int, default=MASTER_SEED, help=f"Master seed (default: {MASTER_SEED}).")
+    p_gen = sub.add_parser(
+        "generate-panel",
+        help="Generate deterministic oracle-verified benchmark panel JSON.",
+    )
+    p_gen.add_argument(
+        "--output", type=Path, required=True, help="Output PANEL_V1.json path."
+    )
+    p_gen.add_argument(
+        "--master-seed",
+        type=int,
+        default=MASTER_SEED,
+        help=f"Master seed (default: {MASTER_SEED}).",
+    )
     p_gen.add_argument(
         "--suites",
         default=",".join(SUITE_ORDER),
@@ -2227,7 +2353,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Optional comma-separated suite=count overrides (defaults: {DEFAULT_SUITE_COUNTS}).",
     )
-    p_gen.add_argument("--embodiment", default=None, help="Embodiment name (defaults to preset default).")
+    p_gen.add_argument(
+        "--embodiment",
+        default=None,
+        help="Embodiment name (defaults to preset default).",
+    )
     p_gen.add_argument(
         "--train-seed-check-attempts",
         type=int,
@@ -2237,39 +2367,113 @@ def build_parser() -> argparse.ArgumentParser:
     _add_asset_override_args(p_gen)
 
     # Subcommand 2: run
-    p_run = sub.add_parser("run", help="Run closed-loop evaluation on one model or parallel --ckpts.")
+    p_run = sub.add_parser(
+        "run", help="Run closed-loop evaluation on one model or parallel --ckpts."
+    )
     p_run.add_argument(
         "--model",
         default=None,
         help="Single checkpoint path with optional @lm_alpha=<float> or @merge=<mode> suffix.",
     )
-    p_run.add_argument("--model-name", default=None, help="Optional display name for --model report.")
+    p_run.add_argument(
+        "--model-name", default=None, help="Optional display name for --model report."
+    )
     p_run.add_argument(
         "--ckpts",
         nargs="+",
         default=None,
         help="One or more name=path[@lm_alpha=<float>|@merge=<mode>] specs for 1-model/GPU parallel eval.",
     )
-    p_run.add_argument("--base-ckpt", type=Path, default=None, help="Base checkpoint for inline @merge.")
-    p_run.add_argument("--ref-assets", type=Path, default=None, help="Fallback canonical_qtarget.json for base ckpts.")
-    p_run.add_argument("--panel", type=Path, required=True, help="Frozen benchmark panel JSON.")
-    p_run.add_argument("--suites", default=None, help="Optional comma-separated suite subset to evaluate.")
-    p_run.add_argument("--limit", type=int, default=None, help="Optional balanced total case cap for smoke runs.")
-    p_run.add_argument("--output", type=Path, default=None, help="Output JSON report path (for --model).")
-    p_run.add_argument("--output-dir", type=Path, default=None, help="Output directory (required for --ckpts).")
-    p_run.add_argument("--cams", type=int, choices=(2, 3), default=2, help="Number of cameras (2 or 3).")
-    p_run.add_argument("--blackout-external", action="store_true", help="Zero external camera RGB pixels (keep mask=True).")
-    p_run.add_argument("--blackout-wrist", action="store_true", help="Zero wrist camera RGB pixels (keep mask=True).")
-    p_run.add_argument("--controller", choices=("ik", "cartesian"), default="ik", help="EE tracking controller.")
-    p_run.add_argument("--exec-chunk", type=int, default=8, help="Open-loop steps executed per predicted chunk.")
+    p_run.add_argument(
+        "--base-ckpt",
+        type=Path,
+        default=None,
+        help="Base checkpoint for inline @merge.",
+    )
+    p_run.add_argument(
+        "--ref-assets",
+        type=Path,
+        default=None,
+        help="Fallback canonical_qtarget.json for base ckpts.",
+    )
+    p_run.add_argument(
+        "--backbone-model-path",
+        type=Path,
+        default=None,
+        help="Optional local backbone config/tokenizer directory for GR00T-N1.7 checkpoints.",
+    )
+    p_run.add_argument(
+        "--panel", type=Path, required=True, help="Frozen benchmark panel JSON."
+    )
+    p_run.add_argument(
+        "--suites",
+        default=None,
+        help="Optional comma-separated suite subset to evaluate.",
+    )
+    p_run.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional balanced total case cap for smoke runs.",
+    )
+    p_run.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output JSON report path (for --model).",
+    )
+    p_run.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory (required for --ckpts).",
+    )
+    p_run.add_argument(
+        "--cams",
+        type=int,
+        choices=(2, 3),
+        default=2,
+        help="Number of cameras (2 or 3).",
+    )
+    p_run.add_argument(
+        "--blackout-external",
+        action="store_true",
+        help="Zero external camera RGB pixels (keep mask=True).",
+    )
+    p_run.add_argument(
+        "--blackout-wrist",
+        action="store_true",
+        help="Zero wrist camera RGB pixels (keep mask=True).",
+    )
+    p_run.add_argument(
+        "--controller",
+        choices=("ik", "cartesian"),
+        default="ik",
+        help="EE tracking controller.",
+    )
+    p_run.add_argument(
+        "--exec-chunk",
+        type=int,
+        default=8,
+        help="Open-loop steps executed per predicted chunk.",
+    )
     p_run.add_argument(
         "--max-joint-delta-rad",
         type=float,
         default=DEFAULT_MAX_JOINT_DELTA_RAD,
         help="Per-step L_inf joint step cap in radians.",
     )
-    p_run.add_argument("--num-steps", type=int, default=10, help="Flow-matching denoising steps.")
-    p_run.add_argument("--attention-backend", default="flash_attention_2", help="OpenPI attention backend.")
+    p_run.add_argument(
+        "--num-steps",
+        type=int,
+        default=None,
+        help="Flow-matching denoising steps (defaults to 10 for Pi0.5, 4 for GR00T-N1.7).",
+    )
+    p_run.add_argument(
+        "--attention-backend",
+        default="flash_attention_2",
+        help="OpenPI attention backend.",
+    )
     p_run.add_argument(
         "--torch-compile",
         action="store_true",
@@ -2409,11 +2613,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Forward remote TCP ports over SSH (-L) for cross-cluster hosts without LAN or shared FS.",
     )
-    p_run.add_argument("--seed", type=int, default=0, help="Evaluation RNG seed for deterministic ODE noise.")
-    p_run.add_argument("--gpus", default="0", help="Comma-separated physical GPU IDs (e.g. '0,1,2,3').")
-    p_run.add_argument("--envs-per-gpu", type=int, default=8, help="Parallel simulator workers per GPU.")
-    p_run.add_argument("--save-video", action="store_true", help="Save diagnostic MP4 rollouts.")
-    p_run.add_argument("--skip-existing", action="store_true", help="Skip already-completed --ckpts JSON reports.")
+    p_run.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Evaluation RNG seed for deterministic ODE noise.",
+    )
+    p_run.add_argument(
+        "--gpus", default="0", help="Comma-separated physical GPU IDs (e.g. '0,1,2,3')."
+    )
+    p_run.add_argument(
+        "--envs-per-gpu",
+        type=int,
+        default=8,
+        help="Parallel simulator workers per GPU.",
+    )
+    p_run.add_argument(
+        "--save-video", action="store_true", help="Save diagnostic MP4 rollouts."
+    )
+    p_run.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip already-completed --ckpts JSON reports.",
+    )
     _add_asset_override_args(p_run)
 
     return parser

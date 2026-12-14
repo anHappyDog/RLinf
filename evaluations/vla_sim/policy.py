@@ -46,9 +46,7 @@ def normalize_flow_time_wrist_route(
             f"Expected finite numeric flow_time_wrist_route tau, got {raw_tau!r}"
         ) from exc
     if not math.isfinite(tau):
-        raise ValueError(
-            f"Expected finite flow_time_wrist_route tau, got {raw_tau!r}"
-        )
+        raise ValueError(f"Expected finite flow_time_wrist_route tau, got {raw_tau!r}")
     if mode != "none" and not (0.0 < tau < 1.0):
         raise ValueError(
             "Expected flow_time_wrist_route tau in (0, 1) when "
@@ -108,7 +106,9 @@ def load_policy_metadata(
         "action_representation": action_representation,
         "crop_mode": image_crop_mode,
         "source_schema": source_schema,
-        "image_keys": list(assets.get("image_keys") or ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb")),
+        "image_keys": list(
+            assets.get("image_keys") or ("base_0_rgb", "left_wrist_0_rgb", "base_1_rgb")
+        ),
     }
     return assets, meta, is_base_fallback
 
@@ -117,7 +117,9 @@ def derive_noise_seed(eval_seed: int, case_id: str, generation: int) -> int:
     """Process-stable deterministic ODE noise seed independent of ``PYTHONHASHSEED`` and slot order."""
     case_crc = zlib.crc32(str(case_id).encode("utf-8")) & 0xFFFFFFFF
     return int(
-        np.random.SeedSequence([int(eval_seed), case_crc, int(generation)]).generate_state(1)[0]
+        np.random.SeedSequence(
+            [int(eval_seed), case_crc, int(generation)]
+        ).generate_state(1)[0]
     )
 
 
@@ -126,6 +128,7 @@ def prepare_qtarget_obs_dict(
     *,
     crop_mode: str,
     source_schema: str,
+    target_size: int = 224,
 ) -> dict[str, Any]:
     """Preprocess raw uint8 camera frames into a ``QtargetInputTransform`` observation dict.
 
@@ -138,7 +141,7 @@ def prepare_qtarget_obs_dict(
     processed_images: dict[str, np.ndarray] = {}
     for slot, rgb_uint8 in raw_obs["raw_images"].items():
         processed_images[slot] = preprocess_molmo_image(
-            rgb_uint8, slot=slot, crop_mode=crop_mode
+            rgb_uint8, slot=slot, crop_mode=crop_mode, target_size=target_size
         )
     return {
         "state": np.asarray(raw_obs["state"], dtype=np.float32),
@@ -185,7 +188,7 @@ class VlaSimPolicy:
         *,
         device: str | Any = "cuda:0",
         exec_chunk: int = 8,
-        num_steps: int = 10,
+        num_steps: int | None = 10,
         attention_backend: str = "flash_attention_2",
         merge_mode: str | None = None,
         base_ckpt: str | Path | None = None,
@@ -204,7 +207,7 @@ class VlaSimPolicy:
 
         self.model_path = Path(model_path).expanduser()
         self.device = torch.device(device)
-        self.num_steps = int(num_steps)
+        self.num_steps = 10 if num_steps is None else int(num_steps)
         self.attention_backend = str(attention_backend)
         self.merge_mode = merge_mode
         self.base_ckpt = Path(base_ckpt).expanduser() if base_ckpt is not None else None
@@ -227,7 +230,9 @@ class VlaSimPolicy:
                 f"Expected 1 <= exec_chunk <= action_horizon ({self.action_horizon}), got {self.exec_chunk}"
             )
 
-        self.action_stats = self.assets["normalization"]["schemas"][self.source_schema]["action"]
+        self.action_stats = self.assets["normalization"]["schemas"][self.source_schema][
+            "action"
+        ]
 
         cfg = OmegaConf.create(
             {
@@ -297,6 +302,7 @@ class VlaSimPolicy:
             "action_representation": self.action_representation,
             "action_horizon": self.action_horizon,
             "action_dim": self.action_dim,
+            "num_steps": self.num_steps,
             "source_schema": self.source_schema,
             "flow_time_wrist_route": {
                 "mode": self.flow_time_wrist_route[0],
@@ -357,3 +363,63 @@ class VlaSimPolicy:
             )
         norm_actions = raw_actions[..., : self.action_dim].detach().cpu().numpy()
         return unnormalize(norm_actions, self.action_stats).astype(np.float32)
+
+
+def load_vla_sim_policy(
+    model_path: str | Path,
+    *,
+    device: str | Any = "cuda:0",
+    exec_chunk: int = 8,
+    num_steps: int | None = None,
+    attention_backend: str = "flash_attention_2",
+    merge_mode: str | None = None,
+    base_ckpt: str | Path | None = None,
+    ref_assets_path: str | Path | None = None,
+    backbone_model_path: str | Path | None = None,
+    precision: str = "bf16",
+    torch_compile: bool = False,
+    flow_time_wrist_route: tuple[str, float] = ("none", 0.6303),
+) -> Any:
+    """Dispatch to remote bridge, GR00T-N1.7, or Pi0.5 ``VlaSimPolicy`` by contract."""
+    from evaluations.vla_sim.policy_bridge import (
+        RemoteVlaSimPolicy,
+        is_remote_policy_endpoint,
+    )
+
+    if is_remote_policy_endpoint(model_path):
+        return RemoteVlaSimPolicy(str(model_path), exec_chunk=exec_chunk)
+
+    from evaluations.vla_sim.gr00t_policy import (
+        Gr00tVlaSimPolicy,
+        is_gr00t_checkpoint,
+    )
+
+    if is_gr00t_checkpoint(model_path):
+        return Gr00tVlaSimPolicy(
+            model_path,
+            device=device,
+            exec_chunk=exec_chunk,
+            num_steps=num_steps,
+            ref_assets_path=ref_assets_path,
+            backbone_model_path=backbone_model_path,
+            precision=precision,
+            merge_mode=merge_mode,
+            base_ckpt=base_ckpt,
+            attention_backend=attention_backend,
+            torch_compile=torch_compile,
+            flow_time_wrist_route=flow_time_wrist_route,
+        )
+
+    return VlaSimPolicy(
+        model_path,
+        device=device,
+        exec_chunk=exec_chunk,
+        num_steps=10 if num_steps is None else int(num_steps),
+        attention_backend=attention_backend,
+        merge_mode=merge_mode,
+        base_ckpt=base_ckpt,
+        ref_assets_path=ref_assets_path,
+        precision=precision,
+        torch_compile=torch_compile,
+        flow_time_wrist_route=flow_time_wrist_route,
+    )
