@@ -1221,6 +1221,7 @@ class Pi0(model.BaseModel):
         suffix_len: int = 0,
         cached: bool = False,
         suffix_prefix_mask: torch.Tensor | None = None,
+        prefix_ar_mask: torch.Tensor | None = None,
         force_eager: bool = False,
     ) -> AttentionInputs:
         """Define prefix/suffix visibility once for eager and fused attention.
@@ -1229,6 +1230,11 @@ class Pi0(model.BaseModel):
         self-attention still use the original ``prefix_mask`` so suffix RoPE
         indices never shift, while suffix-to-prefix attention only attends to
         prefix keys where ``suffix_prefix_mask`` is True.
+
+        When ``prefix_ar_mask`` is provided (shape ``(B, prefix_len)`` bool),
+        prefix tokens with ``False`` attend bidirectionally and tokens with
+        ``True`` start new causal autoregressive blocks, forcing dense eager/SDPA
+        attention.
         """
         suffix_mask = prefix_mask.new_ones((prefix_mask.shape[0], suffix_len))
         valid = torch.cat([prefix_mask, suffix_mask], dim=-1)
@@ -1236,7 +1242,8 @@ class Pi0(model.BaseModel):
         positions = valid.int().cumsum(dim=-1) - 1
         mask = None
         metadata = None
-        if self._config.attention_backend != "eager" and not force_eager:
+        use_eager = force_eager or (prefix_ar_mask is not None)
+        if self._config.attention_backend != "eager" and not use_eager:
             metadata = prepare_flash_attention(
                 prefix_mask,
                 suffix_len,
@@ -1245,10 +1252,28 @@ class Pi0(model.BaseModel):
                 suffix_prefix_mask=suffix_prefix_mask,
             )
         else:
-            ar_mask = prefix_mask.new_zeros(valid.shape[-1])
-            if suffix_len:
-                start = prefix_mask.shape[-1]
-                ar_mask[start : start + (1 if self.pi05 else 2)] = True
+            if prefix_ar_mask is not None:
+                prefix_ar = prefix_ar_mask.to(
+                    device=prefix_mask.device, dtype=torch.bool
+                )
+                if prefix_ar.shape != prefix_mask.shape:
+                    raise ValueError(
+                        "prefix_ar_mask must match prefix_mask shape "
+                        f"{tuple(prefix_mask.shape)}; got {tuple(prefix_ar.shape)}."
+                    )
+                if suffix_len:
+                    suffix_ar = prefix_mask.new_zeros(
+                        (prefix_mask.shape[0], suffix_len), dtype=torch.bool
+                    )
+                    suffix_ar[:, : (1 if self.pi05 else 2)] = True
+                    ar_mask = torch.cat([prefix_ar, suffix_ar], dim=-1)
+                else:
+                    ar_mask = prefix_ar
+            else:
+                ar_mask = prefix_mask.new_zeros(valid.shape[-1], dtype=torch.bool)
+                if suffix_len:
+                    start = prefix_mask.shape[-1]
+                    ar_mask[start : start + (1 if self.pi05 else 2)] = True
             if cached and suffix_prefix_mask is not None:
                 valid_for_mask = torch.cat([suffix_prefix_mask, suffix_mask], dim=-1)
                 mask = make_attn_mask(
@@ -1529,6 +1554,7 @@ class Pi0(model.BaseModel):
             config_name=config_name,
             consft_tau=self._config.consft_tau,
             consft_self_norm=self._config.consft_self_norm,
+            vlm_ce_weight=self._config.vlm_ce_weight,
         )
         self._last_consft_metrics: dict[str, torch.Tensor] | None = None
         self._last_wrist_drop_metrics: dict[str, torch.Tensor] | None = None
@@ -1729,6 +1755,124 @@ class Pi0(model.BaseModel):
         if cfg is not None and hasattr(cfg, "consft_self_norm"):
             return bool(cfg.consft_self_norm)
         return False
+
+    def _get_vlm_ce_weight(self) -> float:
+        runtime_cfg = getattr(self, "config", None)
+        if runtime_cfg is not None and hasattr(runtime_cfg, "vlm_ce_weight"):
+            return float(runtime_cfg.vlm_ce_weight)
+        cfg = getattr(self, "_config", None)
+        if cfg is not None and hasattr(cfg, "vlm_ce_weight"):
+            return float(cfg.vlm_ce_weight)
+        return 0.0
+
+    def compute_vlm_ce_loss(
+        self, vlm_ce_data: Any
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute PaliGemma prefix-LM autoregressive CE loss on VQA/referring data.
+
+        Images and prompt tokens attend bidirectionally (``ar_mask=False``);
+        answer tokens attend causally (``ar_mask=True``). Image preprocessing
+        runs with ``train=False`` so letterbox ``<loc>`` bounding-box tokens
+        remain geometrically aligned. Only supervised shifted answer hidden
+        states are decoded via FSDP-safe ``self.llm.embedder(x, decode=True)``.
+        """
+        if self.training and torch.is_grad_enabled() and self._is_prefix_frozen():
+            raise ValueError("VLM CE co-training requires an unfrozen VLM prefix.")
+        raw_obs = (
+            vlm_ce_data["observation"]
+            if isinstance(vlm_ce_data, dict) and "observation" in vlm_ce_data
+            else vlm_ce_data
+        )
+        vlm_obs = self._observation_to_device(raw_obs)
+        if not vlm_obs.images:
+            raise ValueError("VLM CE batch requires at least one image.")
+        if (
+            vlm_obs.tokenized_prompt is None
+            or vlm_obs.tokenized_prompt_mask is None
+            or vlm_obs.token_ar_mask is None
+            or vlm_obs.token_loss_mask is None
+        ):
+            raise ValueError(
+                "VLM CE batch requires tokenized_prompt, tokenized_prompt_mask, "
+                "token_ar_mask, and token_loss_mask."
+            )
+
+        vlm_image_keys = tuple(vlm_obs.images.keys())
+        vlm_obs = model.preprocess_observation(
+            vlm_obs, train=False, image_keys=vlm_image_keys
+        )
+        vlm_obs = model._observation_to_dtype(vlm_obs, self.embed_dtype)
+
+        prefix_tokens, prefix_mask, layout = self.embed_prefix_with_layout(vlm_obs)
+        if layout.lang_slice is None:
+            raise ValueError("VLM CE batch has no language tokens after embedding.")
+
+        token_ar = vlm_obs.token_ar_mask.to(device=prefix_mask.device, dtype=torch.bool)
+        token_valid = vlm_obs.tokenized_prompt_mask.to(
+            device=prefix_mask.device, dtype=torch.bool
+        )
+        token_loss = vlm_obs.token_loss_mask.to(
+            device=prefix_mask.device, dtype=torch.bool
+        )
+        expected_lang_shape = tuple(vlm_obs.tokenized_prompt.shape)
+        if (
+            tuple(token_ar.shape) != expected_lang_shape
+            or tuple(token_loss.shape) != expected_lang_shape
+        ):
+            raise ValueError(
+                "token_ar_mask and token_loss_mask must match tokenized_prompt "
+                f"shape {expected_lang_shape}; got ar={tuple(token_ar.shape)}, "
+                f"loss={tuple(token_loss.shape)}."
+            )
+
+        full_ar_mask = torch.zeros_like(prefix_mask, dtype=torch.bool)
+        full_ar_mask[:, layout.lang_slice] = token_ar
+
+        attention = self.prepare_attention(
+            prefix_mask,
+            prefix_ar_mask=full_ar_mask,
+            force_eager=True,
+        )
+        (prefix_out, _), _ = self.llm(
+            [prefix_tokens, None],
+            positions=attention.positions,
+            mask=attention.mask,
+            flash_attention_metadata=attention.flash_attention_metadata,
+            return_prefix=True,
+            prefix_requires_grad=True,
+        )
+        assert prefix_out is not None
+
+        lang_out = prefix_out[:, layout.lang_slice, :]
+        lang_loss_mask = token_loss & token_valid
+        if bool(lang_loss_mask[:, 0].any()):
+            raise ValueError(
+                "token_loss_mask[:, 0] must be False (prompt BOS cannot be a shifted target)."
+            )
+        shift_loss_mask = lang_loss_mask[:, 1:]
+        pred_hidden = lang_out[:, :-1, :][shift_loss_mask]
+        target_ids = vlm_obs.tokenized_prompt[:, 1:].to(dtype=torch.long)[
+            shift_loss_mask
+        ]
+        if pred_hidden.shape[0] == 0:
+            raise ValueError(
+                "VLM CE batch has 0 supervised answer tokens (shift_loss_mask is all False)."
+            )
+
+        logits = self.llm.embedder(pred_hidden, decode=True)
+        ce_loss = F.cross_entropy(logits.float(), target_ids, reduction="mean")
+        with torch.no_grad():
+            acc = (logits.detach().argmax(dim=-1) == target_ids).float().mean()
+            n_tokens = torch.tensor(
+                float(pred_hidden.shape[0]),
+                device=ce_loss.device,
+                dtype=torch.float32,
+            )
+        return ce_loss, {
+            "vlm_ce_loss": ce_loss.detach(),
+            "vlm_ce_acc": acc,
+            "vlm_ce_tokens": n_tokens,
+        }
 
     def _reduce_sft_loss(
         self,
@@ -2537,6 +2681,7 @@ class Pi0(model.BaseModel):
         loss_statistic_slices: tuple[slice, ...] = (slice(None),),
         car_only: bool = False,
         car_step: int = 0,
+        vlm_ce_data: Any = None,
         **kwargs,
     ) -> torch.Tensor | dict[str, torch.Tensor] | tuple[torch.Tensor, dict[str, float]]:
         """Flow-matching SFT loss. Shared by SFT, DAgger, and PPO co-train."""
@@ -2549,6 +2694,7 @@ class Pi0(model.BaseModel):
         )
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
+        vlm_ce_weight = self._get_vlm_ce_weight()
         if not self.rlt_cfg.use_rlt:
             sample_kwargs = {}
             if noise is not None:
@@ -2581,7 +2727,22 @@ class Pi0(model.BaseModel):
                     action_loss_mask,
                     train=train,
                 )
+            vlm_ce_metrics: dict[str, torch.Tensor] | None = None
+            if train and vlm_ce_data is not None and vlm_ce_weight > 0.0:
+                if self._semantic_motor_enabled():
+                    raise NotImplementedError(
+                        "VLM CE co-training is not supported together with "
+                        "semantic_motor_enabled=True."
+                    )
+                fm_loss_detached = loss.detach()
+                vlm_ce_loss, vlm_ce_metrics = self.compute_vlm_ce_loss(vlm_ce_data)
+                weighted_ce = vlm_ce_weight * vlm_ce_loss
+                loss = loss + weighted_ce
+                vlm_ce_metrics["vlm_ce_weighted_loss"] = weighted_ce.detach()
+                vlm_ce_metrics["fm_loss"] = fm_loss_detached
             if not return_loss_statistics:
+                if vlm_ce_metrics is not None:
+                    return {"loss": loss, **vlm_ce_metrics}
                 return loss
             with torch.no_grad():
                 values = per_element_loss.detach().double()
@@ -2619,12 +2780,18 @@ class Pi0(model.BaseModel):
                 output.update(self._last_wrist_drop_metrics)
             if getattr(self, "_last_vl_consistency_metrics", None):
                 output.update(self._last_vl_consistency_metrics)
+            if vlm_ce_metrics is not None:
+                output.update(vlm_ce_metrics)
             return output
 
         vl_cfg = getattr(self, "vl_consistency_cfg", None)
         if self._semantic_motor_enabled():
             raise NotImplementedError(
                 "semantic_motor_enabled=True is not supported together with RLT (use_rlt=True)."
+            )
+        if train and vlm_ce_data is not None and vlm_ce_weight > 0.0:
+            raise NotImplementedError(
+                "VLM CE co-training is not supported together with RLT (use_rlt=True)."
             )
         if train and vl_cfg is not None and vl_cfg.enabled:
             raise NotImplementedError(

@@ -159,6 +159,14 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     if not isinstance(consft_self_norm, bool):
         raise ValueError(f"consft_self_norm must be a bool, got {consft_self_norm!r}")
     pi0_kwargs["consft_self_norm"] = consft_self_norm
+    vlm_ce_weight = model_cfg.get("vlm_ce_weight", 0.0)
+    if vlm_ce_weight is None:
+        vlm_ce_weight = 0.0
+    if isinstance(vlm_ce_weight, bool):
+        raise ValueError(
+            f"vlm_ce_weight must be a finite number >= 0.0, got bool {vlm_ce_weight!r}"
+        )
+    pi0_kwargs["vlm_ce_weight"] = float(vlm_ce_weight)
 
     pi0_config = Pi0Config(**pi0_kwargs)
     rlt_cfg = build_rlt_config(model_cfg)

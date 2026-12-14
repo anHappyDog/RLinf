@@ -137,6 +137,9 @@ class TrainConfigReport:
     semantic_motor_enabled: bool = False
     semantic_motor_lora_rank: int = 32
     torch_compile: bool = False
+    vlm_ce_weight: float = 0.0
+    vlm_ce_batch_size: int = 0
+    vlm_ce_data_path: str | None = None
 
 
 @dataclass
@@ -241,6 +244,11 @@ class SftContractReport:
                 f"shrink={t.ae_prox_shrink}, start={t.ae_lowrank_start_layer}, "
                 f"mlp_only={t.ae_lowrank_mlp_only}"
             )
+            if t.vlm_ce_weight > 0.0:
+                lines.append(
+                    f"  VLM CE co-train  : weight={t.vlm_ce_weight}, "
+                    f"batch_size={t.vlm_ce_batch_size}, data={t.vlm_ce_data_path}"
+                )
         if self.cross is not None:
             c = self.cross
             lines.append(
@@ -1185,6 +1193,118 @@ def validate_train_config(
                 errs.append(
                     f"[Layer 2: Train] Expected {scale_key} in (0, 1], got {sc}."
                 )
+
+    # 2f. VLM prefix CE co-training contract checks
+    raw_vlm_ce_weight = _safe_select(
+        cfg, "actor.model.openpi.vlm_ce_weight", default=0.0
+    )
+    vlm_ce_weight = 0.0
+    if (
+        isinstance(raw_vlm_ce_weight, bool)
+        or not isinstance(raw_vlm_ce_weight, (int, float))
+        or not math.isfinite(float(raw_vlm_ce_weight))
+        or float(raw_vlm_ce_weight) < 0.0
+    ):
+        errs.append(
+            "[Layer 2: Train] Expected finite float >= 0.0 for "
+            f"actor.model.openpi.vlm_ce_weight, got {raw_vlm_ce_weight!r}."
+        )
+    else:
+        vlm_ce_weight = float(raw_vlm_ce_weight)
+    report.vlm_ce_weight = vlm_ce_weight
+    if vlm_ce_weight > 0.0:
+        raw_vlm_ce_bs = _safe_select(
+            cfg, "actor.model.openpi.vlm_ce_batch_size", default=2
+        )
+        if (
+            isinstance(raw_vlm_ce_bs, bool)
+            or not isinstance(raw_vlm_ce_bs, int)
+            or raw_vlm_ce_bs <= 0
+        ):
+            errs.append(
+                "[Layer 2: Train] Expected int > 0 for "
+                f"actor.model.openpi.vlm_ce_batch_size, got {raw_vlm_ce_bs!r}."
+            )
+        else:
+            report.vlm_ce_batch_size = int(raw_vlm_ce_bs)
+        raw_vlm_ce_len = _safe_select(
+            cfg, "actor.model.openpi.vlm_ce_max_token_len", default=128
+        )
+        if (
+            isinstance(raw_vlm_ce_len, bool)
+            or not isinstance(raw_vlm_ce_len, int)
+            or raw_vlm_ce_len < 16
+        ):
+            errs.append(
+                "[Layer 2: Train] Expected int >= 16 for "
+                f"actor.model.openpi.vlm_ce_max_token_len, got {raw_vlm_ce_len!r}."
+            )
+        raw_vlm_ce_workers = _safe_select(
+            cfg, "actor.model.openpi.vlm_ce_num_workers", default=2
+        )
+        if (
+            isinstance(raw_vlm_ce_workers, bool)
+            or not isinstance(raw_vlm_ce_workers, int)
+            or raw_vlm_ce_workers < 0
+        ):
+            errs.append(
+                "[Layer 2: Train] Expected int >= 0 for "
+                f"actor.model.openpi.vlm_ce_num_workers, got {raw_vlm_ce_workers!r}."
+            )
+        raw_vlm_ce_path = _safe_select(
+            cfg, "actor.model.openpi.vlm_ce_data_path", default=None
+        )
+        vlm_ce_path = _as_path_or_none(raw_vlm_ce_path)
+        if vlm_ce_path is None:
+            errs.append(
+                "[Layer 2: Train] actor.model.openpi.vlm_ce_weight > 0 requires "
+                "actor.model.openpi.vlm_ce_data_path to be set."
+            )
+        else:
+            report.vlm_ce_data_path = str(vlm_ce_path)
+            manifest_file = (
+                vlm_ce_path if vlm_ce_path.is_file() else vlm_ce_path / "train.jsonl"
+            )
+            if not manifest_file.is_file():
+                errs.append(
+                    "[Layer 2: Train] actor.model.openpi.vlm_ce_data_path manifest not "
+                    f"found: {manifest_file}."
+                )
+            elif manifest_file.stat().st_size == 0:
+                errs.append(
+                    "[Layer 2: Train] actor.model.openpi.vlm_ce_data_path manifest is "
+                    f"empty: {manifest_file}."
+                )
+        freeze_vlm_flag = bool(
+            _safe_select(cfg, "actor.model.openpi.freeze_vlm", default=False)
+        )
+        train_expert_only = bool(
+            _safe_select(cfg, "actor.model.openpi.train_expert_only", default=False)
+        )
+        if any(
+            (
+                freeze_vlm_flag,
+                train_expert_only,
+                freeze_vlm_embedder,
+                report.vlm_freeze_start is not None,
+                report.vlm_freeze_end is not None,
+                sm_enabled,
+            )
+        ):
+            errs.append(
+                "[Layer 2: Train] vlm_ce_weight > 0 is incompatible with freezing VLM "
+                "(freeze_vlm / train_expert_only / freeze_vlm_embedder / "
+                "vlm_freeze_layer_* / semantic_motor_enabled)."
+            )
+        if ignore_frozen:
+            errs.append(
+                "[Layer 2: Train] vlm_ce_weight > 0 is incompatible with "
+                "actor.fsdp_config.ignore_frozen_submodules=true."
+            )
+        if bool(_safe_select(cfg, "actor.model.openpi.use_rlt", default=False)):
+            errs.append(
+                "[Layer 2: Train] vlm_ce_weight > 0 is incompatible with use_rlt=true."
+            )
 
     return errs, report
 

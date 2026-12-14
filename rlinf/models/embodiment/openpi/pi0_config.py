@@ -41,6 +41,7 @@ class Pi0Config:
     pcd: bool = False
     consft_tau: float = 0.0
     consft_self_norm: bool = False
+    vlm_ce_weight: float = 0.0
 
     def __post_init__(self):
         if not isinstance(self.consft_self_norm, bool):
@@ -54,6 +55,14 @@ class Pi0Config:
         ):
             raise ValueError(
                 f"consft_tau must be a finite float >= 0.0, got {self.consft_tau!r}"
+            )
+        if (
+            isinstance(self.vlm_ce_weight, bool)
+            or not math.isfinite(self.vlm_ce_weight)
+            or self.vlm_ce_weight < 0.0
+        ):
+            raise ValueError(
+                f"vlm_ce_weight must be a finite float >= 0.0, got {self.vlm_ce_weight!r}"
             )
         if self.attention_backend not in (
             "eager",

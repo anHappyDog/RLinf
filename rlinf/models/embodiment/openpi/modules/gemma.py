@@ -234,7 +234,9 @@ class Embedder(nn.Module):
         self.embedding = nn.Embedding(vocab_size, embed_dim)
         nn.init.normal_(self.embedding.weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, decode: bool = False) -> torch.Tensor:
+        if decode:
+            return self.decode(x)
         return self.encode(x)
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
@@ -243,7 +245,8 @@ class Embedder(nn.Module):
         return x
 
     def decode(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.embedding.weight)
+        weight = self.embedding.weight
+        return F.linear(x.to(dtype=weight.dtype), weight)
 
 
 def _apply_suffix_prefix_kv_mods(

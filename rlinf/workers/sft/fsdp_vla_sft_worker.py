@@ -197,6 +197,11 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         self._short_profiler = None
         self._short_profile_steps = 0
         self._ae_lowrank_last_projected_step = -1
+        self.vlm_ce_loader = None
+        self.vlm_ce_iter = None
+        self._vlm_ce_epoch = 0
+        if self.data_loader is not None:
+            self._init_vlm_ce_dataloader()
 
     def _dataset_loss_components(self):
         if self.cfg.data.official.get("recipe") == "canonical_qtarget":
@@ -566,13 +571,77 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     metrics["target_aux_mae_m"] = error_sum / valid_count
             return metrics
 
+    def _init_vlm_ce_dataloader(self) -> None:
+        vlm_ce_weight = float(
+            OmegaConf.select(self.cfg, "actor.model.openpi.vlm_ce_weight", default=0.0)
+            or 0.0
+        )
+        if vlm_ce_weight <= 0.0:
+            return
+        data_path = OmegaConf.select(
+            self.cfg, "actor.model.openpi.vlm_ce_data_path", default=None
+        )
+        if not data_path:
+            raise ValueError(
+                "actor.model.openpi.vlm_ce_weight > 0 requires "
+                "actor.model.openpi.vlm_ce_data_path to be set."
+            )
+        from rlinf.data.datasets.openpi_official.vqa_cotrain import (
+            build_vlm_ce_dataloader,
+        )
+
+        raw_bs = OmegaConf.select(
+            self.cfg, "actor.model.openpi.vlm_ce_batch_size", default=2
+        )
+        raw_len = OmegaConf.select(
+            self.cfg, "actor.model.openpi.vlm_ce_max_token_len", default=128
+        )
+        raw_workers = OmegaConf.select(
+            self.cfg, "actor.model.openpi.vlm_ce_num_workers", default=2
+        )
+        batch_size = 2 if raw_bs is None else int(raw_bs)
+        max_token_len = 128 if raw_len is None else int(raw_len)
+        num_workers = 2 if raw_workers is None else int(raw_workers)
+        self.vlm_ce_loader = build_vlm_ce_dataloader(
+            data_path,
+            batch_size=batch_size,
+            max_token_len=max_token_len,
+            world_size=self._world_size,
+            rank=self._rank,
+            seed=int(self.cfg.actor.seed),
+            num_workers=num_workers,
+        )
+        if self._rank == 0:
+            self.log_info(
+                f"[VLM CE Co-train] Enabled weight={vlm_ce_weight}, "
+                f"batch_size={batch_size}, max_token_len={max_token_len}, "
+                f"samples={len(self.vlm_ce_loader.dataset)}, path={data_path}"
+            )
+
+    def _next_vlm_ce_batch(self) -> dict[str, Any]:
+        assert self.vlm_ce_loader is not None
+        if self.vlm_ce_iter is None:
+            self.vlm_ce_iter = iter(self.vlm_ce_loader)
+        try:
+            return next(self.vlm_ce_iter)
+        except StopIteration:
+            self._vlm_ce_epoch += 1
+            forward_set_epoch(self.vlm_ce_loader, self._vlm_ce_epoch)
+            self.vlm_ce_iter = iter(self.vlm_ce_loader)
+            return next(self.vlm_ce_iter)
+
     def get_train_model_output(self, batch: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        vlm_ce_batch = (
+            self._next_vlm_ce_batch() if self.vlm_ce_loader is not None else None
+        )
         with self.amp_context:
             options = (
                 self._loss_statistics_options()
                 if self.cfg.data.get("type") == "official_mixture"
                 else {}
             )
+            if vlm_ce_batch is not None:
+                options["vlm_ce_data"] = vlm_ce_batch
             output = self.model(forward_type=ForwardType.SFT, data=batch, **options)
         if "return_loss_statistics" in options:
             self._accumulate_dataset_loss(
