@@ -975,6 +975,14 @@ class GR00T_N1_7_ForRLActionPrediction(Gr00tN1d7, BasePolicy):
         """Train on the official collator output with the upstream masked FM loss."""
         del kwargs
         backbone_inputs, action_inputs = self.prepare_input(data["inputs"])
+        action_dtype = next(self.action_head.action_decoder.parameters()).dtype
+        for key, val in list(action_inputs.items()):
+            if (
+                isinstance(val, torch.Tensor)
+                and torch.is_floating_point(val)
+                and val.dtype != action_dtype
+            ):
+                action_inputs[key] = val.to(dtype=action_dtype)
         backbone_output = self.backbone(backbone_inputs)
         output = Gr00tN1d7ActionHead.forward(
             self.action_head, backbone_output, action_inputs
