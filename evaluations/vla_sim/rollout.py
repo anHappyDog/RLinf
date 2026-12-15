@@ -432,13 +432,31 @@ def compute_ee_controller_target(
     return q_cur.copy(), True, True
 
 
+def _extract_ee_pose_base(
+    world: SimWorld,
+    emb: RobotEmbodiment,
+) -> dict[str, list[Any]]:
+    """Extract grasp-site position and rotation in robot base frame."""
+    world_to_base = se3_inv(np.asarray(emb.base_pose_matrix(), dtype=np.float64))
+    ee = emb.get_ee_pose(world)
+    ee_pos_base = (
+        world_to_base[:3, :3] @ np.asarray(ee.pos, dtype=np.float64)
+        + world_to_base[:3, 3]
+    )
+    ee_rot_base = world_to_base[:3, :3] @ np.asarray(ee.rot, dtype=np.float64)
+    return {
+        "pos": ee_pos_base.tolist(),
+        "rot": ee_rot_base.tolist(),
+    }
+
+
 def _extract_camera_info(
     world: SimWorld,
     emb: RobotEmbodiment,
     cam_slots: list[tuple[str, str]],
     slot_sizes: dict[str, tuple[int, int]],
 ) -> dict[str, dict[str, Any]]:
-    """Extract robot-base OpenCV extrinsics and intrinsics for external cameras."""
+    """Extract robot-base OpenCV extrinsics and intrinsics for external and wrist cameras."""
     if not (
         hasattr(world, "get_camera_world_pose")
         and hasattr(world, "get_camera_intrinsics")
@@ -447,7 +465,7 @@ def _extract_camera_info(
     world_to_base = se3_inv(np.asarray(emb.base_pose_matrix(), dtype=np.float64))
     camera_info: dict[str, dict[str, Any]] = {}
     for slot, cam_name in cam_slots:
-        if slot not in ("base_0_rgb", "base_1_rgb"):
+        if slot not in ("base_0_rgb", "base_1_rgb", "left_wrist_0_rgb"):
             continue
         w, h = slot_sizes[slot]
         try:
@@ -522,6 +540,7 @@ def capture_policy_observation(
         "state": state,
         "state_mask": state_mask,
         "raw_images": raw_images,
+        "ee_pose_base": _extract_ee_pose_base(world, emb),
     }
     camera_info = _extract_camera_info(
         world,
@@ -916,6 +935,7 @@ class EpisodeSession:
                 "state_mask": state_mask,
                 "raw_images": raw_images,
                 "prompt": self.layout.prompt,
+                "ee_pose_base": _extract_ee_pose_base(self.world, self.emb),
                 "render_state": {
                     "frame_state": frame_state,
                     "scene_manifest": scene_manifest,

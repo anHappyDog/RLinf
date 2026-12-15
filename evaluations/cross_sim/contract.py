@@ -116,6 +116,27 @@ def encode_panda_targets_to_d18_ee_local(
     return out
 
 
+def rotate_camera_info_180(cam_entry: dict[str, Any]) -> dict[str, Any]:
+    """Adjust OpenCV camera extrinsics and intrinsics for a 180-deg RGB rotation.
+
+    Rotating an image 180 deg maps pixel center ``(u, v) -> (W - u, H - v)``,
+    negating the camera ``+X`` and ``+Y`` axes (preserving ``+Z`` forward with
+    ``det(R) = +1``) and shifting the principal point to ``(W - cx, H - cy)``.
+    """
+    cam2base = np.array(cam_entry["cam2base_cv"], dtype=np.float64, copy=True)
+    if cam2base.shape != (4, 4):
+        raise ValueError(f"Expected 4x4 cam2base_cv matrix, got shape {cam2base.shape}")
+    cam2base[:3, :2] *= -1.0
+    fx, fy, cx, cy = (float(v) for v in cam_entry["intrinsics"])
+    w, h = int(cam_entry["image_size"][0]), int(cam_entry["image_size"][1])
+    return {
+        **cam_entry,
+        "cam2base_cv": cam2base.tolist(),
+        "intrinsics": [fx, fy, float(w) - cx, float(h) - cy],
+        "image_size": [w, h],
+    }
+
+
 def make_policy_obs(
     ext_rgb: np.ndarray,
     wrist_rgb: np.ndarray,
@@ -126,6 +147,7 @@ def make_policy_obs(
     state_mode: StateMode = "real_qpos",
     rotate_wrist_180: bool = True,
     camera_info: dict[str, Any] | None = None,
+    ee_pose_base: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build ``VlaSimPolicy`` input dict with explicit wrist-180 and state-mode contract."""
     w_img = (
@@ -157,6 +179,8 @@ def make_policy_obs(
     }
     if camera_info is not None:
         obs["camera_info"] = camera_info
+    if ee_pose_base is not None:
+        obs["ee_pose_base"] = ee_pose_base
     return obs
 
 

@@ -30,6 +30,7 @@ from evaluations.cross_sim.libero_env import (
     _ensure_libero_importable,
     _get_libero_body_pos,
     _get_libero_camera_info,
+    _get_libero_ee_pose_base,
     _make_libero_env,
     _reset_libero_episode,
     _wrist_rotate_180_for_libero,
@@ -50,6 +51,7 @@ from evaluations.cross_sim.maniskill_env import (
     CameraView,
     RobotUid,
     _get_ms_camera_info,
+    _get_ms_ee_pose_base,
     _get_ms_state,
     _make_single_episode_env,
     _wrist_rotate_180_for_env,
@@ -288,8 +290,14 @@ def run_preflight(
                 gripper_width_m=gw_l,
                 rotate_wrist_180=lib_rotate_wrist,
                 camera_info=_get_libero_camera_info(
-                    lenv_s, lext_s.shape[1], lext_s.shape[0]
+                    lenv_s,
+                    int(lext_s.shape[1]),
+                    int(lext_s.shape[0]),
+                    wrist_width=int(lwri_s.shape[1]),
+                    wrist_height=int(lwri_s.shape[0]),
+                    rotate_wrist_180=lib_rotate_wrist,
                 ),
+                ee_pose_base=_get_libero_ee_pose_base(lenv_s, p_l, r_l),
             )
             lraw = policy.predict_batch(
                 [lpo], ["lib_diag_fixed_noise"], [0], eval_seed=0
@@ -391,16 +399,25 @@ def run_preflight(
             )
             ext_s = obs_s["sensor_data"]["base_camera"]["rgb"][0].detach().cpu().numpy()
             wri_s = obs_s["sensor_data"]["hand_camera"]["rgb"][0].detach().cpu().numpy()
+            rotate_wrist_s = _wrist_rotate_180_for_env(env_s)
             po = make_policy_obs(
                 ext_s,
                 wri_s,
                 prompt=probe_case["prompt"],
                 joint_qpos7=q_s,
                 gripper_width_m=gw_s,
-                rotate_wrist_180=_wrist_rotate_180_for_env(env_s),
+                rotate_wrist_180=rotate_wrist_s,
                 camera_info=_get_ms_camera_info(
-                    obs_s, rp_s, rr_s, ext_s.shape[1], ext_s.shape[0]
+                    obs_s,
+                    rp_s,
+                    rr_s,
+                    int(ext_s.shape[1]),
+                    int(ext_s.shape[0]),
+                    wrist_width=int(wri_s.shape[1]),
+                    wrist_height=int(wri_s.shape[0]),
+                    rotate_wrist_180=rotate_wrist_s,
                 ),
+                ee_pose_base=_get_ms_ee_pose_base(p_s, r_s, rp_s, rr_s),
             )
             # Fixed case_id across probes keeps FM initial noise identical across placements.
             raw = policy.predict_batch([po], ["ms_diag_fixed_noise"], [0], eval_seed=0)[

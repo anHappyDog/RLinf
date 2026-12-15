@@ -75,6 +75,8 @@ def encode_predict_request(
         }
         if "camera_info" in obs and obs["camera_info"] is not None:
             obs_header["camera_info"] = obs["camera_info"]
+        if "ee_pose_base" in obs and obs["ee_pose_base"] is not None:
+            obs_header["ee_pose_base"] = obs["ee_pose_base"]
         obs_headers.append(obs_header)
 
     header = {
@@ -144,6 +146,8 @@ def decode_predict_request(
         }
         if "camera_info" in item and item["camera_info"] is not None:
             decoded_obs["camera_info"] = item["camera_info"]
+        if "ee_pose_base" in item and item["ee_pose_base"] is not None:
+            decoded_obs["ee_pose_base"] = item["ee_pose_base"]
         raw_obs_list.append(decoded_obs)
 
     return (

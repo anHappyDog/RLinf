@@ -31,11 +31,13 @@ def action_dimension(representation: str) -> int:
     raise ValueError(f"Unsupported canonical action representation: {representation}")
 
 
-def fr3_fk(joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return grasp-site position and rotation in the native fr3_link0 frame."""
+def fr3_link7_and_ee_fk(
+    joints: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(link7_pos, link7_rot, ee_pos, ee_rot)`` in the native ``fr3_link0`` frame."""
     joints = np.asarray(joints, dtype=np.float64)
-    if joints.shape[-1] != 7:
-        raise ValueError(f"Expected seven FR3 joints, found {joints.shape}")
+    if joints.shape[-1] != 7 or not np.isfinite(joints).all():
+        raise ValueError(f"Expected finite seven FR3 joints, found {joints.shape}")
     offsets = np.array(
         [
             [0, 0, 0.333],
@@ -63,9 +65,17 @@ def fr3_fk(joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         moving[..., 0, 1], moving[..., 1, 0] = -sine, sine
         moving[..., 2, 2] = 1
         rotation = rotation @ moving
+    link7_pos = position
+    link7_rot = rotation
     # The attachment and grasp-site Z rotations cancel in the native XML.
-    position += rotation[..., :, 2] * (0.107 + 0.155)
-    return position, rotation
+    ee_pos = link7_pos + link7_rot[..., :, 2] * (0.107 + 0.155)
+    return link7_pos, link7_rot, ee_pos, link7_rot.copy()
+
+
+def fr3_fk(joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return grasp-site position and rotation in the native fr3_link0 frame."""
+    _, _, ee_pos, ee_rot = fr3_link7_and_ee_fk(joints)
+    return ee_pos, ee_rot
 
 
 def rotation_to_6d(rotation: np.ndarray) -> np.ndarray:

@@ -384,25 +384,11 @@ def compute_robot_frame_rays(
     return F.normalize(ray_base, dim=0)
 
 
-def transform_ext_geo_to_robot_frame(
+def _validate_and_rotate_normals(
     normal_cam: torch.Tensor | np.ndarray,
     rel_depth: torch.Tensor | np.ndarray,
-    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
-    *,
     cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
-    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
-    calib_size: tuple[int, int] | Sequence[int],
-    augment: bool = False,
-    jitter_px: float = 0.0,
-    scale_jitter: float | tuple[float, float] = 0.0,
-    blur_prob: float = 0.0,
-    drop_prob: float = 0.0,
-    rng: np.random.Generator | None = None,
-) -> torch.Tensor:
-    """Build 9ch canonical Robot-Base-Frame ``ext_geo`` ``[9, H, W]``.
-
-    Channel layout: ``[n_base(0:3), rel_depth(3), depth_diff(4), target_mask(5), ray_base(6:9)]``.
-    """
+) -> tuple[torch.Tensor, torch.Tensor]:
     norm_t = torch.as_tensor(normal_cam, dtype=torch.float32)
     depth_t = torch.as_tensor(rel_depth, dtype=torch.float32)
     if depth_t.ndim == 2:
@@ -428,7 +414,29 @@ def transform_ext_geo_to_robot_frame(
         n_rot / n_norm.clamp_min(1e-6),
         torch.zeros_like(n_rot),
     )
+    return n_base, depth_t
 
+
+def transform_ext_geo_to_robot_frame(
+    normal_cam: torch.Tensor | np.ndarray,
+    rel_depth: torch.Tensor | np.ndarray,
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    *,
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> torch.Tensor:
+    """Build 9ch canonical Robot-Base-Frame ``ext_geo`` ``[9, H, W]``.
+
+    Channel layout: ``[n_base(0:3), rel_depth(3), depth_diff(4), target_mask(5), ray_base(6:9)]``.
+    """
+    n_base, depth_t = _validate_and_rotate_normals(normal_cam, rel_depth, cam2base_cv)
     ext6 = build_ext_target_channels(
         n_base,
         depth_t,
@@ -445,3 +453,177 @@ def transform_ext_geo_to_robot_frame(
         cam2base_cv, intrinsics, calib_size, (h, w), device=depth_t.device
     )
     return torch.cat((ext6, ray_base), dim=0)
+
+
+def compute_ee_plucker_rays(
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    out_hw: tuple[int, int],
+    ee_pos_base: Sequence[float] | np.ndarray | torch.Tensor,
+    *,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-pixel unit rays and EE-centric Plucker perpendicular vectors.
+
+    Returns:
+        ``(ray_base, d_perp_ee)`` each ``[3, H_out, W_out]`` float32 in Robot Base Frame.
+        ``d_perp_ee`` is the exact signed metric vector from ``ee_pos_base`` to the
+        closest point on each pixel's 3D ray (3D translation-invariant).
+    """
+    mat64 = torch.as_tensor(cam2base_cv, dtype=torch.float64)
+    if mat64.ndim != 2 or mat64.shape != (4, 4):
+        raise ValueError(f"Expected cam2base_cv shape (4, 4), got {tuple(mat64.shape)}")
+    if not torch.isfinite(mat64).all():
+        raise ValueError("cam2base_cv contains non-finite values")
+    ee64 = torch.as_tensor(ee_pos_base, dtype=torch.float64)
+    if ee64.ndim != 1 or ee64.shape != (3,):
+        raise ValueError(f"Expected ee_pos_base shape (3,), got {tuple(ee64.shape)}")
+    if not torch.isfinite(ee64).all():
+        raise ValueError("ee_pos_base contains non-finite values")
+
+    ray_base = compute_robot_frame_rays(
+        mat64, intrinsics, calib_size, out_hw, device=device
+    )
+    # Subtract camera origin and EE position in float64 for exact translation invariance.
+    o_ee = (
+        (mat64[:3, 3].to(device=ee64.device) - ee64)
+        .to(device=ray_base.device, dtype=torch.float32)
+        .view(3, 1, 1)
+    )
+    d_perp_ee = o_ee - (o_ee * ray_base).sum(dim=0, keepdim=True) * ray_base
+    return ray_base, d_perp_ee
+
+
+def transform_ext_geo_to_ee_plucker(
+    normal_cam: torch.Tensor | np.ndarray,
+    rel_depth: torch.Tensor | np.ndarray,
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    *,
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    ee_pos_base: Sequence[float] | np.ndarray | torch.Tensor,
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> torch.Tensor:
+    """Build 12ch EE-centric Plucker ``ext_geo`` ``[12, H, W]``.
+
+    Channel layout:
+    ``[n_base(0:3), rel_depth(3), depth_diff(4), target_mask(5), ray_base(6:9), d_perp_ee(9:12)]``.
+    """
+    n_base, depth_t = _validate_and_rotate_normals(normal_cam, rel_depth, cam2base_cv)
+    ext6 = build_ext_target_channels(
+        n_base,
+        depth_t,
+        bbox_xyxy,
+        augment=augment,
+        jitter_px=jitter_px,
+        scale_jitter=scale_jitter,
+        blur_prob=blur_prob,
+        drop_prob=drop_prob,
+        rng=rng,
+    )
+    _, h, w = depth_t.shape
+    ray_base, d_perp_ee = compute_ee_plucker_rays(
+        cam2base_cv, intrinsics, calib_size, (h, w), ee_pos_base, device=depth_t.device
+    )
+    return torch.cat((ext6, ray_base, d_perp_ee), dim=0)
+
+
+def transform_wri_geo_to_ee_plucker(
+    normal_cam: torch.Tensor | np.ndarray,
+    rel_depth: torch.Tensor | np.ndarray,
+    *,
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    ee_pos_base: Sequence[float] | np.ndarray | torch.Tensor,
+) -> torch.Tensor:
+    """Build 10ch EE-centric Plucker ``wri_geo`` ``[10, H, W]``.
+
+    Channel layout:
+    ``[n_base_wri(0:3), rel_depth(3), ray_base(4:7), d_perp_ee(7:10)]``.
+    """
+    n_base, depth_t = _validate_and_rotate_normals(normal_cam, rel_depth, cam2base_cv)
+    _, h, w = depth_t.shape
+    ray_base, d_perp_ee = compute_ee_plucker_rays(
+        cam2base_cv, intrinsics, calib_size, (h, w), ee_pos_base, device=depth_t.device
+    )
+    return torch.cat((n_base, depth_t, ray_base, d_perp_ee), dim=0)
+
+
+def build_ee_rot6d_grip_state(
+    ee_rot_base: np.ndarray | torch.Tensor | Sequence[Sequence[float]],
+    gripper_norm: float,
+) -> np.ndarray:
+    """Build 7D float32 state ``[rot6d(ee_rot_base), gripper_norm]`` in column order."""
+    rot = np.asarray(ee_rot_base, dtype=np.float64)
+    if rot.shape != (3, 3) or not np.isfinite(rot).all():
+        raise ValueError(f"Expected finite ee_rot_base (3, 3), got {rot.shape}")
+    grip = float(gripper_norm)
+    if not np.isfinite(grip):
+        raise ValueError(f"Expected finite gripper_norm, got {gripper_norm!r}")
+    return np.concatenate(
+        (rot[:, 0], rot[:, 1], np.array([grip], dtype=np.float64)), axis=0
+    ).astype(np.float32)
+
+
+def compose_wrist_cam2base_cv(
+    link7_pos: np.ndarray | Sequence[float],
+    link7_rot: np.ndarray | Sequence[Sequence[float]],
+    wrist_cam_pos_local: np.ndarray | Sequence[float],
+    wrist_cam_quat_local_wxyz: np.ndarray | Sequence[float],
+) -> np.ndarray:
+    """Compose OpenCV 4x4 wrist ``cam2base_cv`` from ``fr3_link7`` pose and MuJoCo local pose."""
+    l7_p = np.asarray(link7_pos, dtype=np.float64)
+    l7_r = np.asarray(link7_rot, dtype=np.float64)
+    pos_local = np.asarray(wrist_cam_pos_local, dtype=np.float64)
+    quat = np.asarray(wrist_cam_quat_local_wxyz, dtype=np.float64)
+    if l7_p.shape != (3,) or not np.isfinite(l7_p).all():
+        raise ValueError(f"Expected finite link7_pos (3,), got {l7_p.shape}")
+    if l7_r.shape != (3, 3) or not np.isfinite(l7_r).all():
+        raise ValueError(f"Expected finite link7_rot (3, 3), got {l7_r.shape}")
+    if pos_local.shape != (3,) or not np.isfinite(pos_local).all():
+        raise ValueError(
+            f"Expected finite wrist_cam_pos_local (3,), got {pos_local.shape}"
+        )
+    if quat.shape != (4,) or not np.isfinite(quat).all():
+        raise ValueError(
+            f"Expected finite wrist_cam_quat_local_wxyz (4,), got {quat.shape}"
+        )
+    q_norm = float(np.linalg.norm(quat))
+    if q_norm <= 1e-8:
+        raise ValueError("wrist_cam_quat_local_wxyz has near-zero norm")
+    w, x, y, z = (float(v) / q_norm for v in quat)
+    rot_gl = np.array(
+        [
+            [
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y - z * w),
+                2.0 * (x * z + y * w),
+            ],
+            [
+                2.0 * (x * y + z * w),
+                1.0 - 2.0 * (x * x + z * z),
+                2.0 * (y * z - x * w),
+            ],
+            [
+                2.0 * (x * z - y * w),
+                2.0 * (y * z + x * w),
+                1.0 - 2.0 * (x * x + y * y),
+            ],
+        ],
+        dtype=np.float64,
+    )
+    # MuJoCo camera frame (+X right, +Y up, -Z forward) -> OpenCV (+X right, +Y down, +Z forward).
+    rot_cv = rot_gl.copy()
+    rot_cv[:, 1:] *= -1.0
+    cam2base = np.eye(4, dtype=np.float64)
+    cam2base[:3, :3] = l7_r @ rot_cv
+    cam2base[:3, 3] = l7_p + l7_r @ pos_local
+    return cam2base

@@ -44,12 +44,18 @@ SHARD_STREAMS: dict[str, tuple[int, np.dtype, str]] = {
     "aux_rgb": (3, np.dtype(np.uint8), "u8"),
     "wrist_rgb": (3, np.dtype(np.uint8), "u8"),
 }
+_WRIST_CAMERA_FIELDS = (
+    "wrist_cam_pos_local",
+    "wrist_cam_quat_local_wxyz",
+    "wrist_intrinsics",
+)
 _INLINE_CAMERA_FIELDS = (
     "primary_cam2base_cv",
     "aux_cam2base_cv",
     "primary_intrinsics",
     "aux_intrinsics",
     "calib_size",
+    *_WRIST_CAMERA_FIELDS,
 )
 _CAMERA_JSONL_FIELDS = ("ep_idx", "catalog_id", *_INLINE_CAMERA_FIELDS)
 _BBOX_WORKER: dict[str, Any] = {}
@@ -388,6 +394,14 @@ def _init_bbox_worker(
 
 
 def _replay_episode_bbox(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+    from vla_sim_datagen.geometry import (
+        OPENCV_TO_OPENGL,
+        euler_to_mat,
+        focal_scale_for_fovy,
+        fovy_from_intrinsics,
+        mat_to_quat,
+        quat_to_mat,
+    )
     from vla_sim_datagen.randomizers import build_default_randomization_pipeline
     from vla_sim_datagen.tasks.base import object_world_corners
     from vla_sim_datagen.tools.generate_spatial_prompts import parse_episode_coords
@@ -451,6 +465,29 @@ def _replay_episode_bbox(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         int(cfg.workspace.primary_image_size[0]),
         int(cfg.workspace.primary_image_size[1]),
     )
+    wrist_spec = emb.default_camera_rig()["wrist"]
+    nom_rot_gl = quat_to_mat(np.asarray(wrist_spec.quat_wxyz, dtype=np.float64))
+    nom_rot_cv = nom_rot_gl @ OPENCV_TO_OPENGL
+    jitter_cv = euler_to_mat("xyz", cam["wrist_rpy_delta_deg"], degrees=True)
+    new_rot_gl = (nom_rot_cv @ jitter_cv) @ OPENCV_TO_OPENGL
+    wrist_cam_pos_local = (
+        np.asarray(wrist_spec.pos, dtype=np.float64)
+        + np.asarray(cam["wrist_shift_m"], dtype=np.float64)
+    ).tolist()
+    wrist_cam_quat_local_wxyz = mat_to_quat(new_rot_gl).tolist()
+    w_w, w_h = int(wrist_spec.resolution[0]), int(wrist_spec.resolution[1])
+    w_fx0, w_fy0, w_cx0, w_cy0 = (float(v) for v in wrist_spec.intrinsics_fx_fy_cx_cy)
+    w_f_scale = focal_scale_for_fovy(
+        fovy_from_intrinsics(w_h, w_fy0), float(cam["wrist_fovy_scale"])
+    )
+    sx_w = float(calib_size[0]) / float(w_w)
+    sy_w = float(calib_size[1]) / float(w_h)
+    wrist_intrinsics = [
+        float(w_fx0 * w_f_scale * sx_w),
+        float(w_fy0 * w_f_scale * sy_w),
+        float(w_cx0 * sx_w),
+        float(w_cy0 * sy_w),
+    ]
     box_p, ok_p = project_obb_xyxy_norm(
         corners,
         primary_cam2world,
@@ -480,6 +517,9 @@ def _replay_episode_bbox(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         "primary_intrinsics": primary_intrinsics,
         "aux_intrinsics": aux_intrinsics,
         "calib_size": [calib_size[0], calib_size[1]],
+        "wrist_cam_pos_local": wrist_cam_pos_local,
+        "wrist_cam_quat_local_wxyz": wrist_cam_quat_local_wxyz,
+        "wrist_intrinsics": wrist_intrinsics,
         "primary_video": _abs_path(src, videos["base_0_rgb"]["path"]),
         "aux_video": _abs_path(src, videos["base_1_rgb"]["path"]),
         "wrist_video": _abs_path(src, videos["left_wrist_0_rgb"]["path"]),
@@ -565,7 +605,14 @@ def compute_episode_cameras(
         workers=workers,
         limit_episodes=limit_episodes,
     )
-    camera_rows = [{k: m[k] for k in _CAMERA_JSONL_FIELDS} for m in metas]
+    camera_rows = [
+        {
+            k: m[k]
+            for k in _CAMERA_JSONL_FIELDS
+            if k in m or k not in _WRIST_CAMERA_FIELDS
+        }
+        for m in metas
+    ]
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in camera_rows)
     out_path = out_dir / "episode_cameras.jsonl"

@@ -21,6 +21,8 @@ from evaluations.cross_sim.contract import (
     decode_d18_ee_local_for_panda,
     encode_panda_targets_to_d18_ee_local,
     make_policy_obs,
+    panda_rot_to_d18_rot,
+    rotate_camera_info_180,
 )
 
 DEFAULT_ASSETS_ROOT = Path("/mnt/public/daibo/datasets/maniskill_assets/carrot")
@@ -446,28 +448,47 @@ def _get_ms_state(
     return p_w, r_w, qpos[:7], grip_width, rp_w, rr_w
 
 
+def _get_ms_ee_pose_base(
+    p_cur: np.ndarray,
+    r_cur: np.ndarray,
+    root_pos_w: np.ndarray,
+    root_rot_w: np.ndarray,
+) -> dict[str, list[Any]]:
+    """Return D18-convention grasp-site pose ``(pos, rot)`` in robot base frame."""
+    ee_pos_base = root_rot_w.T @ (np.asarray(p_cur, dtype=np.float64) - root_pos_w)
+    ee_rot_base = panda_rot_to_d18_rot(
+        root_rot_w.T @ np.asarray(r_cur, dtype=np.float64)
+    )
+    return {
+        "pos": ee_pos_base.tolist(),
+        "rot": ee_rot_base.tolist(),
+    }
+
+
 def _get_ms_camera_info(
     obs: dict[str, Any],
     root_pos_w: np.ndarray,
     root_rot_w: np.ndarray,
     width: int,
     height: int,
+    *,
+    wrist_width: int | None = None,
+    wrist_height: int | None = None,
+    rotate_wrist_180: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Extract robot-base OpenCV extrinsics and intrinsics for ManiSkill ``base_camera``."""
-    sp = obs["sensor_param"]["base_camera"]
-    cam2world_gl = sp["cam2world_gl"][0].detach().cpu().numpy().astype(np.float64)
-    intrinsic = sp["intrinsic_cv"][0].detach().cpu().numpy().astype(np.float64)
-
-    cam2world_cv = cam2world_gl.copy()
-    cam2world_cv[:3, :3] = cam2world_gl[:3, :3] @ np.diag([1.0, -1.0, -1.0])
-
+    """Extract robot-base OpenCV extrinsics and intrinsics for ManiSkill cameras."""
     world_to_base = np.eye(4, dtype=np.float64)
     world_to_base[:3, :3] = root_rot_w.T
     world_to_base[:3, 3] = -root_rot_w.T @ root_pos_w
-    cam2base_cv = world_to_base @ cam2world_cv
 
-    return {
-        "base_0_rgb": {
+    def _build_entry(cam_key: str, w: int, h: int) -> dict[str, Any]:
+        sp = obs["sensor_param"][cam_key]
+        cam2world_gl = sp["cam2world_gl"][0].detach().cpu().numpy().astype(np.float64)
+        intrinsic = sp["intrinsic_cv"][0].detach().cpu().numpy().astype(np.float64)
+        cam2world_cv = cam2world_gl.copy()
+        cam2world_cv[:3, :3] = cam2world_gl[:3, :3] @ np.diag([1.0, -1.0, -1.0])
+        cam2base_cv = world_to_base @ cam2world_cv
+        return {
             "cam2base_cv": cam2base_cv.tolist(),
             "intrinsics": [
                 float(intrinsic[0, 0]),
@@ -475,9 +496,20 @@ def _get_ms_camera_info(
                 float(intrinsic[0, 2]),
                 float(intrinsic[1, 2]),
             ],
-            "image_size": [int(width), int(height)],
+            "image_size": [int(w), int(h)],
         }
+
+    info: dict[str, dict[str, Any]] = {
+        "base_0_rgb": _build_entry("base_camera", width, height)
     }
+    if "hand_camera" in obs.get("sensor_param", {}):
+        w_w = int(width if wrist_width is None else wrist_width)
+        w_h = int(height if wrist_height is None else wrist_height)
+        wri_entry = _build_entry("hand_camera", w_w, w_h)
+        if rotate_wrist_180:
+            wri_entry = rotate_camera_info_180(wri_entry)
+        info["left_wrist_0_rgb"] = wri_entry
+    return info
 
 
 def _check_ms_finger_contact(env, target_actor) -> bool:
@@ -758,6 +790,9 @@ def run_maniskill_episode(
                     rr_w,
                     int(ext_rgb.shape[1]),
                     int(ext_rgb.shape[0]),
+                    wrist_width=int(wri_rgb.shape[1]),
+                    wrist_height=int(wri_rgb.shape[0]),
+                    rotate_wrist_180=rotate_wrist,
                 )
                 p_obs = make_policy_obs(
                     ext_rgb,
@@ -768,6 +803,7 @@ def run_maniskill_episode(
                     state_mode=state_mode,
                     rotate_wrist_180=rotate_wrist,
                     camera_info=camera_info,
+                    ee_pose_base=_get_ms_ee_pose_base(p_cur, r_cur, rp_w, rr_w),
                 )
                 raw_chunk = policy.predict_batch(
                     [p_obs], [case["case_id"]], [gen_idx], eval_seed=eval_seed

@@ -15,24 +15,34 @@
 """Geo-DiT cerebellum model and shared geometry utilities."""
 
 from .geometry import (
+    build_ee_rot6d_grip_state,
     build_ext_target_channels,
+    compose_wrist_cam2base_cv,
+    compute_ee_plucker_rays,
     compute_lighting_invariant_edge,
     compute_rel_depth_and_normal,
     compute_robot_frame_rays,
     dequantize_geo_i8,
     quantize_geo_i8,
+    transform_ext_geo_to_ee_plucker,
     transform_ext_geo_to_robot_frame,
+    transform_wri_geo_to_ee_plucker,
 )
 from .model import GeoDitConfig, GeoDitPolicy
 
 __all__ = [
     "GeoDitConfig",
     "GeoDitPolicy",
+    "build_ee_rot6d_grip_state",
     "build_ext_target_channels",
+    "compose_wrist_cam2base_cv",
+    "compute_ee_plucker_rays",
     "compute_lighting_invariant_edge",
     "compute_rel_depth_and_normal",
     "compute_robot_frame_rays",
     "dequantize_geo_i8",
     "quantize_geo_i8",
+    "transform_ext_geo_to_ee_plucker",
     "transform_ext_geo_to_robot_frame",
+    "transform_wri_geo_to_ee_plucker",
 ]

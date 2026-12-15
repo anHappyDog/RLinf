@@ -119,6 +119,8 @@ def _write_tiny_geo_dit_ckpt(
     use_rgb: bool = True,
     use_wrist_edge: bool = False,
     use_robot_frame: bool = False,
+    use_ee_plucker: bool = False,
+    state_representation: str = "qpos8",
 ) -> None:
     dino_cfg = (
         {
@@ -139,10 +141,12 @@ def _write_tiny_geo_dit_ckpt(
         enc_layers=1,
         dec_layers=1,
         heads=4,
-        state_dim=8,
+        state_dim=7 if state_representation == "ee_rot6d_grip" else 8,
         action_horizon=8,
         action_dim=10,
         use_robot_frame=use_robot_frame,
+        use_ee_plucker=use_ee_plucker,
+        state_representation=state_representation,
         use_wrist_edge=use_wrist_edge,
         use_rgb=use_rgb,
         dinov2_model_path=None,
@@ -722,7 +726,7 @@ def test_geo_dit_vla_sim_policy_robot_frame_and_camera_info_contract(
 
 
 def test_policy_bridge_preserves_camera_info() -> None:
-    """Verify binary policy bridge round-trips optional ``camera_info`` losslessly."""
+    """Verify binary policy bridge round-trips ``camera_info`` and ``ee_pose_base``."""
     from evaluations.vla_sim.policy_bridge import (
         decode_predict_request,
         encode_predict_request,
@@ -733,10 +737,20 @@ def test_policy_bridge_preserves_camera_info() -> None:
             "cam2base_cv": np.eye(4).tolist(),
             "intrinsics": [480.0, 480.0, 320.0, 180.0],
             "image_size": [640, 360],
-        }
+        },
+        "left_wrist_0_rgb": {
+            "cam2base_cv": np.eye(4).tolist(),
+            "intrinsics": [454.0, 454.0, 318.0, 182.0],
+            "image_size": [640, 360],
+        },
+    }
+    ee_pose = {
+        "pos": [0.45, 0.02, 0.31],
+        "rot": [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
     }
     obs_with = _make_raw_obs(0)
     obs_with["camera_info"] = cam_info
+    obs_with["ee_pose_base"] = ee_pose
     obs_without = _make_raw_obs(1)
 
     payload = encode_predict_request(
@@ -747,4 +761,284 @@ def test_policy_bridge_preserves_camera_info() -> None:
     assert dec_gens == [0, 1]
     assert dec_seed == 42
     assert dec_obs[0]["camera_info"] == cam_info
+    assert dec_obs[0]["ee_pose_base"] == ee_pose
     assert "camera_info" not in dec_obs[1]
+    assert "ee_pose_base" not in dec_obs[1]
+
+
+def test_rotate_camera_info_180_and_make_policy_obs_ee_pose() -> None:
+    """Verify 180-deg camera_info rotation preserves projection and SO(3), plus ee_pose_base."""
+    pytest.importorskip("vla_sim_datagen")
+    from evaluations.cross_sim.contract import make_policy_obs, rotate_camera_info_180
+
+    t_orig = np.array(
+        [
+            [0.0, 1.0, 0.0, 0.42],
+            [1.0, 0.0, 0.0, -0.05],
+            [0.0, 0.0, -1.0, 0.38],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    orig = {
+        "cam2base_cv": t_orig.tolist(),
+        "intrinsics": [450.0, 460.0, 312.5, 174.25],
+        "image_size": [640, 360],
+    }
+    rot = rotate_camera_info_180(orig)
+    # Input dict is never mutated.
+    assert orig["intrinsics"] == [450.0, 460.0, 312.5, 174.25]
+    t_rot = np.asarray(rot["cam2base_cv"], dtype=np.float64)
+    assert np.isclose(np.linalg.det(t_rot[:3, :3]), 1.0, atol=1e-12)
+    assert np.allclose(t_rot[:3, 2], t_orig[:3, 2])
+    assert np.allclose(t_rot[:3, 3], t_orig[:3, 3])
+    assert rot["intrinsics"] == pytest.approx(
+        [450.0, 460.0, 640.0 - 312.5, 360.0 - 174.25]
+    )
+
+    # Projecting any 3D point maps (u, v) -> (W - u, H - v) identically.
+    p_base = np.array([0.48, 0.03, 0.05], dtype=np.float64)
+
+    def _proj(entry: dict[str, Any]) -> tuple[float, float]:
+        t = np.asarray(entry["cam2base_cv"], dtype=np.float64)
+        p_cam = t[:3, :3].T @ (p_base - t[:3, 3])
+        fx, fy, cx, cy = entry["intrinsics"]
+        return fx * (p_cam[0] / p_cam[2]) + cx, fy * (p_cam[1] / p_cam[2]) + cy
+
+    u0, v0 = _proj(orig)
+    u1, v1 = _proj(rot)
+    assert u1 == pytest.approx(640.0 - u0, abs=1e-9)
+    assert v1 == pytest.approx(360.0 - v0, abs=1e-9)
+
+    # Double rotation is identity.
+    rot2 = rotate_camera_info_180(rot)
+    assert np.allclose(rot2["cam2base_cv"], orig["cam2base_cv"])
+    assert rot2["intrinsics"] == pytest.approx(orig["intrinsics"])
+
+    with pytest.raises(ValueError, match="4x4"):
+        rotate_camera_info_180(
+            {
+                "cam2base_cv": np.eye(3).tolist(),
+                "intrinsics": [1, 1, 1, 1],
+                "image_size": [2, 2],
+            }
+        )
+
+    ee_pose = {"pos": [0.4, 0.0, 0.3], "rot": np.diag([1.0, -1.0, -1.0]).tolist()}
+    img = np.zeros((32, 48, 3), dtype=np.uint8)
+    obs_no_ee = make_policy_obs(
+        img, img, prompt="Pick up cube.", joint_qpos7=np.zeros(7), gripper_width_m=0.08
+    )
+    assert "ee_pose_base" not in obs_no_ee
+    obs_ee = make_policy_obs(
+        img,
+        img,
+        prompt="Pick up cube.",
+        joint_qpos7=np.zeros(7),
+        gripper_width_m=0.08,
+        ee_pose_base=ee_pose,
+    )
+    assert obs_ee["ee_pose_base"] == ee_pose
+
+
+def test_apply_geo_diagnostics_v4_ee_plucker() -> None:
+    """Verify FLATTEN_3D and ZERO_MASK on 12ch ext_geo and 10ch wri_geo."""
+    ext12 = torch.arange(1, 1 + 2 * 12 * 4 * 4, dtype=torch.float32).reshape(
+        2, 12, 4, 4
+    )
+    wri10 = torch.arange(1, 1 + 2 * 10 * 4 * 4, dtype=torch.float32).reshape(
+        2, 10, 4, 4
+    )
+    ext_orig, wri_orig = ext12.clone(), wri10.clone()
+
+    ext_flat, wri_flat = apply_geo_diagnostics(
+        ext12, wri10, flatten_3d=True, zero_mask=False
+    )
+    assert torch.all(ext_flat[:, 0:5] == 0.0)
+    assert torch.equal(ext_flat[:, 5:6], ext_orig[:, 5:6])
+    assert torch.all(ext_flat[:, 6:12] == 0.0)
+    assert torch.all(wri_flat[:, 0:10] == 0.0)
+
+    ext_zm, wri_zm = apply_geo_diagnostics(
+        ext12, wri10, flatten_3d=False, zero_mask=True
+    )
+    assert torch.equal(ext_zm[:, 0:4], ext_orig[:, 0:4])
+    assert torch.all(ext_zm[:, 4:6] == 0.0)
+    assert torch.equal(ext_zm[:, 6:12], ext_orig[:, 6:12])
+    assert torch.equal(wri_zm, wri_orig)
+    assert torch.equal(ext12, ext_orig) and torch.equal(wri10, wri_orig)
+
+
+def test_geo_dit_vla_sim_policy_v4_ee_plucker_and_ee_rot6d_grip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify GeoDit v4 (12ch ext + 10ch wri Plucker + 7D ee_rot6d_grip) inference contract."""
+    from rlinf.models.embodiment.geo_dit import build_ee_rot6d_grip_state
+
+    ckpt_v4 = tmp_path / "geo_dit_v4_plucker"
+    _write_tiny_geo_dit_ckpt(
+        ckpt_v4,
+        use_rgb=True,
+        use_wrist_edge=False,
+        use_robot_frame=False,
+        use_ee_plucker=True,
+        state_representation="ee_rot6d_grip",
+    )
+
+    server, _, url = _make_fake_vllm_server(['{"bbox_2d": [200, 200, 600, 600]}'])
+
+    def _fake_load_moge2(
+        model_path: Any,
+        device: Any,
+        *,
+        num_tokens: int = 768,
+        compile_enabled: bool = True,
+        pad_batch: int = 0,
+    ) -> _MoGe2Runner:
+        del model_path
+        return _MoGe2Runner(
+            _FakeRawMoGe2(),
+            device=device,
+            num_tokens=num_tokens,
+            compile_enabled=compile_enabled,
+            pad_batch=pad_batch,
+            recover_fn=_fake_recover_focal_shift,
+        )
+
+    monkeypatch.setattr(geo_dit_policy, "_load_moge2_model", _fake_load_moge2)
+    monkeypatch.setenv("RLINF_BRAIN_VLLM_URL", url)
+    monkeypatch.setenv("RLINF_BRAIN_REFRESH_EVERY", "2")
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_FLATTEN_3D", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_MASK", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_RGB", raising=False)
+
+    cam_ext = {
+        "cam2base_cv": [
+            [0.0, 0.0, 1.0, -0.5],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.6],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        "intrinsics": [480.0, 480.0, 320.0, 180.0],
+        "image_size": [640, 360],
+    }
+    cam_wri = {
+        "cam2base_cv": [
+            [1.0, 0.0, 0.0, 0.45],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        "intrinsics": [454.0, 454.0, 320.0, 180.0],
+        "image_size": [640, 360],
+    }
+    ee_rot = [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]
+    ee_pose = {"pos": [0.46, 0.01, 0.35], "rot": ee_rot}
+
+    try:
+        policy = GeoDitVlaSimPolicy(
+            ckpt_v4, device="cpu", exec_chunk=8, num_steps=2, precision="fp32"
+        )
+        assert policy.use_ee_plucker is True
+        assert policy.state_representation == "ee_rot6d_grip"
+        assert policy.use_wrist_edge is False
+        assert policy.metadata["use_ee_plucker"] is True
+        assert policy.metadata["state_representation"] == "ee_rot6d_grip"
+        assert policy.metadata["brain_refresh_every"] == 2
+
+        # Missing wrist camera_info or ee_pose_base raises clear ValueError.
+        obs_no_wri = _make_raw_obs(0)
+        obs_no_wri["camera_info"] = {"base_0_rgb": cam_ext}
+        obs_no_wri["ee_pose_base"] = ee_pose
+        with pytest.raises(ValueError, match="left_wrist_0_rgb"):
+            policy.predict_batch([obs_no_wri], ["c_no_wri"], [0], eval_seed=0)
+
+        obs_no_ee = _make_raw_obs(1)
+        obs_no_ee["camera_info"] = {"base_0_rgb": cam_ext, "left_wrist_0_rgb": cam_wri}
+        with pytest.raises(ValueError, match="ee_pose_base"):
+            policy.predict_batch([obs_no_ee], ["c_no_ee"], [0], eval_seed=0)
+
+        captured: dict[str, Any] = {}
+        orig_sample = policy.model.sample_actions
+
+        def _spy(
+            ext_geo: torch.Tensor,
+            wri_geo: torch.Tensor,
+            state: torch.Tensor,
+            state_mask: torch.Tensor | None = None,
+            *,
+            ext_rgb: torch.Tensor | None = None,
+            wri_rgb: torch.Tensor | None = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            captured["ext"] = ext_geo.clone()
+            captured["wri"] = wri_geo.clone()
+            captured["state"] = state.clone()
+            captured["state_mask"] = None if state_mask is None else state_mask.clone()
+            return orig_sample(
+                ext_geo,
+                wri_geo,
+                state,
+                state_mask,
+                ext_rgb=ext_rgb,
+                wri_rgb=wri_rgb,
+                **kwargs,
+            )
+
+        monkeypatch.setattr(policy.model, "sample_actions", _spy)
+
+        obs_ok = _make_raw_obs(2)
+        obs_ok["state"][7] = 0.08
+        obs_ok["state_mask"] = np.array([False] * 7 + [True], dtype=bool)
+        obs_ok["camera_info"] = {"base_0_rgb": cam_ext, "left_wrist_0_rgb": cam_wri}
+        obs_ok["ee_pose_base"] = ee_pose
+
+        obs_masked_grip = _make_raw_obs(3)
+        obs_masked_grip["state"][7] = 0.08
+        obs_masked_grip["state_mask"] = np.zeros(8, dtype=bool)
+        obs_masked_grip["camera_info"] = {
+            "base_0_rgb": cam_ext,
+            "left_wrist_0_rgb": cam_wri,
+        }
+        obs_masked_grip["ee_pose_base"] = ee_pose
+
+        out = policy.predict_batch(
+            [obs_ok, obs_masked_grip], ["c_ok", "c_mg"], [0, 0], eval_seed=7
+        )
+        assert out.shape == (2, 8, 10) and out.dtype == np.float32
+        assert np.isfinite(out).all()
+        assert captured["ext"].shape == (2, 12, 24, 24)
+        assert captured["wri"].shape == (2, 10, 24, 24)
+        assert captured["state"].shape == (2, 7)
+
+        exp_state0 = build_ee_rot6d_grip_state(ee_rot, 0.08)
+        exp_state1 = build_ee_rot6d_grip_state(ee_rot, 0.0)
+        assert np.allclose(captured["state"][0].numpy(), exp_state0, atol=1e-6)
+        assert np.allclose(captured["state"][1].numpy(), exp_state1, atol=1e-6)
+        assert captured["state_mask"][0].tolist() == [True] * 7
+        assert captured["state_mask"][1].tolist() == [True] * 6 + [False]
+
+        # FLATTEN_3D zeroes all geometry + Plucker channels while keeping ch5 target_mask.
+        monkeypatch.setenv("RLINF_GEODIT_DIAG_FLATTEN_3D", "1")
+        p_flat = GeoDitVlaSimPolicy(
+            ckpt_v4, device="cpu", exec_chunk=8, num_steps=2, precision="fp32"
+        )
+        orig_flat = p_flat.model.sample_actions
+        monkeypatch.setattr(
+            p_flat.model,
+            "sample_actions",
+            lambda ext_geo, wri_geo, state, state_mask=None, **kw: (
+                captured.update(
+                    {"ext_flat": ext_geo.clone(), "wri_flat": wri_geo.clone()}
+                ),
+                orig_flat(ext_geo, wri_geo, state, state_mask, **kw),
+            )[1],
+        )
+        p_flat.predict_batch([obs_ok], ["c_v4_flat"], [0], eval_seed=7)
+        assert torch.all(captured["ext_flat"][:, 0:5] == 0.0)
+        assert float(captured["ext_flat"][:, 5:6].abs().max()) > 0.5
+        assert torch.all(captured["ext_flat"][:, 6:12] == 0.0)
+        assert torch.all(captured["wri_flat"][:, 0:10] == 0.0)
+    finally:
+        server.shutdown()
+        server.server_close()

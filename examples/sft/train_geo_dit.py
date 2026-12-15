@@ -39,6 +39,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from rlinf.data.datasets.openpi.mixture import NumericEpisodeCache  # noqa: E402
+from rlinf.data.datasets.openpi_official.action_space import (  # noqa: E402
+    fr3_link7_and_ee_fk,
+)
 from rlinf.data.datasets.openpi_official.qtarget import (  # noqa: E402
     normalize_qtarget_sample,
     qtarget_assets,
@@ -46,10 +49,14 @@ from rlinf.data.datasets.openpi_official.qtarget import (  # noqa: E402
 from rlinf.models.embodiment.geo_dit import (  # noqa: E402
     GeoDitConfig,
     GeoDitPolicy,
+    build_ee_rot6d_grip_state,
     build_ext_target_channels,
+    compose_wrist_cam2base_cv,
     compute_lighting_invariant_edge,
     dequantize_geo_i8,
+    transform_ext_geo_to_ee_plucker,
     transform_ext_geo_to_robot_frame,
+    transform_wri_geo_to_ee_plucker,
 )
 from rlinf.utils.logging import get_logger  # noqa: E402
 
@@ -61,6 +68,11 @@ _CAMERA_META_KEYS = (
     "primary_intrinsics",
     "aux_intrinsics",
     "calib_size",
+)
+_WRIST_CAMERA_META_KEYS = (
+    "wrist_cam_pos_local",
+    "wrist_cam_quat_local_wxyz",
+    "wrist_intrinsics",
 )
 _STRIP_PREFIXES = ("_orig_mod.", "module.")
 _DEFAULT_DINOV2_PATH = "/mnt/public/daibo/models/dinov2-base"
@@ -247,6 +259,20 @@ def build_optimizer_param_groups(
     return groups
 
 
+def _rodrigues_rot(rotvec: np.ndarray) -> np.ndarray:
+    theta = float(np.linalg.norm(rotvec))
+    if theta < 1e-12:
+        return np.eye(3, dtype=np.float64)
+    k = rotvec / theta
+    kx, ky, kz = float(k[0]), float(k[1]), float(k[2])
+    skew = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    return (
+        np.eye(3, dtype=np.float64)
+        + math.sin(theta) * skew
+        + (1.0 - math.cos(theta)) * (skew @ skew)
+    )
+
+
 class GeoCacheDataset(Dataset):
     """Dataset joining sharded MoGe-2 int8 + RGB u8 memmaps with D18 qtarget parquets."""
 
@@ -257,7 +283,10 @@ class GeoCacheDataset(Dataset):
         *,
         use_rgb: bool = True,
         use_robot_frame: bool = False,
+        use_ee_plucker: bool = False,
         use_wrist_edge: bool = False,
+        state_representation: str = "qpos8",
+        ee_rot_noise_std: float = 0.02,
         aux_view_prob: float = 0.5,
         state_qpos_dropout_prob: float = 0.35,
         state_qpos_noise_std: float = 0.08,
@@ -271,7 +300,25 @@ class GeoCacheDataset(Dataset):
         self.dataset_dir = Path(dataset_dir).expanduser().resolve()
         self.use_rgb = bool(use_rgb)
         self.use_robot_frame = bool(use_robot_frame)
+        self.use_ee_plucker = bool(use_ee_plucker)
         self.use_wrist_edge = bool(use_wrist_edge)
+        self.state_representation = str(state_representation)
+        self.ee_rot_noise_std = float(ee_rot_noise_std)
+        if self.use_ee_plucker and self.use_robot_frame:
+            raise ValueError(
+                "use_ee_plucker and use_robot_frame are mutually exclusive"
+            )
+        if self.use_ee_plucker and self.use_wrist_edge:
+            raise ValueError("use_ee_plucker and use_wrist_edge are mutually exclusive")
+        if self.state_representation not in ("qpos8", "ee_rot6d_grip"):
+            raise ValueError(
+                "Expected state_representation in ('qpos8', 'ee_rot6d_grip'), "
+                f"got {self.state_representation!r}"
+            )
+        if self.ee_rot_noise_std < 0.0:
+            raise ValueError(
+                f"Expected non-negative ee_rot_noise_std, got {self.ee_rot_noise_std}"
+            )
         self.aux_view_prob = float(aux_view_prob)
         self.state_qpos_dropout_prob = float(state_qpos_dropout_prob)
         self.state_qpos_noise_std = float(state_qpos_noise_std)
@@ -320,9 +367,15 @@ class GeoCacheDataset(Dataset):
                 row = json.loads(line)
                 train_rows[row["catalog_id"]] = row
 
+        need_cameras = self.use_robot_frame or self.use_ee_plucker
+        req_cam_keys = (
+            (*_CAMERA_META_KEYS, *_WRIST_CAMERA_META_KEYS)
+            if self.use_ee_plucker
+            else _CAMERA_META_KEYS
+        )
         camera_rows: dict[str, dict[str, Any]] = {}
         cameras_path = self.cache_dir / "episode_cameras.jsonl"
-        if self.use_robot_frame and cameras_path.is_file():
+        if need_cameras and cameras_path.is_file():
             for line in cameras_path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     cam_row = json.loads(line)
@@ -360,32 +413,37 @@ class GeoCacheDataset(Dataset):
                 "row": row,
                 "anchors": anchors,
             }
-            if self.use_robot_frame:
+            if need_cameras:
                 cid = ep["catalog_id"]
                 cam_src = camera_rows.get(cid)
                 if cam_src is None:
-                    has_inline = all(ep.get(k) is not None for k in _CAMERA_META_KEYS)
+                    has_inline = all(ep.get(k) is not None for k in req_cam_keys)
                     if has_inline:
                         cam_src = ep
                     elif not cameras_path.is_file():
+                        mode_flag = (
+                            "use_ee_plucker=True"
+                            if self.use_ee_plucker
+                            else "use_robot_frame=True"
+                        )
                         raise FileNotFoundError(
-                            f"use_robot_frame=True requires {cameras_path} or inline "
+                            f"{mode_flag} requires {cameras_path} or inline "
                             f"camera fields in episode_index.jsonl (missing for {cid!r})"
                         )
                     else:
                         raise KeyError(
                             f"Missing camera metadata for catalog_id={cid!r} in {cameras_path}"
                         )
-                missing = [k for k in _CAMERA_META_KEYS if cam_src.get(k) is None]
+                missing = [k for k in req_cam_keys if cam_src.get(k) is None]
                 if missing:
                     raise KeyError(
                         f"Incomplete camera metadata for catalog_id={cid!r}: missing {missing}"
                     )
                 ep_entry["primary_cam2base_cv"] = np.asarray(
-                    cam_src["primary_cam2base_cv"], dtype=np.float32
+                    cam_src["primary_cam2base_cv"], dtype=np.float64
                 )
                 ep_entry["aux_cam2base_cv"] = np.asarray(
-                    cam_src["aux_cam2base_cv"], dtype=np.float32
+                    cam_src["aux_cam2base_cv"], dtype=np.float64
                 )
                 ep_entry["primary_intrinsics"] = tuple(
                     float(v) for v in cam_src["primary_intrinsics"]
@@ -397,6 +455,16 @@ class GeoCacheDataset(Dataset):
                     int(cam_src["calib_size"][0]),
                     int(cam_src["calib_size"][1]),
                 )
+                if self.use_ee_plucker:
+                    ep_entry["wrist_cam_pos_local"] = np.asarray(
+                        cam_src["wrist_cam_pos_local"], dtype=np.float64
+                    )
+                    ep_entry["wrist_cam_quat_local_wxyz"] = np.asarray(
+                        cam_src["wrist_cam_quat_local_wxyz"], dtype=np.float64
+                    )
+                    ep_entry["wrist_intrinsics"] = tuple(
+                        float(v) for v in cam_src["wrist_intrinsics"]
+                    )
             self.episodes.append(ep_entry)
             ends.append(total)
         if not self.episodes:
@@ -467,7 +535,7 @@ class GeoCacheDataset(Dataset):
 
     def _read_qtarget(
         self, row: dict[str, Any], frame: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if self._numeric_cache is None:
             self._numeric_cache = NumericEpisodeCache(self.cache_files)
         cols = ["action", "observation.state", "observation.state_mask"]
@@ -494,15 +562,15 @@ class GeoCacheDataset(Dataset):
         if row.get("action_mask_feature"):
             action_mask &= arrays[row["action_mask_feature"]][selected].astype(bool)
 
-        state = arrays["observation.state"][frame].astype(np.float32)
+        state_raw = arrays["observation.state"][frame].astype(np.float32)
         state_mask = arrays["observation.state_mask"][frame].astype(bool) & np.isfinite(
-            state
+            state_raw
         )
         stats = self.schemas[row["schema_id"]]
         norm_state, norm_actions, ee_mask = normalize_qtarget_sample(
-            state, state_mask, actions, action_mask, stats, self.model_adapter
+            state_raw, state_mask, actions, action_mask, stats, self.model_adapter
         )
-        return norm_state, state_mask, norm_actions, ee_mask
+        return norm_state, state_mask, norm_actions, ee_mask, state_raw
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         ep_i = int(np.searchsorted(self.ends, index, side="right"))
@@ -510,6 +578,14 @@ class GeoCacheDataset(Dataset):
         offset = index - (int(self.ends[ep_i - 1]) if ep_i > 0 else 0)
         frame = int(ep["anchors"][offset])
         rng = np.random.default_rng([self.seed & 0xFFFFFFFF, self.epoch, index])
+
+        norm_state, state_mask_raw, actions, action_mask, state_raw = (
+            self._read_qtarget(ep["row"], frame)
+        )
+        fk_result: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        if self.use_ee_plucker or self.state_representation == "ee_rot6d_grip":
+            q7 = np.where(state_mask_raw[:7], state_raw[:7], 0.0)
+            fk_result = fr3_link7_and_ee_fk(q7)
 
         use_aux = float(rng.random()) < self.aux_view_prob
         ext_view = "aux" if use_aux else "primary"
@@ -525,7 +601,23 @@ class GeoCacheDataset(Dataset):
         ext_raw = dequantize_geo_i8(
             np.array(self._get_geo_memmap(shard_id, ext_view)[shard_pos], copy=True)
         )
-        if self.use_robot_frame:
+        if self.use_ee_plucker:
+            assert fk_result is not None
+            link7_pos, link7_rot, ee_pos, _ = fk_result
+            cam_mat = ep["aux_cam2base_cv"] if use_aux else ep["primary_cam2base_cv"]
+            cam_intr = ep["aux_intrinsics"] if use_aux else ep["primary_intrinsics"]
+            ext_geo = transform_ext_geo_to_ee_plucker(
+                ext_raw[:3],
+                ext_raw[3:4],
+                bbox,
+                cam2base_cv=cam_mat,
+                intrinsics=cam_intr,
+                calib_size=ep["calib_size"],
+                ee_pos_base=ee_pos,
+                augment=self.bbox_augment,
+                rng=rng,
+            )
+        elif self.use_robot_frame:
             cam_mat = ep["aux_cam2base_cv"] if use_aux else ep["primary_cam2base_cv"]
             cam_intr = ep["aux_intrinsics"] if use_aux else ep["primary_intrinsics"]
             ext_geo = transform_ext_geo_to_robot_frame(
@@ -550,7 +642,24 @@ class GeoCacheDataset(Dataset):
         wri_raw = dequantize_geo_i8(
             np.array(self._get_geo_memmap(shard_id, "wrist")[shard_pos], copy=True)
         )
-        if self.use_wrist_edge:
+        if self.use_ee_plucker:
+            assert fk_result is not None
+            link7_pos, link7_rot, ee_pos, _ = fk_result
+            wri_cam2base_cv = compose_wrist_cam2base_cv(
+                link7_pos,
+                link7_rot,
+                ep["wrist_cam_pos_local"],
+                ep["wrist_cam_quat_local_wxyz"],
+            )
+            wri_geo = transform_wri_geo_to_ee_plucker(
+                wri_raw[:3],
+                wri_raw[3:4],
+                cam2base_cv=wri_cam2base_cv,
+                intrinsics=ep["wrist_intrinsics"],
+                calib_size=ep["calib_size"],
+                ee_pos_base=ee_pos,
+            )
+        elif self.use_wrist_edge:
             if wri_raw.shape[0] == 5:
                 wri_geo = wri_raw
             else:
@@ -567,22 +676,34 @@ class GeoCacheDataset(Dataset):
         else:
             wri_geo = wri_raw[:4]
 
-        state, state_mask, actions, action_mask = self._read_qtarget(ep["row"], frame)
-        state = state.copy()
-        state_mask = state_mask.copy()
-        if (
-            self.state_qpos_dropout_prob > 0.0
-            and float(rng.random()) < self.state_qpos_dropout_prob
-        ):
-            state[:7] = 0.0
-            state_mask[:7] = False
-        elif self.state_qpos_noise_std > 0.0:
-            state[:7] = np.clip(
-                state[:7]
-                + rng.normal(0.0, self.state_qpos_noise_std, size=7).astype(np.float32),
-                -1.0,
-                1.0,
-            )
+        if self.state_representation == "ee_rot6d_grip":
+            assert fk_result is not None
+            ee_rot = fk_result[3]
+            if self.ee_rot_noise_std > 0.0:
+                rotvec = rng.normal(0.0, self.ee_rot_noise_std, size=3)
+                ee_rot = ee_rot @ _rodrigues_rot(rotvec)
+            state = build_ee_rot6d_grip_state(ee_rot, float(norm_state[7]))
+            state_mask = np.ones(7, dtype=bool)
+            state_mask[:6] = bool(state_mask_raw[:7].all())
+            state_mask[6] = bool(state_mask_raw[7])
+        else:
+            state = norm_state.copy()
+            state_mask = state_mask_raw.copy()
+            if (
+                self.state_qpos_dropout_prob > 0.0
+                and float(rng.random()) < self.state_qpos_dropout_prob
+            ):
+                state[:7] = 0.0
+                state_mask[:7] = False
+            elif self.state_qpos_noise_std > 0.0:
+                state[:7] = np.clip(
+                    state[:7]
+                    + rng.normal(0.0, self.state_qpos_noise_std, size=7).astype(
+                        np.float32
+                    ),
+                    -1.0,
+                    1.0,
+                )
 
         sample: dict[str, torch.Tensor] = {
             "ext_geo": ext_geo,
@@ -645,7 +766,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--rgb-gray-prob", type=float, default=0.50)
     ap.add_argument("--no-rgb-aug", action="store_true")
     ap.add_argument("--use-robot-frame", action="store_true")
+    ap.add_argument("--use-ee-plucker", action="store_true")
     ap.add_argument("--use-wrist-edge", action="store_true")
+    ap.add_argument("--use-qk-norm", action="store_true")
+    ap.add_argument(
+        "--state-representation",
+        choices=["qpos8", "ee_rot6d_grip"],
+        default="qpos8",
+    )
+    ap.add_argument("--ee-rot-noise-std", type=float, default=0.02)
     ap.add_argument("--aux-view-prob", type=float, default=0.5)
     ap.add_argument("--state-qpos-dropout-prob", type=float, default=0.35)
     ap.add_argument("--state-qpos-noise-std", type=float, default=0.08)
@@ -717,7 +846,10 @@ def main(argv: list[str] | None = None) -> None:
         args.dataset_dir,
         use_rgb=args.use_rgb,
         use_robot_frame=args.use_robot_frame,
+        use_ee_plucker=args.use_ee_plucker,
         use_wrist_edge=args.use_wrist_edge,
+        state_representation=args.state_representation,
+        ee_rot_noise_std=args.ee_rot_noise_std,
         aux_view_prob=args.aux_view_prob,
         state_qpos_dropout_prob=args.state_qpos_dropout_prob,
         state_qpos_noise_std=args.state_qpos_noise_std,
@@ -738,10 +870,14 @@ def main(argv: list[str] | None = None) -> None:
         dec_layers=args.dec_layers,
         heads=args.heads,
         mlp_ratio=args.mlp_ratio,
-        ext_channels=9 if args.use_robot_frame else 6,
-        wri_channels=5 if args.use_wrist_edge else 4,
+        ext_channels=12 if args.use_ee_plucker else (9 if args.use_robot_frame else 6),
+        wri_channels=10 if args.use_ee_plucker else (5 if args.use_wrist_edge else 4),
         use_robot_frame=args.use_robot_frame,
+        use_ee_plucker=args.use_ee_plucker,
         use_wrist_edge=args.use_wrist_edge,
+        use_qk_norm=args.use_qk_norm,
+        state_representation=args.state_representation,
+        state_dim=7 if args.state_representation == "ee_rot6d_grip" else 8,
         use_rgb=args.use_rgb,
         dinov2_model_path=args.dinov2_model_path if args.use_rgb else None,
         freeze_dinov2=args.freeze_dinov2,
@@ -772,11 +908,15 @@ def main(argv: list[str] | None = None) -> None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info(
             "GeoDitPolicy ready: params=%.2fM (trainable=%.2fM), use_rgb=%s, "
-            "conv_stem=%s, view_bias=%s, num_t=%d, loss=%s, ema=%.4f, beta2=%.3f, "
-            "world=%d, gbs=%d, mbs=%d, accum=%d, samples=%d",
+            "ee_plucker=%s, qk_norm=%s, state=%s, conv_stem=%s, view_bias=%s, "
+            "num_t=%d, loss=%s, ema=%.4f, beta2=%.3f, world=%d, gbs=%d, mbs=%d, "
+            "accum=%d, samples=%d",
             n_params / 1e6,
             n_trainable / 1e6,
             args.use_rgb,
+            args.use_ee_plucker,
+            args.use_qk_norm,
+            args.state_representation,
             args.use_conv_stem,
             args.use_time_view_bias,
             args.num_t_samples,
@@ -898,12 +1038,23 @@ def main(argv: list[str] | None = None) -> None:
             accum_metrics[2] += metrics["rotation6"].double() / grad_accum
             accum_metrics[3] += metrics["gripper1"].double() / grad_accum
 
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
-        )
-        optimizer.step()
-        if ema is not None:
-            ema.update(model, step)
+        grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+        all_finite = torch.isfinite(grad_norm_t).to(device=device, dtype=torch.int32)
+        if world_size > 1:
+            dist.all_reduce(all_finite, op=dist.ReduceOp.MIN)
+        grad_norm = float(grad_norm_t)
+        if bool(all_finite.item()):
+            optimizer.step()
+            if ema is not None:
+                ema.update(model, step)
+        else:
+            optimizer.zero_grad(set_to_none=True)
+            if is_main:
+                LOGGER.warning(
+                    "Skipping optimizer step %d due to non-finite grad_norm (rank0=%s)",
+                    step,
+                    grad_norm,
+                )
 
         should_log = step in (1, 50, 500, args.max_steps) or (
             args.log_interval > 0 and step % args.log_interval == 0
@@ -932,7 +1083,7 @@ def main(argv: list[str] | None = None) -> None:
                     "position3": float(accum_metrics[1]),
                     "rotation6": float(accum_metrics[2]),
                     "gripper1": float(accum_metrics[3]),
-                    "grad_norm": grad_norm,
+                    "grad_norm": grad_norm if math.isfinite(grad_norm) else None,
                     "s_per_it": s_per_it,
                     "peak_hbm_gb": peak_hbm,
                 }

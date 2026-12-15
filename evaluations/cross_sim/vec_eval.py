@@ -28,6 +28,7 @@ from evaluations.cross_sim.libero_env import (
     _ensure_libero_importable,
     _get_libero_body_pos,
     _get_libero_camera_info,
+    _get_libero_ee_pose_base,
     _make_libero_env,
     _max_open_width_for_libero,
     _osc_pose_feedback_action,
@@ -50,6 +51,7 @@ from evaluations.cross_sim.maniskill_env import (
     RobotUid,
     _check_ms_finger_contact,
     _get_ms_camera_info,
+    _get_ms_ee_pose_base,
     _get_ms_state,
     _make_single_episode_env,
     _world_pose_to_ms_action,
@@ -110,7 +112,14 @@ def _step_ms_case_in_worker(
             ext_rgb = obs["sensor_data"]["base_camera"]["rgb"][0].detach().cpu().numpy()
             wri_rgb = obs["sensor_data"]["hand_camera"]["rgb"][0].detach().cpu().numpy()
             cam_info = _get_ms_camera_info(
-                obs, rp_w, rr_w, ext_rgb.shape[1], ext_rgb.shape[0]
+                obs,
+                rp_w,
+                rr_w,
+                int(ext_rgb.shape[1]),
+                int(ext_rgb.shape[0]),
+                wrist_width=int(wri_rgb.shape[1]),
+                wrist_height=int(wri_rgb.shape[0]),
+                rotate_wrist_180=rotate_wrist,
             )
             p_obs = make_policy_obs(
                 ext_rgb,
@@ -121,6 +130,7 @@ def _step_ms_case_in_worker(
                 state_mode=state_mode,
                 rotate_wrist_180=rotate_wrist,
                 camera_info=cam_info,
+                ee_pose_base=_get_ms_ee_pose_base(p_cur, r_cur, rp_w, rr_w),
             )
             conn.send(
                 {
@@ -366,7 +376,12 @@ def _libero_worker_main(
                         obs["robot0_eye_in_hand_image"][::-1]
                     )
                     cam_info = _get_libero_camera_info(
-                        env, ext_rgb.shape[1], ext_rgb.shape[0]
+                        env,
+                        int(ext_rgb.shape[1]),
+                        int(ext_rgb.shape[0]),
+                        wrist_width=int(wri_rgb_true.shape[1]),
+                        wrist_height=int(wri_rgb_true.shape[0]),
+                        rotate_wrist_180=rotate_wrist,
                     )
                     p_obs = make_policy_obs(
                         ext_rgb,
@@ -377,6 +392,7 @@ def _libero_worker_main(
                         state_mode=state_mode,
                         rotate_wrist_180=rotate_wrist,
                         camera_info=cam_info,
+                        ee_pose_base=_get_libero_ee_pose_base(env, p_cur, r_cur),
                     )
                     conn.send(
                         {

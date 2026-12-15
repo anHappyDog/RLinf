@@ -261,10 +261,11 @@ def apply_geo_diagnostics(
     flatten_3d: bool = False,
     zero_mask: bool = False,
 ) -> tuple[Any, Any]:
-    """Apply causal ablations to ``ext_geo`` (6 or 9ch) and ``wri_geo`` (4 or 5ch).
+    """Apply causal ablations to ``ext_geo`` (6, 9, or 12ch) and ``wri_geo`` (4, 5, or 10ch).
 
     Channel layout: ``ext_geo=[normal(0:3), rel_depth(3), depth_diff(4), target_mask(5),
-    optional ray_base(6:9)]``, ``wri_geo=[normal(0:3), rel_depth(3), optional edge(4)]``.
+    optional ray_base(6:9), optional d_perp(9:12)]``, ``wri_geo=[normal(0:3), rel_depth(3),
+    optional edge(4) | optional ray_base(4:7) + d_perp(7:10)]``.
     """
     if not flatten_3d and not zero_mask:
         return ext_geo, wri_geo
@@ -276,12 +277,43 @@ def apply_geo_diagnostics(
     )
     if flatten_3d:
         ext_out[..., 0:5, :, :] = 0.0
-        if ext_out.shape[-3] >= 9:
-            ext_out[..., 6:9, :, :] = 0.0
+        if ext_out.shape[-3] > 6:
+            ext_out[..., 6:, :, :] = 0.0
         wri_out[..., 0:4, :, :] = 0.0
+        if wri_out.shape[-3] >= 10:
+            wri_out[..., 4:, :, :] = 0.0
     if zero_mask:
         ext_out[..., 4:6, :, :] = 0.0
     return ext_out, wri_out
+
+
+def _require_camera_info(
+    obs: dict[str, Any], slot: str, case_id: str, context: str
+) -> dict[str, Any]:
+    cam_info = (obs.get("camera_info") or {}).get(slot)
+    if not isinstance(cam_info, dict) or any(
+        cam_info.get(k) is None for k in ("cam2base_cv", "intrinsics", "image_size")
+    ):
+        raise ValueError(
+            f"GeoDitPolicy with {context} requires obs['camera_info'][{slot!r}] "
+            "containing 'cam2base_cv', 'intrinsics', and 'image_size' "
+            f"(case_id={case_id!r})"
+        )
+    return cam_info
+
+
+def _require_ee_pose_base(
+    obs: dict[str, Any], case_id: str, context: str
+) -> dict[str, Any]:
+    ee_pose = obs.get("ee_pose_base")
+    if not isinstance(ee_pose, dict) or any(
+        ee_pose.get(k) is None for k in ("pos", "rot")
+    ):
+        raise ValueError(
+            f"GeoDitPolicy with {context} requires obs['ee_pose_base'] containing "
+            f"'pos' and 'rot' (case_id={case_id!r})"
+        )
+    return ee_pose
 
 
 def _resize_rgb_batch(
@@ -521,7 +553,18 @@ class GeoDitVlaSimPolicy:
         self.use_robot_frame = bool(
             getattr(self.model.config, "use_robot_frame", False)
         )
-        self.use_wrist_edge = self.model.config.wri_channels == 5
+        self.use_ee_plucker = bool(getattr(self.model.config, "use_ee_plucker", False))
+        self.state_representation = str(
+            getattr(self.model.config, "state_representation", "qpos8")
+        )
+        if self.state_representation not in ("qpos8", "ee_rot6d_grip"):
+            raise ValueError(
+                f"Unsupported GeoDit state_representation={self.state_representation!r}; "
+                "expected 'qpos8' or 'ee_rot6d_grip'"
+            )
+        self.use_wrist_edge = (not self.use_ee_plucker) and (
+            self.model.config.wri_channels == 5
+        )
         self.use_rgb = bool(self.model.config.use_rgb)
         self.rgb_hw = tuple(int(v) for v in self.model.config.rgb_hw)
 
@@ -562,6 +605,8 @@ class GeoDitVlaSimPolicy:
             "crop_mode": self.crop_mode,
             "geo_hw": list(self.geo_hw),
             "use_robot_frame": self.use_robot_frame,
+            "use_ee_plucker": self.use_ee_plucker,
+            "state_representation": self.state_representation,
             "use_wrist_edge": self.use_wrist_edge,
             "use_rgb": self.use_rgb,
             "rgb_hw": list(self.rgb_hw),
@@ -636,19 +681,51 @@ class GeoDitVlaSimPolicy:
         )
         ext_norm, ext_depth = self._encode_moge2_base(ext_rgbs)
         wri_norm, wri_depth = self._encode_moge2_base(wri_rgbs)
-        if self.use_robot_frame:
+        if self.use_ee_plucker:
+            from rlinf.models.embodiment.geo_dit import (
+                transform_ext_geo_to_ee_plucker,
+                transform_wri_geo_to_ee_plucker,
+            )
+
+            ext_items, wri_items = [], []
+            for i, (obs, bbox) in enumerate(zip(raw_obs_list, bboxes, strict=True)):
+                ext_cam = _require_camera_info(
+                    obs, "base_0_rgb", case_ids[i], "use_ee_plucker=True"
+                )
+                wri_cam = _require_camera_info(
+                    obs, "left_wrist_0_rgb", case_ids[i], "use_ee_plucker=True"
+                )
+                ee_pose = _require_ee_pose_base(obs, case_ids[i], "use_ee_plucker=True")
+                ext_items.append(
+                    transform_ext_geo_to_ee_plucker(
+                        ext_norm[i],
+                        ext_depth[i],
+                        bbox,
+                        cam2base_cv=ext_cam["cam2base_cv"],
+                        intrinsics=ext_cam["intrinsics"],
+                        calib_size=ext_cam["image_size"],
+                        ee_pos_base=ee_pose["pos"],
+                        augment=False,
+                    )
+                )
+                wri_items.append(
+                    transform_wri_geo_to_ee_plucker(
+                        wri_norm[i],
+                        wri_depth[i],
+                        cam2base_cv=wri_cam["cam2base_cv"],
+                        intrinsics=wri_cam["intrinsics"],
+                        calib_size=wri_cam["image_size"],
+                        ee_pos_base=ee_pose["pos"],
+                    )
+                )
+            ext_geo = torch.stack(ext_items, dim=0)
+            wri_geo = torch.stack(wri_items, dim=0)
+        elif self.use_robot_frame:
             ext_items = []
             for i, (obs, bbox) in enumerate(zip(raw_obs_list, bboxes, strict=True)):
-                cam_info = (obs.get("camera_info") or {}).get("base_0_rgb")
-                if not isinstance(cam_info, dict) or any(
-                    cam_info.get(k) is None
-                    for k in ("cam2base_cv", "intrinsics", "image_size")
-                ):
-                    raise ValueError(
-                        "GeoDitPolicy with use_robot_frame=True requires "
-                        "obs['camera_info']['base_0_rgb'] containing 'cam2base_cv', "
-                        f"'intrinsics', and 'image_size' (case_id={case_ids[i]!r})"
-                    )
+                cam_info = _require_camera_info(
+                    obs, "base_0_rgb", case_ids[i], "use_robot_frame=True"
+                )
                 ext_items.append(
                     transform_ext_geo_to_robot_frame(
                         ext_norm[i],
@@ -661,6 +738,7 @@ class GeoDitVlaSimPolicy:
                     )
                 )
             ext_geo = torch.stack(ext_items, dim=0)
+            wri_geo = torch.cat((wri_norm, wri_depth), dim=1)
         else:
             ext_geo = torch.stack(
                 [
@@ -671,7 +749,7 @@ class GeoDitVlaSimPolicy:
                 ],
                 dim=0,
             )
-        wri_geo = torch.cat((wri_norm, wri_depth), dim=1)
+            wri_geo = torch.cat((wri_norm, wri_depth), dim=1)
         if self.use_wrist_edge:
             edges = torch.stack(
                 [
@@ -699,16 +777,36 @@ class GeoDitVlaSimPolicy:
             else None
         )
 
-        norm_states, state_masks = [], []
-        for obs in raw_obs_list:
+        norm_qpos_states, model_states, state_masks = [], [], []
+        build_ee_state = None
+        if self.state_representation == "ee_rot6d_grip":
+            from rlinf.models.embodiment.geo_dit import build_ee_rot6d_grip_state
+
+            build_ee_state = build_ee_rot6d_grip_state
+        for i, obs in enumerate(raw_obs_list):
             state = np.asarray(obs["state"], dtype=np.float32)
-            mask = np.asarray(obs["state_mask"], dtype=bool)
-            norm_states.append(
-                np.where(mask, normalize(state, self.state_stats), 0.0).astype(
-                    np.float32
+            raw_mask = np.asarray(obs["state_mask"], dtype=bool)
+            norm_qpos = np.where(
+                raw_mask, normalize(state, self.state_stats), 0.0
+            ).astype(np.float32)
+            norm_qpos_states.append(norm_qpos)
+            if build_ee_state is not None:
+                ee_pose = _require_ee_pose_base(
+                    obs,
+                    case_ids[i],
+                    "state_representation='ee_rot6d_grip'",
                 )
-            )
-            state_masks.append(mask)
+                grip_valid = bool(raw_mask[7])
+                grip_norm = float(norm_qpos[7]) if grip_valid else 0.0
+                model_states.append(
+                    np.asarray(
+                        build_ee_state(ee_pose["rot"], grip_norm), dtype=np.float32
+                    )
+                )
+                state_masks.append(np.array([True] * 6 + [grip_valid], dtype=bool))
+            else:
+                model_states.append(norm_qpos)
+                state_masks.append(raw_mask)
 
         noise = sample_batch_noise(
             case_ids,
@@ -728,7 +826,7 @@ class GeoDitVlaSimPolicy:
             raw_actions = self.model.sample_actions(
                 ext_geo,
                 wri_geo,
-                torch.as_tensor(np.stack(norm_states), device=self.device),
+                torch.as_tensor(np.stack(model_states), device=self.device),
                 torch.as_tensor(np.stack(state_masks), device=self.device),
                 ext_rgb=ext_rgb_t,
                 wri_rgb=wri_rgb_t,
@@ -743,7 +841,7 @@ class GeoDitVlaSimPolicy:
             .numpy()
             .astype(np.float32)
         )
-        return norm_actions, norm_states
+        return norm_actions, norm_qpos_states
 
     def predict_batch(
         self,

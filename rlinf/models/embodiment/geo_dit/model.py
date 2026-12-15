@@ -48,7 +48,10 @@ class GeoDitConfig:
     ext_channels: int = 6
     wri_channels: int = 4
     use_robot_frame: bool = False
+    use_ee_plucker: bool = False
     use_wrist_edge: bool = False
+    use_qk_norm: bool = False
+    state_representation: str = "qpos8"
     use_rgb: bool = True
     dinov2_model_path: str | None = None
     dinov2_config: dict[str, Any] | None = None
@@ -66,10 +69,31 @@ class GeoDitConfig:
     def __post_init__(self) -> None:
         self.geo_hw = (int(self.geo_hw[0]), int(self.geo_hw[1]))
         self.rgb_hw = (int(self.rgb_hw[0]), int(self.rgb_hw[1]))
-        if self.use_robot_frame and self.ext_channels == 6:
-            self.ext_channels = 9
-        if self.use_wrist_edge and self.wri_channels == 4:
-            self.wri_channels = 5
+        if self.use_ee_plucker and self.use_robot_frame:
+            raise ValueError(
+                "use_ee_plucker and use_robot_frame are mutually exclusive"
+            )
+        if self.use_ee_plucker and self.use_wrist_edge:
+            raise ValueError("use_ee_plucker and use_wrist_edge are mutually exclusive")
+        if self.use_ee_plucker:
+            if self.ext_channels == 6:
+                self.ext_channels = 12
+            if self.wri_channels == 4:
+                self.wri_channels = 10
+        else:
+            if self.use_robot_frame and self.ext_channels == 6:
+                self.ext_channels = 9
+            if self.use_wrist_edge and self.wri_channels == 4:
+                self.wri_channels = 5
+        if self.state_representation not in ("qpos8", "ee_rot6d_grip"):
+            raise ValueError(
+                "Expected state_representation in ('qpos8', 'ee_rot6d_grip'), "
+                f"got {self.state_representation!r}"
+            )
+        if self.state_representation == "ee_rot6d_grip" and self.state_dim == 8:
+            self.state_dim = 7
+        if self.state_dim <= 0:
+            raise ValueError(f"Expected positive state_dim, got {self.state_dim}")
         if self.patch_size <= 0:
             raise ValueError(f"Expected positive patch_size, got {self.patch_size}")
         if self.use_conv_stem:
@@ -250,12 +274,25 @@ class _Mlp(nn.Module):
 
 
 class _EncoderBlock(nn.Module):
-    def __init__(self, dim: int, heads: int, mlp_ratio: float) -> None:
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        mlp_ratio: float,
+        *,
+        use_qk_norm: bool = False,
+    ) -> None:
         super().__init__()
         self.heads = heads
         self.head_dim = dim // heads
         self.norm1 = nn.LayerNorm(dim)
         self.qkv = nn.Linear(dim, 3 * dim)
+        self.q_norm: nn.Module | None = (
+            nn.RMSNorm(self.head_dim, eps=1e-6) if use_qk_norm else None
+        )
+        self.k_norm: nn.Module | None = (
+            nn.RMSNorm(self.head_dim, eps=1e-6) if use_qk_norm else None
+        )
         self.proj = nn.Linear(dim, dim)
         self.norm2 = nn.LayerNorm(dim)
         self.mlp = _Mlp(dim, mlp_ratio)
@@ -268,6 +305,9 @@ class _EncoderBlock(nn.Module):
         b, n, d = x.shape
         qkv = self.qkv(self.norm1(x)).view(b, n, 3, self.heads, self.head_dim)
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        if self.q_norm is not None and self.k_norm is not None:
+            q = self.q_norm(q).to(dtype=v.dtype)
+            k = self.k_norm(k).to(dtype=v.dtype)
         q = _apply_rope_2d(q, rope)
         k = _apply_rope_2d(k, rope)
         attn = F.scaled_dot_product_attention(q, k, v)
@@ -284,6 +324,7 @@ class _DecoderBlock(nn.Module):
         mlp_ratio: float,
         *,
         use_time_view_bias: bool = False,
+        use_qk_norm: bool = False,
     ) -> None:
         super().__init__()
         self.heads = heads
@@ -291,11 +332,23 @@ class _DecoderBlock(nn.Module):
         self.scale_shift_table = nn.Parameter(torch.zeros(9, dim))
         self.norm_sa = nn.LayerNorm(dim, elementwise_affine=False)
         self.sa_qkv = nn.Linear(dim, 3 * dim)
+        self.sa_q_norm: nn.Module | None = (
+            nn.RMSNorm(self.head_dim, eps=1e-6) if use_qk_norm else None
+        )
+        self.sa_k_norm: nn.Module | None = (
+            nn.RMSNorm(self.head_dim, eps=1e-6) if use_qk_norm else None
+        )
         self.sa_proj = nn.Linear(dim, dim)
         self.norm_ca = nn.LayerNorm(dim, elementwise_affine=False)
         self.norm_mem = nn.LayerNorm(dim)
         self.ca_q = nn.Linear(dim, dim)
         self.ca_kv = nn.Linear(dim, 2 * dim)
+        self.ca_q_norm: nn.Module | None = (
+            nn.RMSNorm(self.head_dim, eps=1e-6) if use_qk_norm else None
+        )
+        self.ca_k_norm: nn.Module | None = (
+            nn.RMSNorm(self.head_dim, eps=1e-6) if use_qk_norm else None
+        )
         self.ca_proj = nn.Linear(dim, dim)
         self.time_view_bias: nn.Linear | None = None
         if use_time_view_bias:
@@ -351,6 +404,9 @@ class _DecoderBlock(nn.Module):
             b, h_len, 3, self.heads, self.head_dim
         )
         q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        if self.sa_q_norm is not None and self.sa_k_norm is not None:
+            q = self.sa_q_norm(q).to(dtype=v.dtype)
+            k = self.sa_k_norm(k).to(dtype=v.dtype)
         sa = (
             F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, h_len, d)
         )
@@ -365,6 +421,9 @@ class _DecoderBlock(nn.Module):
             b, n_mem, 2, self.heads, self.head_dim
         )
         k_ca, v_ca = kv_ca.permute(2, 0, 3, 1, 4).unbind(0)
+        if self.ca_q_norm is not None and self.ca_k_norm is not None:
+            q_ca = self.ca_q_norm(q_ca).to(dtype=v_ca.dtype)
+            k_ca = self.ca_k_norm(k_ca).to(dtype=v_ca.dtype)
         attn_bias = view_bias.to(dtype=q_ca.dtype) if view_bias is not None else None
         ca = (
             F.scaled_dot_product_attention(q_ca, k_ca, v_ca, attn_mask=attn_bias)
@@ -445,7 +504,10 @@ class GeoDitPolicy(nn.Module):
         )
 
         self.encoder_blocks = nn.ModuleList(
-            [_EncoderBlock(c.dim, c.heads, c.mlp_ratio) for _ in range(c.enc_layers)]
+            [
+                _EncoderBlock(c.dim, c.heads, c.mlp_ratio, use_qk_norm=c.use_qk_norm)
+                for _ in range(c.enc_layers)
+            ]
         )
         self.encoder_norm = nn.LayerNorm(c.dim)
 
@@ -466,6 +528,7 @@ class GeoDitPolicy(nn.Module):
                     c.heads,
                     c.mlp_ratio,
                     use_time_view_bias=c.use_time_view_bias,
+                    use_qk_norm=c.use_qk_norm,
                 )
                 for _ in range(c.dec_layers)
             ]
