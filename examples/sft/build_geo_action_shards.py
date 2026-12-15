@@ -431,9 +431,12 @@ def derive_causal_contact_modes(
             if w < min_grasp_width:
                 min_grasp_width = w
             opened_after_grasp = w > (min_grasp_width + 0.006)
-            reached_place = (has_dest and tgt_dest_dist < 0.12) or (tgt_moved > 0.03)
+            reached_place = has_dest and (tgt_dest_dist < 0.12 or tgt_moved > 0.03)
             if opened_after_grasp and reached_place:
                 released = True
+            elif not has_dest and w > (grasp_thresh + 0.008):
+                has_grasped = False
+                min_grasp_width = float("inf")
 
         if released:
             modes[t] = CONTACT_RELEASE

@@ -960,9 +960,12 @@ class OnlineCausalContactModeTracker:
             if w < self._min_grasp_width:
                 self._min_grasp_width = w
             opened_after_grasp = w > (self._min_grasp_width + 0.006)
-            reached_place = (has_dest and tgt_dest_dist < 0.12) or (tgt_moved > 0.03)
+            reached_place = has_dest and (tgt_dest_dist < 0.12 or tgt_moved > 0.03)
             if opened_after_grasp and reached_place:
                 self.released = True
+            elif not has_dest and w > (self._grasp_thresh + 0.008):
+                self.has_grasped = False
+                self._min_grasp_width = float("inf")
             # Detect empty-jaw closure slip (gripper fully closed < 6 mm while away from target).
             if w < 0.006 and ee_tgt_dist > 0.06:
                 empty_grip_slip = True
