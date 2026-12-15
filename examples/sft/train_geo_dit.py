@@ -49,8 +49,11 @@ from rlinf.data.datasets.openpi_official.qtarget import (  # noqa: E402
 from rlinf.models.embodiment.geo_dit import (  # noqa: E402
     GeoDitConfig,
     GeoDitPolicy,
+    apply_ext_bg_geometry_dropout,
+    build_ee_grav_grip_state,
     build_ee_rot6d_grip_state,
     build_ext_target_channels,
+    compose_cam2ee_cv,
     compose_wrist_cam2base_cv,
     compute_lighting_invariant_edge,
     dequantize_geo_i8,
@@ -284,9 +287,12 @@ class GeoCacheDataset(Dataset):
         use_rgb: bool = True,
         use_robot_frame: bool = False,
         use_ee_plucker: bool = False,
+        plucker_frame: str = "base",
         use_wrist_edge: bool = False,
         state_representation: str = "qpos8",
         ee_rot_noise_std: float = 0.02,
+        ext_normal_drop_prob: float = 0.0,
+        ext_bg_drop_prob: float = 0.0,
         aux_view_prob: float = 0.5,
         state_qpos_dropout_prob: float = 0.35,
         state_qpos_noise_std: float = 0.08,
@@ -301,23 +307,41 @@ class GeoCacheDataset(Dataset):
         self.use_rgb = bool(use_rgb)
         self.use_robot_frame = bool(use_robot_frame)
         self.use_ee_plucker = bool(use_ee_plucker)
+        self.plucker_frame = str(plucker_frame)
         self.use_wrist_edge = bool(use_wrist_edge)
         self.state_representation = str(state_representation)
         self.ee_rot_noise_std = float(ee_rot_noise_std)
+        self.ext_normal_drop_prob = float(ext_normal_drop_prob)
+        self.ext_bg_drop_prob = float(ext_bg_drop_prob)
+        if self.plucker_frame not in ("base", "ee_local"):
+            raise ValueError(
+                "Expected plucker_frame in ('base', 'ee_local'), "
+                f"got {self.plucker_frame!r}"
+            )
+        if self.plucker_frame == "ee_local" and not self.use_ee_plucker:
+            raise ValueError("plucker_frame='ee_local' requires use_ee_plucker=True")
         if self.use_ee_plucker and self.use_robot_frame:
             raise ValueError(
                 "use_ee_plucker and use_robot_frame are mutually exclusive"
             )
         if self.use_ee_plucker and self.use_wrist_edge:
             raise ValueError("use_ee_plucker and use_wrist_edge are mutually exclusive")
-        if self.state_representation not in ("qpos8", "ee_rot6d_grip"):
+        if self.state_representation not in ("qpos8", "ee_rot6d_grip", "ee_grav_grip"):
             raise ValueError(
-                "Expected state_representation in ('qpos8', 'ee_rot6d_grip'), "
+                "Expected state_representation in ('qpos8', 'ee_rot6d_grip', 'ee_grav_grip'), "
                 f"got {self.state_representation!r}"
             )
         if self.ee_rot_noise_std < 0.0:
             raise ValueError(
                 f"Expected non-negative ee_rot_noise_std, got {self.ee_rot_noise_std}"
+            )
+        if not (0.0 <= self.ext_normal_drop_prob <= 1.0):
+            raise ValueError(
+                f"Expected ext_normal_drop_prob in [0, 1], got {self.ext_normal_drop_prob}"
+            )
+        if not (0.0 <= self.ext_bg_drop_prob <= 1.0):
+            raise ValueError(
+                f"Expected ext_bg_drop_prob in [0, 1], got {self.ext_bg_drop_prob}"
             )
         self.aux_view_prob = float(aux_view_prob)
         self.state_qpos_dropout_prob = float(state_qpos_dropout_prob)
@@ -583,7 +607,10 @@ class GeoCacheDataset(Dataset):
             self._read_qtarget(ep["row"], frame)
         )
         fk_result: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
-        if self.use_ee_plucker or self.state_representation == "ee_rot6d_grip":
+        if self.use_ee_plucker or self.state_representation in (
+            "ee_rot6d_grip",
+            "ee_grav_grip",
+        ):
             q7 = np.where(state_mask_raw[:7], state_raw[:7], 0.0)
             fk_result = fr3_link7_and_ee_fk(q7)
 
@@ -603,17 +630,23 @@ class GeoCacheDataset(Dataset):
         )
         if self.use_ee_plucker:
             assert fk_result is not None
-            link7_pos, link7_rot, ee_pos, _ = fk_result
+            link7_pos, link7_rot, ee_pos, ee_rot = fk_result
             cam_mat = ep["aux_cam2base_cv"] if use_aux else ep["primary_cam2base_cv"]
             cam_intr = ep["aux_intrinsics"] if use_aux else ep["primary_intrinsics"]
+            if self.plucker_frame == "ee_local":
+                ext_cam_mat = compose_cam2ee_cv(cam_mat, ee_pos, ee_rot)
+                ee_origin = np.zeros(3, dtype=np.float64)
+            else:
+                ext_cam_mat = cam_mat
+                ee_origin = ee_pos
             ext_geo = transform_ext_geo_to_ee_plucker(
                 ext_raw[:3],
                 ext_raw[3:4],
                 bbox,
-                cam2base_cv=cam_mat,
+                cam2base_cv=ext_cam_mat,
                 intrinsics=cam_intr,
                 calib_size=ep["calib_size"],
-                ee_pos_base=ee_pos,
+                ee_pos_base=ee_origin,
                 augment=self.bbox_augment,
                 rng=rng,
             )
@@ -638,26 +671,39 @@ class GeoCacheDataset(Dataset):
                 augment=self.bbox_augment,
                 rng=rng,
             )
+        if self.ext_normal_drop_prob > 0.0 or self.ext_bg_drop_prob > 0.0:
+            ext_geo = apply_ext_bg_geometry_dropout(
+                ext_geo,
+                normal_drop_prob=self.ext_normal_drop_prob,
+                bg_drop_prob=self.ext_bg_drop_prob,
+                rng=rng,
+            )
 
         wri_raw = dequantize_geo_i8(
             np.array(self._get_geo_memmap(shard_id, "wrist")[shard_pos], copy=True)
         )
         if self.use_ee_plucker:
             assert fk_result is not None
-            link7_pos, link7_rot, ee_pos, _ = fk_result
+            link7_pos, link7_rot, ee_pos, ee_rot = fk_result
             wri_cam2base_cv = compose_wrist_cam2base_cv(
                 link7_pos,
                 link7_rot,
                 ep["wrist_cam_pos_local"],
                 ep["wrist_cam_quat_local_wxyz"],
             )
+            if self.plucker_frame == "ee_local":
+                wri_cam_mat = compose_cam2ee_cv(wri_cam2base_cv, ee_pos, ee_rot)
+                ee_origin = np.zeros(3, dtype=np.float64)
+            else:
+                wri_cam_mat = wri_cam2base_cv
+                ee_origin = ee_pos
             wri_geo = transform_wri_geo_to_ee_plucker(
                 wri_raw[:3],
                 wri_raw[3:4],
-                cam2base_cv=wri_cam2base_cv,
+                cam2base_cv=wri_cam_mat,
                 intrinsics=ep["wrist_intrinsics"],
                 calib_size=ep["calib_size"],
-                ee_pos_base=ee_pos,
+                ee_pos_base=ee_origin,
             )
         elif self.use_wrist_edge:
             if wri_raw.shape[0] == 5:
@@ -686,6 +732,16 @@ class GeoCacheDataset(Dataset):
             state_mask = np.ones(7, dtype=bool)
             state_mask[:6] = bool(state_mask_raw[:7].all())
             state_mask[6] = bool(state_mask_raw[7])
+        elif self.state_representation == "ee_grav_grip":
+            assert fk_result is not None
+            ee_rot = fk_result[3]
+            if self.ee_rot_noise_std > 0.0:
+                rotvec = rng.normal(0.0, self.ee_rot_noise_std, size=3)
+                ee_rot = ee_rot @ _rodrigues_rot(rotvec)
+            grip_valid = bool(state_mask_raw[7])
+            grip_norm = float(norm_state[7]) if grip_valid else 0.0
+            state = build_ee_grav_grip_state(ee_rot, grip_norm)
+            state_mask = np.array([True, True, True, grip_valid], dtype=bool)
         else:
             state = norm_state.copy()
             state_mask = state_mask_raw.copy()
@@ -767,14 +823,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-rgb-aug", action="store_true")
     ap.add_argument("--use-robot-frame", action="store_true")
     ap.add_argument("--use-ee-plucker", action="store_true")
+    ap.add_argument("--plucker-frame", choices=["base", "ee_local"], default="base")
     ap.add_argument("--use-wrist-edge", action="store_true")
     ap.add_argument("--use-qk-norm", action="store_true")
     ap.add_argument(
         "--state-representation",
-        choices=["qpos8", "ee_rot6d_grip"],
+        choices=["qpos8", "ee_rot6d_grip", "ee_grav_grip"],
         default="qpos8",
     )
     ap.add_argument("--ee-rot-noise-std", type=float, default=0.02)
+    ap.add_argument("--ext-normal-drop-prob", type=float, default=0.0)
+    ap.add_argument("--ext-bg-drop-prob", type=float, default=0.0)
     ap.add_argument("--aux-view-prob", type=float, default=0.5)
     ap.add_argument("--state-qpos-dropout-prob", type=float, default=0.35)
     ap.add_argument("--state-qpos-noise-std", type=float, default=0.08)
@@ -847,9 +906,12 @@ def main(argv: list[str] | None = None) -> None:
         use_rgb=args.use_rgb,
         use_robot_frame=args.use_robot_frame,
         use_ee_plucker=args.use_ee_plucker,
+        plucker_frame=args.plucker_frame,
         use_wrist_edge=args.use_wrist_edge,
         state_representation=args.state_representation,
         ee_rot_noise_std=args.ee_rot_noise_std,
+        ext_normal_drop_prob=args.ext_normal_drop_prob,
+        ext_bg_drop_prob=args.ext_bg_drop_prob,
         aux_view_prob=args.aux_view_prob,
         state_qpos_dropout_prob=args.state_qpos_dropout_prob,
         state_qpos_noise_std=args.state_qpos_noise_std,
@@ -861,6 +923,7 @@ def main(argv: list[str] | None = None) -> None:
     norm = dataset.assets["normalization"]
     if not (0.0 <= args.ema_decay < 1.0):
         raise ValueError(f"Expected ema_decay in [0, 1), got {args.ema_decay}")
+    state_dim_map = {"qpos8": 8, "ee_rot6d_grip": 7, "ee_grav_grip": 4}
     model_cfg = GeoDitConfig(
         geo_hw=dataset.geo_hw,
         patch_size=args.patch_size,
@@ -874,10 +937,11 @@ def main(argv: list[str] | None = None) -> None:
         wri_channels=10 if args.use_ee_plucker else (5 if args.use_wrist_edge else 4),
         use_robot_frame=args.use_robot_frame,
         use_ee_plucker=args.use_ee_plucker,
+        plucker_frame=args.plucker_frame,
         use_wrist_edge=args.use_wrist_edge,
         use_qk_norm=args.use_qk_norm,
         state_representation=args.state_representation,
-        state_dim=7 if args.state_representation == "ee_rot6d_grip" else 8,
+        state_dim=state_dim_map[args.state_representation],
         use_rgb=args.use_rgb,
         dinov2_model_path=args.dinov2_model_path if args.use_rgb else None,
         freeze_dinov2=args.freeze_dinov2,
@@ -908,13 +972,17 @@ def main(argv: list[str] | None = None) -> None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info(
             "GeoDitPolicy ready: params=%.2fM (trainable=%.2fM), use_rgb=%s, "
-            "ee_plucker=%s, qk_norm=%s, state=%s, conv_stem=%s, view_bias=%s, "
+            "ee_plucker=%s, plucker_frame=%s, ext_normal_drop=%.2f, ext_bg_drop=%.2f, "
+            "qk_norm=%s, state=%s, conv_stem=%s, view_bias=%s, "
             "num_t=%d, loss=%s, ema=%.4f, beta2=%.3f, world=%d, gbs=%d, mbs=%d, "
             "accum=%d, samples=%d",
             n_params / 1e6,
             n_trainable / 1e6,
             args.use_rgb,
             args.use_ee_plucker,
+            args.plucker_frame,
+            args.ext_normal_drop_prob,
+            args.ext_bg_drop_prob,
             args.use_qk_norm,
             args.state_representation,
             args.use_conv_stem,

@@ -44,8 +44,11 @@ from rlinf.data.datasets.openpi_official.qtarget import RECIPE
 from rlinf.models.embodiment.geo_dit import (
     GeoDitConfig,
     GeoDitPolicy,
+    apply_ext_bg_geometry_dropout,
+    build_ee_grav_grip_state,
     build_ee_rot6d_grip_state,
     build_ext_target_channels,
+    compose_cam2ee_cv,
     compose_wrist_cam2base_cv,
     compute_ee_plucker_rays,
     compute_lighting_invariant_edge,
@@ -1822,3 +1825,522 @@ def test_geo_cache_dataset_v4_ee_plucker_and_cli(tmp_path: Path):
     assert np.linalg.norm(c2) == pytest.approx(1.0, abs=1e-5)
     assert abs(float(np.dot(c1, c2))) < 1e-5
     assert not np.allclose(s_noisy[:6], sample["state"][:6].numpy())
+
+
+def _rot_z_mat(deg: float) -> np.ndarray:
+    rad = np.deg2rad(deg)
+    c, s = float(np.cos(rad)), float(np.sin(rad))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def test_ee_local_plucker_exact_se2_yaw_and_translation_invariance():
+    # Construct arbitrary external + wrist cameras and EE pose.
+    q_single = np.array([0.35, -0.45, 0.25, -2.05, -0.35, 1.45, 0.65], dtype=np.float64)
+    l7_p, l7_r, ee_p, ee_r = fr3_link7_and_ee_fk(q_single)
+    wrist_pos_local = np.array([-0.0111594, -0.0986077, 0.118217], dtype=np.float64)
+    wrist_quat_wxyz = np.array(
+        [-0.0406168, 0.00948838, 0.969315, -0.242259], dtype=np.float64
+    )
+    cam_wri = compose_wrist_cam2base_cv(l7_p, l7_r, wrist_pos_local, wrist_quat_wxyz)
+    cam_ext = _look_at_cam2base_cv(
+        np.array([1.15, 0.22, 0.68], dtype=np.float64),
+        np.array([0.46, -0.04, 0.08], dtype=np.float64),
+        roll_deg=14.0,
+    )
+    calib_size = (1280, 720)
+    intr_ext = (908.0, 907.0, 643.0, 364.0)
+    intr_wri = (909.875, 908.881, 642.1258, 377.137)
+    h, w = 24, 32
+
+    torch.manual_seed(41)
+    n_ext_cam = torch.nn.functional.normalize(torch.randn(3, h, w), dim=0)
+    n_wri_cam = torch.nn.functional.normalize(torch.randn(3, h, w), dim=0)
+    rel_d_ext = torch.linspace(-1.5, 1.5, h).view(1, h, 1).expand(1, h, w).clone()
+    rel_d_wri = torch.linspace(-1.0, 1.0, w).view(1, 1, w).expand(1, h, w).clone()
+    bbox = [0.22, 0.25, 0.62, 0.70]
+    grip_norm = 0.42
+    zeros_origin = np.zeros(3, dtype=np.float64)
+
+    cfg = GeoDitConfig(
+        geo_hw=(h, w),
+        patch_size=8,
+        dim=128,
+        enc_layers=2,
+        dec_layers=2,
+        heads=4,
+        use_rgb=False,
+        use_ee_plucker=True,
+        plucker_frame="ee_local",
+        use_qk_norm=True,
+        state_representation="ee_grav_grip",
+        use_conv_stem=True,
+        use_time_view_bias=True,
+    )
+    assert cfg.state_dim == 4
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.uniform_(-0.05, 0.05)
+    model.eval()
+    noise = torch.randn(1, 8, 10)
+    state_mask = torch.ones(1, 4, dtype=torch.bool)
+
+    ext_ref = transform_ext_geo_to_ee_plucker(
+        n_ext_cam,
+        rel_d_ext,
+        bbox,
+        cam2base_cv=compose_cam2ee_cv(cam_ext, ee_p, ee_r),
+        intrinsics=intr_ext,
+        calib_size=calib_size,
+        ee_pos_base=zeros_origin,
+        augment=False,
+    )
+    wri_ref = transform_wri_geo_to_ee_plucker(
+        n_wri_cam,
+        rel_d_wri,
+        cam2base_cv=compose_cam2ee_cv(cam_wri, ee_p, ee_r),
+        intrinsics=intr_wri,
+        calib_size=calib_size,
+        ee_pos_base=zeros_origin,
+    )
+    state_ref = build_ee_grav_grip_state(ee_r, grip_norm)
+    assert ext_ref.shape == (12, h, w)
+    assert wri_ref.shape == (10, h, w)
+    assert state_ref.shape == (4,) and state_ref.dtype == np.float32
+    assert np.linalg.norm(state_ref[:3]) == pytest.approx(1.0, abs=1e-6)
+    assert np.allclose(state_ref[:3], ee_r.T @ np.array([0.0, 0.0, -1.0]), atol=1e-6)
+    assert state_ref[3] == pytest.approx(grip_norm)
+
+    act_ref = model.sample_actions(
+        ext_ref.unsqueeze(0),
+        wri_ref.unsqueeze(0),
+        torch.from_numpy(state_ref).unsqueeze(0),
+        state_mask,
+        num_steps=4,
+        noise=noise,
+    )
+    assert float(act_ref.abs().max()) > 1e-4
+
+    shift = np.array([1.2, -0.8, 0.5], dtype=np.float64)
+    for yaw_deg in (-90.0, 137.0, 180.0):
+        r_z = _rot_z_mat(yaw_deg)
+        t_se2 = np.eye(4, dtype=np.float64)
+        t_se2[:3, :3] = r_z
+        t_se2[:3, 3] = shift
+
+        cam_ext_rot = t_se2 @ cam_ext
+        cam_wri_rot = t_se2 @ cam_wri
+        ee_p_rot = r_z @ ee_p + shift
+        ee_r_rot = r_z @ ee_r
+
+        ext_rot = transform_ext_geo_to_ee_plucker(
+            n_ext_cam,
+            rel_d_ext,
+            bbox,
+            cam2base_cv=compose_cam2ee_cv(cam_ext_rot, ee_p_rot, ee_r_rot),
+            intrinsics=intr_ext,
+            calib_size=calib_size,
+            ee_pos_base=zeros_origin,
+            augment=False,
+        )
+        wri_rot = transform_wri_geo_to_ee_plucker(
+            n_wri_cam,
+            rel_d_wri,
+            cam2base_cv=compose_cam2ee_cv(cam_wri_rot, ee_p_rot, ee_r_rot),
+            intrinsics=intr_wri,
+            calib_size=calib_size,
+            ee_pos_base=zeros_origin,
+        )
+        state_rot = build_ee_grav_grip_state(ee_r_rot, grip_norm)
+        act_rot = model.sample_actions(
+            ext_rot.unsqueeze(0),
+            wri_rot.unsqueeze(0),
+            torch.from_numpy(state_rot).unsqueeze(0),
+            state_mask,
+            num_steps=4,
+            noise=noise,
+        )
+
+        assert torch.allclose(ext_rot, ext_ref, atol=1e-5), f"yaw={yaw_deg}"
+        assert torch.allclose(wri_rot, wri_ref, atol=1e-5), f"yaw={yaw_deg}"
+        assert np.allclose(state_rot, state_ref, atol=1e-5), f"yaw={yaw_deg}"
+        assert torch.allclose(act_rot, act_ref, atol=1e-5), f"yaw={yaw_deg}"
+
+    # Input validation for compose_cam2ee_cv and build_ee_grav_grip_state.
+    with pytest.raises(ValueError, match="cam2base_cv"):
+        compose_cam2ee_cv(np.eye(3), ee_p, ee_r)
+    with pytest.raises(ValueError, match="ee_pos_base"):
+        compose_cam2ee_cv(cam_ext, np.zeros(4), ee_r)
+    with pytest.raises(ValueError, match="ee_rot_base"):
+        compose_cam2ee_cv(cam_ext, ee_p, np.eye(4))
+    with pytest.raises(ValueError, match="ee_rot_base"):
+        build_ee_grav_grip_state(np.eye(2), 0.5)
+    with pytest.raises(ValueError, match="gripper_norm"):
+        build_ee_grav_grip_state(ee_r, float("nan"))
+
+
+def test_apply_ext_bg_geometry_dropout():
+    h, w = 24, 32
+    ext = torch.arange(1, 1 + 12 * h * w, dtype=torch.float32).reshape(12, h, w)
+    # Set target_mask (ch 5) to 1.0 on target patch and 0.0 on background.
+    ext[5] = 0.0
+    ext[5, 8:16, 10:22] = 0.9
+    orig = ext.clone()
+    fg = orig[5] >= 0.02
+    bg = ~fg
+
+    # Both probs 0 -> unchanged and no mutation.
+    noop = apply_ext_bg_geometry_dropout(
+        ext, normal_drop_prob=0.0, bg_drop_prob=0.0, rng=np.random.default_rng(0)
+    )
+    assert torch.equal(noop, orig)
+
+    # Background drop only: preserves target interior 0:5, target_mask 5, and ray+d_perp 6:12.
+    bg_only = apply_ext_bg_geometry_dropout(
+        ext, normal_drop_prob=0.0, bg_drop_prob=1.0, rng=np.random.default_rng(1)
+    )
+    assert torch.equal(ext, orig)
+    assert torch.equal(bg_only[0:5, fg], orig[0:5, fg])
+    assert torch.all(bg_only[0:5, bg] == 0.0)
+    assert torch.equal(bg_only[5], orig[5])
+    assert torch.equal(bg_only[6:12], orig[6:12])
+
+    # Normal drop only: zeroes 0:3 everywhere, leaves 3:12 untouched.
+    norm_only = apply_ext_bg_geometry_dropout(
+        ext, normal_drop_prob=1.0, bg_drop_prob=0.0, rng=np.random.default_rng(2)
+    )
+    assert torch.all(norm_only[0:3] == 0.0)
+    assert torch.equal(norm_only[3:12], orig[3:12])
+
+    # Both active: 0:3 zero everywhere, 3:5 preserved on target and zero on bg, 5:12 untouched.
+    both = apply_ext_bg_geometry_dropout(
+        ext, normal_drop_prob=1.0, bg_drop_prob=1.0, rng=np.random.default_rng(3)
+    )
+    assert torch.all(both[0:3] == 0.0)
+    assert torch.equal(both[3:5, fg], orig[3:5, fg])
+    assert torch.all(both[3:5, bg] == 0.0)
+    assert torch.equal(both[5:12], orig[5:12])
+
+    # Box dropped (all-zero target_mask): zeroes 0:5 cleanly, preserves 5:12.
+    no_box = orig.clone()
+    no_box[4:6] = 0.0
+    no_box_bg = apply_ext_bg_geometry_dropout(
+        no_box, normal_drop_prob=0.0, bg_drop_prob=1.0, rng=np.random.default_rng(4)
+    )
+    assert torch.all(no_box_bg[0:5] == 0.0)
+    assert torch.equal(no_box_bg[5:12], no_box[5:12])
+
+    # Validation errors.
+    with pytest.raises(ValueError, match="C >= 6"):
+        apply_ext_bg_geometry_dropout(torch.zeros(5, 4, 4), bg_drop_prob=1.0)
+    with pytest.raises(ValueError, match="normal_drop_prob"):
+        apply_ext_bg_geometry_dropout(ext, normal_drop_prob=1.5)
+    with pytest.raises(ValueError, match="bg_drop_prob"):
+        apply_ext_bg_geometry_dropout(ext, bg_drop_prob=-0.1)
+
+
+def test_geo_dit_v41_ee_local_dataset_backward_compat_and_compile(tmp_path: Path):
+    # Config validation & v4 backward compatibility.
+    with pytest.raises(ValueError, match="plucker_frame"):
+        GeoDitConfig(plucker_frame="world", use_ee_plucker=True, use_rgb=False)
+    with pytest.raises(ValueError, match="use_ee_plucker=True"):
+        GeoDitConfig(plucker_frame="ee_local", use_ee_plucker=False, use_rgb=False)
+
+    v4_dict = GeoDitConfig(
+        use_rgb=False,
+        use_ee_plucker=True,
+        use_qk_norm=True,
+        state_representation="ee_rot6d_grip",
+    ).to_dict()
+    v4_dict.pop("plucker_frame")
+    v4_restored = GeoDitConfig.from_dict(v4_dict)
+    assert v4_restored.plucker_frame == "base"
+    assert v4_restored.state_representation == "ee_rot6d_grip"
+    assert v4_restored.state_dim == 7
+
+    # CLI parser defaults & v4.1 flags.
+    args_def = parse_args(
+        ["--cache-dir", "/tmp/c", "--dataset-dir", "/tmp/d", "--output-dir", "/tmp/o"]
+    )
+    assert args_def.plucker_frame == "base"
+    assert args_def.ext_normal_drop_prob == pytest.approx(0.0)
+    assert args_def.ext_bg_drop_prob == pytest.approx(0.0)
+
+    args_v41 = parse_args(
+        [
+            "--cache-dir",
+            "/tmp/c",
+            "--dataset-dir",
+            "/tmp/d",
+            "--output-dir",
+            "/tmp/o",
+            "--use-ee-plucker",
+            "--plucker-frame",
+            "ee_local",
+            "--state-representation",
+            "ee_grav_grip",
+            "--ext-normal-drop-prob",
+            "0.25",
+            "--ext-bg-drop-prob",
+            "0.35",
+        ]
+    )
+    assert args_v41.plucker_frame == "ee_local"
+    assert args_v41.state_representation == "ee_grav_grip"
+    assert args_v41.ext_normal_drop_prob == pytest.approx(0.25)
+    assert args_v41.ext_bg_drop_prob == pytest.approx(0.35)
+
+    # Full v4.1 model + checkpoint roundtrip + CUDA bf16 fullgraph compile.
+    torch.manual_seed(43)
+    cfg = GeoDitConfig(
+        geo_hw=(32, 48),
+        patch_size=8,
+        dim=128,
+        enc_layers=2,
+        dec_layers=2,
+        heads=4,
+        use_rgb=False,
+        use_ee_plucker=True,
+        plucker_frame="ee_local",
+        use_qk_norm=True,
+        state_representation="ee_grav_grip",
+        use_conv_stem=True,
+        use_time_view_bias=True,
+        num_t_samples=4,
+        loss_balance="subspace",
+        time_sampling="uniform_stratified",
+    )
+    assert cfg.state_dim == 4
+    assert cfg.ext_channels == 12
+    assert cfg.wri_channels == 10
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+
+    b, h, w = 2, 32, 48
+    ext_geo = torch.randn(b, 12, h, w)
+    wri_geo = torch.randn(b, 10, h, w)
+    state = torch.randn(b, 4)
+    state_mask = torch.ones(b, 4, dtype=torch.bool)
+    actions = torch.randn(b, 8, 10)
+    action_mask = torch.ones(b, 8, 10, dtype=torch.bool)
+
+    loss, metrics = model(ext_geo, wri_geo, state, state_mask, actions, action_mask)
+    assert torch.isfinite(loss) and all(torch.isfinite(v) for v in metrics.values())
+    loss.backward()
+
+    assets = {
+        "version": 1,
+        "recipe": dict(RECIPE),
+        "normalization": _sample_normalization_json(),
+    }
+    ckpt_dir = save_geo_dit_checkpoint(tmp_path / "ckpt", 410, model, cfg, assets)
+    reloaded = GeoDitPolicy.from_checkpoint(ckpt_dir, device="cpu").eval()
+    assert reloaded.config.plucker_frame == "ee_local"
+    assert reloaded.config.state_representation == "ee_grav_grip"
+    assert reloaded.config.state_dim == 4
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda")
+        m_cuda = GeoDitPolicy(cfg, load_pretrained=False).to(dev)
+        m_compiled = torch.compile(m_cuda, fullgraph=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss_c, _ = m_compiled(
+                ext_geo.to(dev),
+                wri_geo.to(dev),
+                state.to(dev),
+                state_mask.to(dev),
+                actions.to(dev),
+                action_mask.to(dev),
+            )
+        loss_c.backward()
+        assert torch.isfinite(loss_c)
+
+    # GeoCacheDataset v4.1 (plucker_frame="ee_local", state="ee_grav_grip", dropout probs).
+    dataset_dir = tmp_path / "dataset"
+    cache_dir = tmp_path / "cache"
+    dataset_dir.mkdir()
+    cache_dir.mkdir()
+    frames = 6
+    dh, dw = 24, 36
+    parquet_path = dataset_dir / "ep0.parquet"
+    q_base = [0.2, -0.5, 0.3, -2.1, -0.4, 1.4, 0.7]
+    action_rows = [
+        [q + 0.01 * i for q in q_base] + [float(i >= 3)] for i in range(frames)
+    ]
+    state_rows = [
+        [q + 0.01 * i for q in q_base] + [0.08 * (1.0 - float(i >= 3))]
+        for i in range(frames)
+    ]
+    mask_rows = [[True] * 8 for _ in range(frames)]
+    table = pa.table(
+        {
+            "action": pa.array(action_rows, type=pa.list_(pa.float32(), 8)),
+            "observation.state": pa.array(state_rows, type=pa.list_(pa.float32(), 8)),
+            "observation.state_mask": pa.array(mask_rows, type=pa.list_(pa.bool_(), 8)),
+        }
+    )
+    pq.write_table(table, parquet_path)
+    (dataset_dir / "normalization.json").write_text(
+        json.dumps(_sample_normalization_json()), encoding="utf-8"
+    )
+    train_row = {
+        "catalog_id": "d18:ep_0000",
+        "schema_id": "molmobot",
+        "data_file": str(parquet_path),
+        "row_offset": 0,
+        "frames": frames,
+        "core_range": [0, frames],
+        "anchor_indices": list(range(frames)),
+        "fps": 15.0,
+    }
+    (dataset_dir / "train.jsonl").write_text(
+        json.dumps(train_row) + "\n", encoding="utf-8"
+    )
+
+    target = np.array([0.45, 0.0, 0.0], dtype=np.float64)
+    cam_p = _look_at_cam2base_cv(np.array([1.15, 0.0, 0.65]), target)
+    cam_a = _look_at_cam2base_cv(np.array([0.45, 0.70, 0.65]), target)
+    intr_p = [900.0, 900.0, 640.0, 360.0]
+    intr_a = [850.0, 850.0, 640.0, 360.0]
+    intr_w = [910.0, 909.0, 642.0, 377.0]
+    wrist_pos_local = [-0.011, -0.098, 0.118]
+    wrist_quat_wxyz = [-0.0406, 0.0095, 0.9693, -0.2423]
+    calib_size = [1280, 720]
+
+    for view in ("primary", "aux", "wrist"):
+        geo_f = torch.zeros(frames, 4, dh, dw, dtype=torch.float32)
+        geo_f[:, 2] = 1.0
+        geo_f[:, 3] = 0.5
+        (cache_dir / f"shard_000_{view}.i8").write_bytes(
+            quantize_geo_i8(geo_f).numpy().tobytes()
+        )
+    ep_idx = {
+        "shard_id": 0,
+        "ep_idx": 0,
+        "catalog_id": "d18:ep_0000",
+        "episode_id": "ep_0000",
+        "data_file": str(parquet_path),
+        "frames": frames,
+        "shard_frame_offset": 0,
+        "bbox_primary_xyxy": [0.3, 0.3, 0.6, 0.6],
+        "bbox_aux_xyxy": [0.3, 0.3, 0.7, 0.7],
+        "valid_bbox": True,
+    }
+    (cache_dir / "episode_index.jsonl").write_text(
+        json.dumps(ep_idx) + "\n", encoding="utf-8"
+    )
+    manifest = {
+        "version": 2,
+        "geo_hw": [dh, dw],
+        "channels": {
+            "primary": ["nx", "ny", "nz", "rel_depth"],
+            "aux": ["nx", "ny", "nz", "rel_depth"],
+            "wrist": ["nx", "ny", "nz", "rel_depth"],
+        },
+        "shards": [{"shard_id": 0, "total_frames": frames}],
+        "complete": True,
+    }
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    cam_row = {
+        "ep_idx": 0,
+        "catalog_id": "d18:ep_0000",
+        "primary_cam2base_cv": cam_p.tolist(),
+        "aux_cam2base_cv": cam_a.tolist(),
+        "primary_intrinsics": intr_p,
+        "aux_intrinsics": intr_a,
+        "calib_size": calib_size,
+        "wrist_cam_pos_local": wrist_pos_local,
+        "wrist_cam_quat_local_wxyz": wrist_quat_wxyz,
+        "wrist_intrinsics": intr_w,
+    }
+    (cache_dir / "episode_cameras.jsonl").write_text(
+        json.dumps(cam_row) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="use_ee_plucker=True"):
+        GeoCacheDataset(
+            cache_dir,
+            dataset_dir,
+            use_rgb=False,
+            use_ee_plucker=False,
+            plucker_frame="ee_local",
+        )
+
+    ds_v41 = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=False,
+        use_ee_plucker=True,
+        plucker_frame="ee_local",
+        state_representation="ee_grav_grip",
+        ee_rot_noise_std=0.0,
+        aux_view_prob=0.0,
+        bbox_augment=False,
+    )
+    s_clean = ds_v41[1]
+    assert s_clean["ext_geo"].shape == (12, dh, dw)
+    assert s_clean["wri_geo"].shape == (10, dh, dw)
+    assert s_clean["state"].shape == (4,)
+    assert s_clean["state_mask"].tolist() == [True, True, True, True]
+
+    q1 = np.asarray(state_rows[1][:7], dtype=np.float64)
+    l7_p, l7_r, ee_p, ee_r = fr3_link7_and_ee_fk(q1)
+    zeros_origin = np.zeros(3, dtype=np.float64)
+    cam_p_ee = compose_cam2ee_cv(cam_p, ee_p, ee_r)
+    exp_ray_p, exp_dperp_p = compute_ee_plucker_rays(
+        cam_p_ee, intr_p, tuple(calib_size), (dh, dw), zeros_origin
+    )
+    assert torch.allclose(s_clean["ext_geo"][6:9], exp_ray_p, atol=1e-5)
+    assert torch.allclose(s_clean["ext_geo"][9:12], exp_dperp_p, atol=1e-5)
+
+    wri_cam2ee = compose_cam2ee_cv(
+        compose_wrist_cam2base_cv(l7_p, l7_r, wrist_pos_local, wrist_quat_wxyz),
+        ee_p,
+        ee_r,
+    )
+    exp_ray_w, exp_dperp_w = compute_ee_plucker_rays(
+        wri_cam2ee, intr_w, tuple(calib_size), (dh, dw), zeros_origin
+    )
+    assert torch.allclose(s_clean["wri_geo"][4:7], exp_ray_w, atol=1e-5)
+    assert torch.allclose(s_clean["wri_geo"][7:10], exp_dperp_w, atol=1e-5)
+
+    exp_g_ee = (-ee_r[2, :]).astype(np.float32)
+    assert np.allclose(s_clean["state"][:3].numpy(), exp_g_ee, atol=1e-5)
+
+    # SO(3) jitter preserves unit gravity vector while perturbing it.
+    ds_jitter = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=False,
+        use_ee_plucker=True,
+        plucker_frame="ee_local",
+        state_representation="ee_grav_grip",
+        ee_rot_noise_std=0.05,
+        aux_view_prob=0.0,
+        bbox_augment=False,
+    )
+    g_jit = ds_jitter[1]["state"][:3].numpy()
+    assert np.linalg.norm(g_jit) == pytest.approx(1.0, abs=1e-5)
+    assert not np.allclose(g_jit, exp_g_ee)
+
+    # External normal + background dropout integrated in GeoCacheDataset.
+    ds_drop = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=False,
+        use_ee_plucker=True,
+        plucker_frame="ee_local",
+        state_representation="ee_grav_grip",
+        ee_rot_noise_std=0.0,
+        ext_normal_drop_prob=1.0,
+        ext_bg_drop_prob=1.0,
+        aux_view_prob=0.0,
+        bbox_augment=False,
+    )
+    s_drop = ds_drop[1]
+    fg = s_clean["ext_geo"][5] >= 0.02
+    bg = ~fg
+    assert bool(fg.any()) and bool(bg.any())
+    assert torch.all(s_drop["ext_geo"][0:3] == 0.0)
+    assert torch.all(s_drop["ext_geo"][3:5, bg] == 0.0)
+    assert torch.allclose(s_drop["ext_geo"][3:5, fg], s_clean["ext_geo"][3:5, fg])
+    assert torch.allclose(s_drop["ext_geo"][5:12], s_clean["ext_geo"][5:12])

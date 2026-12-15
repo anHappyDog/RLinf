@@ -15,8 +15,11 @@
 """Geo-DiT cerebellum model and shared geometry utilities."""
 
 from .geometry import (
+    apply_ext_bg_geometry_dropout,
+    build_ee_grav_grip_state,
     build_ee_rot6d_grip_state,
     build_ext_target_channels,
+    compose_cam2ee_cv,
     compose_wrist_cam2base_cv,
     compute_ee_plucker_rays,
     compute_lighting_invariant_edge,
@@ -33,8 +36,11 @@ from .model import GeoDitConfig, GeoDitPolicy
 __all__ = [
     "GeoDitConfig",
     "GeoDitPolicy",
+    "apply_ext_bg_geometry_dropout",
+    "build_ee_grav_grip_state",
     "build_ee_rot6d_grip_state",
     "build_ext_target_channels",
+    "compose_cam2ee_cv",
     "compose_wrist_cam2base_cv",
     "compute_ee_plucker_rays",
     "compute_lighting_invariant_edge",

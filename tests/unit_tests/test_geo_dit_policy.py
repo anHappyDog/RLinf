@@ -120,7 +120,9 @@ def _write_tiny_geo_dit_ckpt(
     use_wrist_edge: bool = False,
     use_robot_frame: bool = False,
     use_ee_plucker: bool = False,
+    plucker_frame: str = "base",
     state_representation: str = "qpos8",
+    nonzero_weights: bool = False,
 ) -> None:
     dino_cfg = (
         {
@@ -133,6 +135,7 @@ def _write_tiny_geo_dit_ckpt(
         if use_rgb
         else None
     )
+    state_dim_map = {"qpos8": 8, "ee_rot6d_grip": 7, "ee_grav_grip": 4}
     cfg = GeoDitConfig(
         geo_hw=(24, 24),
         patch_size=12,
@@ -141,11 +144,12 @@ def _write_tiny_geo_dit_ckpt(
         enc_layers=1,
         dec_layers=1,
         heads=4,
-        state_dim=7 if state_representation == "ee_rot6d_grip" else 8,
+        state_dim=state_dim_map[state_representation],
         action_horizon=8,
         action_dim=10,
         use_robot_frame=use_robot_frame,
         use_ee_plucker=use_ee_plucker,
+        plucker_frame=plucker_frame,
         state_representation=state_representation,
         use_wrist_edge=use_wrist_edge,
         use_rgb=use_rgb,
@@ -153,6 +157,11 @@ def _write_tiny_geo_dit_ckpt(
         dinov2_config=dino_cfg,
     )
     model = GeoDitPolicy(cfg)
+    if nonzero_weights:
+        torch.manual_seed(123)
+        with torch.no_grad():
+            for param in model.parameters():
+                param.uniform_(-0.05, 0.05)
     (ckpt_dir / "actor" / "model_state_dict").mkdir(parents=True, exist_ok=True)
     (ckpt_dir / "actor" / "upstream_assets").mkdir(parents=True, exist_ok=True)
     (ckpt_dir / "actor" / "config.json").write_text(
@@ -1039,6 +1048,206 @@ def test_geo_dit_vla_sim_policy_v4_ee_plucker_and_ee_rot6d_grip(
         assert float(captured["ext_flat"][:, 5:6].abs().max()) > 0.5
         assert torch.all(captured["ext_flat"][:, 6:12] == 0.0)
         assert torch.all(captured["wri_flat"][:, 0:10] == 0.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geo_dit_vla_sim_policy_v41_ee_local_yaw_invariance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify GeoDit v4.1 (ee_local Plucker + 4D ee_grav_grip) exact -90 deg yaw invariance."""
+    from rlinf.models.embodiment.geo_dit import build_ee_grav_grip_state
+
+    ckpt_v41 = tmp_path / "geo_dit_v41_ee_local"
+    _write_tiny_geo_dit_ckpt(
+        ckpt_v41,
+        use_rgb=True,
+        use_wrist_edge=False,
+        use_robot_frame=False,
+        use_ee_plucker=True,
+        plucker_frame="ee_local",
+        state_representation="ee_grav_grip",
+        nonzero_weights=True,
+    )
+
+    server, _, url = _make_fake_vllm_server(['{"bbox_2d": [200, 200, 600, 600]}'])
+
+    def _fake_load_moge2(
+        model_path: Any,
+        device: Any,
+        *,
+        num_tokens: int = 768,
+        compile_enabled: bool = True,
+        pad_batch: int = 0,
+    ) -> _MoGe2Runner:
+        del model_path
+        return _MoGe2Runner(
+            _FakeRawMoGe2(),
+            device=device,
+            num_tokens=num_tokens,
+            compile_enabled=compile_enabled,
+            pad_batch=pad_batch,
+            recover_fn=_fake_recover_focal_shift,
+        )
+
+    monkeypatch.setattr(geo_dit_policy, "_load_moge2_model", _fake_load_moge2)
+    monkeypatch.setenv("RLINF_BRAIN_VLLM_URL", url)
+    monkeypatch.setenv("RLINF_BRAIN_REFRESH_EVERY", "0")
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_FLATTEN_3D", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_MASK", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_RGB", raising=False)
+
+    cam_ext_mat = np.array(
+        [
+            [0.0, 0.0, 1.0, -0.5],
+            [-1.0, 0.0, 0.0, 0.12],
+            [0.0, -1.0, 0.0, 0.62],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    cam_wri_mat = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.45],
+            [0.0, -1.0, 0.0, -0.04],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    # Non-axis-aligned tilted EE orientation to ensure non-trivial g_ee.
+    a = 0.35
+    ca, sa = float(np.cos(a)), float(np.sin(a))
+    ee_rot_mat = np.array(
+        [[ca, 0.0, sa], [0.0, -1.0, 0.0], [sa, 0.0, -ca]], dtype=np.float64
+    )
+    ee_pos_vec = np.array([0.46, 0.05, 0.35], dtype=np.float64)
+
+    # -90 deg rotation around +Z (LIBERO yaw convention) + arbitrary 3D translation.
+    r_z = np.array(
+        [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    shift = np.array([1.2, -0.8, 0.5], dtype=np.float64)
+    t_se2 = np.eye(4, dtype=np.float64)
+    t_se2[:3, :3] = r_z
+    t_se2[:3, 3] = shift
+
+    def _make_obs_with_pose(
+        base_obs: dict[str, Any],
+        ext_m: np.ndarray,
+        wri_m: np.ndarray,
+        pos_v: np.ndarray,
+        rot_m: np.ndarray,
+        grip_val: float,
+        grip_valid: bool = True,
+    ) -> dict[str, Any]:
+        obs = {
+            "raw_images": dict(base_obs["raw_images"]),
+            "state": base_obs["state"].copy(),
+            "state_mask": np.array([False] * 7 + [grip_valid], dtype=bool),
+            "prompt": base_obs["prompt"],
+            "camera_info": {
+                "base_0_rgb": {
+                    "cam2base_cv": ext_m.tolist(),
+                    "intrinsics": [480.0, 480.0, 320.0, 180.0],
+                    "image_size": [640, 360],
+                },
+                "left_wrist_0_rgb": {
+                    "cam2base_cv": wri_m.tolist(),
+                    "intrinsics": [454.0, 454.0, 320.0, 180.0],
+                    "image_size": [640, 360],
+                },
+            },
+            "ee_pose_base": {"pos": pos_v.tolist(), "rot": rot_m.tolist()},
+        }
+        obs["state"][7] = grip_val
+        return obs
+
+    try:
+        policy = GeoDitVlaSimPolicy(
+            ckpt_v41, device="cpu", exec_chunk=8, num_steps=3, precision="fp32"
+        )
+        assert policy.use_ee_plucker is True
+        assert policy.plucker_frame == "ee_local"
+        assert policy.state_representation == "ee_grav_grip"
+        assert policy.metadata["plucker_frame"] == "ee_local"
+        assert policy.metadata["state_representation"] == "ee_grav_grip"
+
+        calls_captured: list[dict[str, Any]] = []
+        orig_sample = policy.model.sample_actions
+
+        def _spy(
+            ext_geo: torch.Tensor,
+            wri_geo: torch.Tensor,
+            state: torch.Tensor,
+            state_mask: torch.Tensor | None = None,
+            *,
+            ext_rgb: torch.Tensor | None = None,
+            wri_rgb: torch.Tensor | None = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            calls_captured.append(
+                {
+                    "ext": ext_geo.clone(),
+                    "wri": wri_geo.clone(),
+                    "state": state.clone(),
+                    "state_mask": None if state_mask is None else state_mask.clone(),
+                }
+            )
+            return orig_sample(
+                ext_geo,
+                wri_geo,
+                state,
+                state_mask,
+                ext_rgb=ext_rgb,
+                wri_rgb=wri_rgb,
+                **kwargs,
+            )
+
+        monkeypatch.setattr(policy.model, "sample_actions", _spy)
+
+        base_obs = _make_raw_obs(5)
+        obs_orig = _make_obs_with_pose(
+            base_obs, cam_ext_mat, cam_wri_mat, ee_pos_vec, ee_rot_mat, 0.08, True
+        )
+        obs_yaw = _make_obs_with_pose(
+            base_obs,
+            t_se2 @ cam_ext_mat,
+            t_se2 @ cam_wri_mat,
+            r_z @ ee_pos_vec + shift,
+            r_z @ ee_rot_mat,
+            0.08,
+            True,
+        )
+        obs_masked = _make_obs_with_pose(
+            base_obs, cam_ext_mat, cam_wri_mat, ee_pos_vec, ee_rot_mat, 0.08, False
+        )
+
+        out_orig = policy.predict_batch([obs_orig], ["c_v41"], [0], eval_seed=11)
+        out_yaw = policy.predict_batch([obs_yaw], ["c_v41"], [0], eval_seed=11)
+        out_masked = policy.predict_batch([obs_masked], ["c_v41_m"], [0], eval_seed=11)
+
+        assert out_orig.shape == (1, 8, 10) and np.isfinite(out_orig).all()
+        assert float(np.abs(out_orig - 0.5).max()) > 1e-4
+        assert np.allclose(out_orig, out_yaw, atol=1e-5)
+
+        cap_orig, cap_yaw, cap_masked = calls_captured
+        assert cap_orig["ext"].shape == (1, 12, 24, 24)
+        assert cap_orig["wri"].shape == (1, 10, 24, 24)
+        assert cap_orig["state"].shape == (1, 4)
+        assert cap_orig["state_mask"][0].tolist() == [True, True, True, True]
+        assert cap_masked["state_mask"][0].tolist() == [True, True, True, False]
+
+        assert torch.allclose(cap_orig["ext"], cap_yaw["ext"], atol=1e-5)
+        assert torch.allclose(cap_orig["wri"], cap_yaw["wri"], atol=1e-5)
+        assert torch.allclose(cap_orig["state"], cap_yaw["state"], atol=1e-5)
+
+        exp_s_ok = build_ee_grav_grip_state(ee_rot_mat, 0.08)
+        exp_s_masked = build_ee_grav_grip_state(ee_rot_mat, 0.0)
+        assert np.allclose(cap_orig["state"][0].numpy(), exp_s_ok, atol=1e-6)
+        assert np.allclose(cap_masked["state"][0].numpy(), exp_s_masked, atol=1e-6)
+        assert out_masked.shape == (1, 8, 10) and np.isfinite(out_masked).all()
     finally:
         server.shutdown()
         server.server_close()

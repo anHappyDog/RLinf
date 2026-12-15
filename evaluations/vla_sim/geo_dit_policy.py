@@ -554,13 +554,19 @@ class GeoDitVlaSimPolicy:
             getattr(self.model.config, "use_robot_frame", False)
         )
         self.use_ee_plucker = bool(getattr(self.model.config, "use_ee_plucker", False))
+        self.plucker_frame = str(getattr(self.model.config, "plucker_frame", "base"))
+        if self.plucker_frame not in ("base", "ee_local"):
+            raise ValueError(
+                f"Unsupported GeoDit plucker_frame={self.plucker_frame!r}; "
+                "expected 'base' or 'ee_local'"
+            )
         self.state_representation = str(
             getattr(self.model.config, "state_representation", "qpos8")
         )
-        if self.state_representation not in ("qpos8", "ee_rot6d_grip"):
+        if self.state_representation not in ("qpos8", "ee_rot6d_grip", "ee_grav_grip"):
             raise ValueError(
                 f"Unsupported GeoDit state_representation={self.state_representation!r}; "
-                "expected 'qpos8' or 'ee_rot6d_grip'"
+                "expected 'qpos8', 'ee_rot6d_grip', or 'ee_grav_grip'"
             )
         self.use_wrist_edge = (not self.use_ee_plucker) and (
             self.model.config.wri_channels == 5
@@ -606,6 +612,7 @@ class GeoDitVlaSimPolicy:
             "geo_hw": list(self.geo_hw),
             "use_robot_frame": self.use_robot_frame,
             "use_ee_plucker": self.use_ee_plucker,
+            "plucker_frame": self.plucker_frame,
             "state_representation": self.state_representation,
             "use_wrist_edge": self.use_wrist_edge,
             "use_rgb": self.use_rgb,
@@ -683,6 +690,7 @@ class GeoDitVlaSimPolicy:
         wri_norm, wri_depth = self._encode_moge2_base(wri_rgbs)
         if self.use_ee_plucker:
             from rlinf.models.embodiment.geo_dit import (
+                compose_cam2ee_cv,
                 transform_ext_geo_to_ee_plucker,
                 transform_wri_geo_to_ee_plucker,
             )
@@ -696,15 +704,27 @@ class GeoDitVlaSimPolicy:
                     obs, "left_wrist_0_rgb", case_ids[i], "use_ee_plucker=True"
                 )
                 ee_pose = _require_ee_pose_base(obs, case_ids[i], "use_ee_plucker=True")
+                if self.plucker_frame == "ee_local":
+                    ext_cam_mat = compose_cam2ee_cv(
+                        ext_cam["cam2base_cv"], ee_pose["pos"], ee_pose["rot"]
+                    )
+                    wri_cam_mat = compose_cam2ee_cv(
+                        wri_cam["cam2base_cv"], ee_pose["pos"], ee_pose["rot"]
+                    )
+                    ee_origin = np.zeros(3, dtype=np.float64)
+                else:
+                    ext_cam_mat = ext_cam["cam2base_cv"]
+                    wri_cam_mat = wri_cam["cam2base_cv"]
+                    ee_origin = ee_pose["pos"]
                 ext_items.append(
                     transform_ext_geo_to_ee_plucker(
                         ext_norm[i],
                         ext_depth[i],
                         bbox,
-                        cam2base_cv=ext_cam["cam2base_cv"],
+                        cam2base_cv=ext_cam_mat,
                         intrinsics=ext_cam["intrinsics"],
                         calib_size=ext_cam["image_size"],
-                        ee_pos_base=ee_pose["pos"],
+                        ee_pos_base=ee_origin,
                         augment=False,
                     )
                 )
@@ -712,10 +732,10 @@ class GeoDitVlaSimPolicy:
                     transform_wri_geo_to_ee_plucker(
                         wri_norm[i],
                         wri_depth[i],
-                        cam2base_cv=wri_cam["cam2base_cv"],
+                        cam2base_cv=wri_cam_mat,
                         intrinsics=wri_cam["intrinsics"],
                         calib_size=wri_cam["image_size"],
-                        ee_pos_base=ee_pose["pos"],
+                        ee_pos_base=ee_origin,
                     )
                 )
             ext_geo = torch.stack(ext_items, dim=0)
@@ -779,10 +799,17 @@ class GeoDitVlaSimPolicy:
 
         norm_qpos_states, model_states, state_masks = [], [], []
         build_ee_state = None
+        ee_rot_mask_len = 0
         if self.state_representation == "ee_rot6d_grip":
             from rlinf.models.embodiment.geo_dit import build_ee_rot6d_grip_state
 
             build_ee_state = build_ee_rot6d_grip_state
+            ee_rot_mask_len = 6
+        elif self.state_representation == "ee_grav_grip":
+            from rlinf.models.embodiment.geo_dit import build_ee_grav_grip_state
+
+            build_ee_state = build_ee_grav_grip_state
+            ee_rot_mask_len = 3
         for i, obs in enumerate(raw_obs_list):
             state = np.asarray(obs["state"], dtype=np.float32)
             raw_mask = np.asarray(obs["state_mask"], dtype=bool)
@@ -794,7 +821,7 @@ class GeoDitVlaSimPolicy:
                 ee_pose = _require_ee_pose_base(
                     obs,
                     case_ids[i],
-                    "state_representation='ee_rot6d_grip'",
+                    f"state_representation={self.state_representation!r}",
                 )
                 grip_valid = bool(raw_mask[7])
                 grip_norm = float(norm_qpos[7]) if grip_valid else 0.0
@@ -803,7 +830,9 @@ class GeoDitVlaSimPolicy:
                         build_ee_state(ee_pose["rot"], grip_norm), dtype=np.float32
                     )
                 )
-                state_masks.append(np.array([True] * 6 + [grip_valid], dtype=bool))
+                state_masks.append(
+                    np.array([True] * ee_rot_mask_len + [grip_valid], dtype=bool)
+                )
             else:
                 model_states.append(norm_qpos)
                 state_masks.append(raw_mask)

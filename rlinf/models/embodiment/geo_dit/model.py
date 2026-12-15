@@ -49,6 +49,7 @@ class GeoDitConfig:
     wri_channels: int = 4
     use_robot_frame: bool = False
     use_ee_plucker: bool = False
+    plucker_frame: str = "base"
     use_wrist_edge: bool = False
     use_qk_norm: bool = False
     state_representation: str = "qpos8"
@@ -69,6 +70,13 @@ class GeoDitConfig:
     def __post_init__(self) -> None:
         self.geo_hw = (int(self.geo_hw[0]), int(self.geo_hw[1]))
         self.rgb_hw = (int(self.rgb_hw[0]), int(self.rgb_hw[1]))
+        if self.plucker_frame not in ("base", "ee_local"):
+            raise ValueError(
+                "Expected plucker_frame in ('base', 'ee_local'), "
+                f"got {self.plucker_frame!r}"
+            )
+        if self.plucker_frame == "ee_local" and not self.use_ee_plucker:
+            raise ValueError("plucker_frame='ee_local' requires use_ee_plucker=True")
         if self.use_ee_plucker and self.use_robot_frame:
             raise ValueError(
                 "use_ee_plucker and use_robot_frame are mutually exclusive"
@@ -85,13 +93,15 @@ class GeoDitConfig:
                 self.ext_channels = 9
             if self.use_wrist_edge and self.wri_channels == 4:
                 self.wri_channels = 5
-        if self.state_representation not in ("qpos8", "ee_rot6d_grip"):
+        if self.state_representation not in ("qpos8", "ee_rot6d_grip", "ee_grav_grip"):
             raise ValueError(
-                "Expected state_representation in ('qpos8', 'ee_rot6d_grip'), "
+                "Expected state_representation in ('qpos8', 'ee_rot6d_grip', 'ee_grav_grip'), "
                 f"got {self.state_representation!r}"
             )
         if self.state_representation == "ee_rot6d_grip" and self.state_dim == 8:
             self.state_dim = 7
+        elif self.state_representation == "ee_grav_grip" and self.state_dim == 8:
+            self.state_dim = 4
         if self.state_dim <= 0:
             raise ValueError(f"Expected positive state_dim, got {self.state_dim}")
         if self.patch_size <= 0:

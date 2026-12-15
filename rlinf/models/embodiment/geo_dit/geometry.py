@@ -573,6 +573,79 @@ def build_ee_rot6d_grip_state(
     ).astype(np.float32)
 
 
+def compose_cam2ee_cv(
+    cam2base_cv: np.ndarray | torch.Tensor | Sequence[Sequence[float]],
+    ee_pos_base: np.ndarray | torch.Tensor | Sequence[float],
+    ee_rot_base: np.ndarray | torch.Tensor | Sequence[Sequence[float]],
+) -> np.ndarray:
+    """Compute exact float64 rigid transform ``T_{cam->ee} = T_{ee->base}^{-1} T_{cam->base}``."""
+    r_ee = np.asarray(ee_rot_base, dtype=np.float64)
+    if r_ee.shape != (3, 3) or not np.isfinite(r_ee).all():
+        raise ValueError(f"Expected finite ee_rot_base (3, 3), got {r_ee.shape}")
+    p_ee = np.asarray(ee_pos_base, dtype=np.float64)
+    if p_ee.ndim != 1 or p_ee.shape != (3,) or not np.isfinite(p_ee).all():
+        raise ValueError(f"Expected finite ee_pos_base (3,), got {p_ee.shape}")
+    mat = np.asarray(cam2base_cv, dtype=np.float64)
+    if mat.shape != (4, 4) or not np.isfinite(mat).all():
+        raise ValueError(f"Expected finite cam2base_cv (4, 4), got {mat.shape}")
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = r_ee.T @ mat[:3, :3]
+    out[:3, 3] = r_ee.T @ (mat[:3, 3] - p_ee)
+    return out
+
+
+def build_ee_grav_grip_state(
+    ee_rot_base: np.ndarray | torch.Tensor | Sequence[Sequence[float]],
+    gripper_norm: float,
+) -> np.ndarray:
+    """Build 4D float32 yaw-invariant state ``[g_ee(3), gripper_norm]``."""
+    rot = np.asarray(ee_rot_base, dtype=np.float64)
+    if rot.shape != (3, 3) or not np.isfinite(rot).all():
+        raise ValueError(f"Expected finite ee_rot_base (3, 3), got {rot.shape}")
+    grip = float(gripper_norm)
+    if not np.isfinite(grip):
+        raise ValueError(f"Expected finite gripper_norm, got {gripper_norm!r}")
+    g_ee = -rot[2, :]
+    return np.array([g_ee[0], g_ee[1], g_ee[2], grip], dtype=np.float32)
+
+
+def apply_ext_bg_geometry_dropout(
+    ext_geo: torch.Tensor,
+    *,
+    normal_drop_prob: float = 0.0,
+    bg_drop_prob: float = 0.0,
+    bg_mask_threshold: float = 0.02,
+    rng: np.random.Generator | None = None,
+) -> torch.Tensor:
+    """Randomly drop external normals (0:3) and/or background geometry (0:5) on ``[C, H, W]``."""
+    if ext_geo.ndim != 3 or ext_geo.shape[0] < 6:
+        raise ValueError(
+            f"Expected ext_geo [C, H, W] with C >= 6, got {tuple(ext_geo.shape)}"
+        )
+    p_norm = float(normal_drop_prob)
+    p_bg = float(bg_drop_prob)
+    if not (0.0 <= p_norm <= 1.0):
+        raise ValueError(f"Expected normal_drop_prob in [0, 1], got {p_norm}")
+    if not (0.0 <= p_bg <= 1.0):
+        raise ValueError(f"Expected bg_drop_prob in [0, 1], got {p_bg}")
+    if p_norm <= 0.0 and p_bg <= 0.0:
+        return ext_geo
+
+    gen = rng if rng is not None else np.random.default_rng()
+    drop_norm = p_norm > 0.0 and float(gen.random()) < p_norm
+    drop_bg = p_bg > 0.0 and float(gen.random()) < p_bg
+    if not drop_norm and not drop_bg:
+        return ext_geo
+
+    out = ext_geo.clone()
+    if drop_norm:
+        out[0:3] = 0.0
+    if drop_bg:
+        bg = out[5] < float(bg_mask_threshold)
+        out[0:5, bg] = 0.0
+    return out
+
+
 def compose_wrist_cam2base_cv(
     link7_pos: np.ndarray | Sequence[float],
     link7_rot: np.ndarray | Sequence[Sequence[float]],
