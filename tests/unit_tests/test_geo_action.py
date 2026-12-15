@@ -620,3 +620,165 @@ def test_ten_step_synthetic_loss_decrease_and_checkpoint_roundtrip(
     )
     assert resumed_cfg["num_t_samples"] == 2
     assert resumed_cfg["loss_balance"] == "element"
+
+
+def test_interface_ablation_flags_masking_and_legacy_ckpt_compat(
+    tmp_path: Path,
+) -> None:
+    torch.manual_seed(17)
+    base_cfg = _tiny_config()
+    base_policy = GeoActionPolicy(base_cfg).eval()
+    batch = _make_random_batch(batch_size=2, num_points=48, grid_size=16, seed=31)
+
+    # 1. Legacy checkpoint without ablation keys loads cleanly with all flags False.
+    ckpt_dir = save_geo_action_checkpoint(tmp_path, 1, base_policy, base_cfg, phase=1)
+    cfg_path = ckpt_dir / "actor/config.json"
+    legacy_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    for key in ("ablate_zero_occ", "ablate_zero_normal", "ablate_zero_contact_mode"):
+        legacy_cfg.pop(key, None)
+    cfg_path.write_text(json.dumps(legacy_cfg, indent=2) + "\n", encoding="utf-8")
+
+    reloaded = GeoActionPolicy.from_checkpoint(ckpt_dir).eval()
+    assert reloaded.config.ablate_zero_occ is False
+    assert reloaded.config.ablate_zero_normal is False
+    assert reloaded.config.ablate_zero_contact_mode is False
+
+    # Build perturbed variants for each channel.
+    occ_pert = torch.where(
+        batch["occ_grid"] == OCC_SURFACE,
+        torch.full_like(batch["occ_grid"], OCC_FREE),
+        torch.full_like(batch["occ_grid"], OCC_SURFACE),
+    )
+    pts_nrm_pert = batch["points"].clone()
+    pts_nrm_pert[..., 3:6] = -pts_nrm_pert[..., 3:6]
+    pts_cm_pert = batch["points"].clone()
+    pts_cm_pert[..., 11] = (pts_cm_pert[..., 11] + 1.0) % 4.0
+
+    # Expected exact outputs when manually masking inputs on unablated policy.
+    occ_unknown = torch.full_like(batch["occ_grid"], OCC_UNKNOWN)
+    pts_zero_nrm = batch["points"].clone()
+    pts_zero_nrm[..., 3:6] = 0.0
+    pts_zero_cm = batch["points"].clone()
+    pts_zero_cm[..., 11] = 0.0
+
+    with torch.no_grad():
+        ref_zero_occ, _ = base_policy.encode_scene(
+            batch["points"], batch["valid_mask"], occ_unknown
+        )
+        ref_zero_nrm, _ = base_policy.encode_scene(
+            pts_zero_nrm, batch["valid_mask"], batch["occ_grid"]
+        )
+        ref_zero_cm, _ = base_policy.encode_scene(
+            pts_zero_cm, batch["valid_mask"], batch["occ_grid"]
+        )
+
+    def _clone_with(**ablate_flags: bool) -> GeoActionPolicy:
+        pol = GeoActionPolicy(_tiny_config(**ablate_flags)).eval()
+        pol.load_state_dict(base_policy.state_dict(), strict=True)
+        return pol
+
+    # 2. ablate_zero_occ: invariant to occ_grid, matches OCC_UNKNOWN, sensitive to others.
+    pol_occ = _clone_with(ablate_zero_occ=True)
+    occ_before = batch["occ_grid"].clone()
+    with torch.no_grad():
+        m_a, _ = pol_occ.encode_scene(
+            batch["points"], batch["valid_mask"], batch["occ_grid"]
+        )
+        m_b, _ = pol_occ.encode_scene(batch["points"], batch["valid_mask"], occ_pert)
+        m_nrm, _ = pol_occ.encode_scene(
+            pts_nrm_pert, batch["valid_mask"], batch["occ_grid"]
+        )
+        m_cm, _ = pol_occ.encode_scene(
+            pts_cm_pert, batch["valid_mask"], batch["occ_grid"]
+        )
+    assert torch.equal(batch["occ_grid"], occ_before)
+    assert torch.equal(m_a, m_b)
+    assert torch.equal(m_a, ref_zero_occ)
+    assert not torch.allclose(m_a, m_nrm, atol=1e-5)
+    assert not torch.allclose(m_a, m_cm, atol=1e-5)
+
+    # 3. ablate_zero_normal: invariant to points[..., 3:6], matches zeroed normals.
+    pol_nrm = _clone_with(ablate_zero_normal=True)
+    pts_before = batch["points"].clone()
+    with torch.no_grad():
+        m_a, _ = pol_nrm.encode_scene(
+            batch["points"], batch["valid_mask"], batch["occ_grid"]
+        )
+        m_b, _ = pol_nrm.encode_scene(
+            pts_nrm_pert, batch["valid_mask"], batch["occ_grid"]
+        )
+        m_occ, _ = pol_nrm.encode_scene(batch["points"], batch["valid_mask"], occ_pert)
+        m_cm, _ = pol_nrm.encode_scene(
+            pts_cm_pert, batch["valid_mask"], batch["occ_grid"]
+        )
+    assert torch.equal(batch["points"], pts_before)
+    assert torch.equal(m_a, m_b)
+    assert torch.equal(m_a, ref_zero_nrm)
+    assert not torch.allclose(m_a, m_occ, atol=1e-5)
+    assert not torch.allclose(m_a, m_cm, atol=1e-5)
+
+    # 4. ablate_zero_contact_mode: invariant to points[..., 11], matches zeroed channel.
+    pol_cm = _clone_with(ablate_zero_contact_mode=True)
+    with torch.no_grad():
+        m_a, _ = pol_cm.encode_scene(
+            batch["points"], batch["valid_mask"], batch["occ_grid"]
+        )
+        m_b, _ = pol_cm.encode_scene(
+            pts_cm_pert, batch["valid_mask"], batch["occ_grid"]
+        )
+        m_occ, _ = pol_cm.encode_scene(batch["points"], batch["valid_mask"], occ_pert)
+        m_nrm, _ = pol_cm.encode_scene(
+            pts_nrm_pert, batch["valid_mask"], batch["occ_grid"]
+        )
+    assert torch.equal(batch["points"], pts_before)
+    assert torch.equal(m_a, m_b)
+    assert torch.equal(m_a, ref_zero_cm)
+    assert not torch.allclose(m_a, m_occ, atol=1e-5)
+    assert not torch.allclose(m_a, m_nrm, atol=1e-5)
+
+    # 5. CLI flags persist into saved checkpoint config and reload via from_checkpoint.
+    ablate_dir = tmp_path / "ablate_cli"
+    train_geo_action_main(
+        [
+            "--synthetic-smoke",
+            "--output-dir",
+            str(ablate_dir),
+            "--dim",
+            "64",
+            "--heads",
+            "4",
+            "--num-anchors",
+            "16",
+            "--knn-k",
+            "8",
+            "--point-layers",
+            "2",
+            "--scene-fusion-layers",
+            "1",
+            "--dec-layers",
+            "2",
+            "--max-points",
+            "64",
+            "--num-t-samples",
+            "2",
+            "--ablate-zero-occ",
+            "--ablate-zero-normal",
+            "--ablate-zero-contact-mode",
+            "--max-steps",
+            "1",
+            "--global-batch-size",
+            "2",
+            "--micro-batch-size",
+            "2",
+            "--num-workers",
+            "0",
+            "--precision",
+            "fp32",
+            "--save-at-steps",
+            "1",
+        ]
+    )
+    loaded_ablate = GeoActionPolicy.from_checkpoint(ablate_dir / "global_step_1")
+    assert loaded_ablate.config.ablate_zero_occ is True
+    assert loaded_ablate.config.ablate_zero_normal is True
+    assert loaded_ablate.config.ablate_zero_contact_mode is True

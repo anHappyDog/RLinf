@@ -26,7 +26,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .point_encoder import Local3DPointEncoder, OccupancyGridEncoder
+from .point_encoder import (
+    OCC_UNKNOWN,
+    POINT_FEATURE_DIM,
+    Local3DPointEncoder,
+    OccupancyGridEncoder,
+)
 
 _WEIGHT_PREFIXES = ("_orig_mod.", "module.", "_fsdp_wrapped_module.")
 _TIME_EMBED_DIM = 256
@@ -52,6 +57,9 @@ class GeoActionConfig:
     time_sampling: str = "uniform_stratified"
     num_t_samples: int = 8
     loss_balance: str = "subspace"
+    ablate_zero_occ: bool = False
+    ablate_zero_normal: bool = False
+    ablate_zero_contact_mode: bool = False
 
     def __post_init__(self) -> None:
         self.grid_out_size = tuple(int(v) for v in self.grid_out_size)  # type: ignore[assignment]
@@ -361,6 +369,19 @@ class GeoActionPolicy(nn.Module):
         occ_grid: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode ``(S, valid_mask, G)`` once into ``320`` pure-3D scene tokens."""
+        if self.config.ablate_zero_normal or self.config.ablate_zero_contact_mode:
+            if points.ndim != 3 or points.shape[-1] != POINT_FEATURE_DIM:
+                raise ValueError(
+                    f"Expected points [B, N, {POINT_FEATURE_DIM}], got {tuple(points.shape)}"
+                )
+            points = points.clone()
+            if self.config.ablate_zero_normal:
+                points[..., 3:6] = 0.0
+            if self.config.ablate_zero_contact_mode:
+                points[..., 11] = 0.0
+        if self.config.ablate_zero_occ:
+            occ_grid = torch.full_like(occ_grid, OCC_UNKNOWN)
+
         pt_tokens, pt_valid = self.point_encoder(points, valid_mask)
         grid_tokens = self.grid_encoder(occ_grid)
         grid_valid = torch.ones(

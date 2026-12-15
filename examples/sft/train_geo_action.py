@@ -633,6 +633,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--loss-balance", choices=("subspace", "element"), default="subspace"
     )
+    parser.add_argument("--ablate-zero-occ", action="store_true")
+    parser.add_argument("--ablate-zero-normal", action="store_true")
+    parser.add_argument("--ablate-zero-contact-mode", action="store_true")
 
     # Phase 2 augmentation controls (defaults depend on --phase when omitted).
     parser.add_argument("--extrinsic-rot-deg", type=float, default=None)
@@ -728,11 +731,20 @@ def main(argv: list[str] | None = None) -> None:
         dec_layers=args.dec_layers,
         num_t_samples=args.num_t_samples,
         loss_balance=args.loss_balance,
+        ablate_zero_occ=args.ablate_zero_occ,
+        ablate_zero_normal=args.ablate_zero_normal,
+        ablate_zero_contact_mode=args.ablate_zero_contact_mode,
     )
     if args.resume_from is not None:
         base_model = GeoActionPolicy.from_checkpoint(args.resume_from, device=device)
         base_model.config.num_t_samples = args.num_t_samples
         base_model.config.loss_balance = args.loss_balance
+        if args.ablate_zero_occ:
+            base_model.config.ablate_zero_occ = True
+        if args.ablate_zero_normal:
+            base_model.config.ablate_zero_normal = True
+        if args.ablate_zero_contact_mode:
+            base_model.config.ablate_zero_contact_mode = True
         base_model.config.__post_init__()
         model_cfg = base_model.config
     else:
@@ -751,12 +763,15 @@ def main(argv: list[str] | None = None) -> None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info(
             "GeoActionPolicy ready: params=%.2fM phase=%d pred_mix=%.2f ext_noise=(%.1fdeg,%.3fm) "
-            "world=%d gbs=%d mbs=%d accum=%d samples=%d",
+            "ablate=(occ=%d,nrm=%d,cm=%d) world=%d gbs=%d mbs=%d accum=%d samples=%d",
             n_params / 1e6,
             args.phase,
             args.pred_mix_ratio,
             args.extrinsic_rot_deg,
             args.extrinsic_trans_m,
+            int(model_cfg.ablate_zero_occ),
+            int(model_cfg.ablate_zero_normal),
+            int(model_cfg.ablate_zero_contact_mode),
             world_size,
             args.global_batch_size,
             args.micro_batch_size,
