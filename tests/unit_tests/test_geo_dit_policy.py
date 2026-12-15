@@ -114,7 +114,11 @@ def _fake_recover_focal_shift(
 
 
 def _write_tiny_geo_dit_ckpt(
-    ckpt_dir: Path, *, use_rgb: bool = True, use_wrist_edge: bool = False
+    ckpt_dir: Path,
+    *,
+    use_rgb: bool = True,
+    use_wrist_edge: bool = False,
+    use_robot_frame: bool = False,
 ) -> None:
     dino_cfg = (
         {
@@ -138,6 +142,7 @@ def _write_tiny_geo_dit_ckpt(
         state_dim=8,
         action_horizon=8,
         action_dim=10,
+        use_robot_frame=use_robot_frame,
         use_wrist_edge=use_wrist_edge,
         use_rgb=use_rgb,
         dinov2_model_path=None,
@@ -339,6 +344,24 @@ def test_apply_geo_diagnostics() -> None:
 
     assert torch.equal(ext, ext_orig) and torch.equal(wri, wri_orig)
 
+    # 9ch Robot-Frame ext_geo: FLATTEN_3D also zeros ray_base(6:9) while preserving mask(5).
+    ext9 = torch.arange(1, 1 + 2 * 9 * 4 * 4, dtype=torch.float32).reshape(2, 9, 4, 4)
+    ext9_orig = ext9.clone()
+    ext9_flat, wri9_flat = apply_geo_diagnostics(
+        ext9, wri, flatten_3d=True, zero_mask=False
+    )
+    assert torch.all(ext9_flat[:, 0:5] == 0.0)
+    assert torch.equal(ext9_flat[:, 5:6], ext9_orig[:, 5:6])
+    assert torch.all(ext9_flat[:, 6:9] == 0.0)
+    assert torch.all(wri9_flat[:, 0:4] == 0.0)
+    assert torch.equal(wri9_flat[:, 4:5], wri_orig[:, 4:5])
+
+    ext9_zm, _ = apply_geo_diagnostics(ext9, wri, flatten_3d=False, zero_mask=True)
+    assert torch.equal(ext9_zm[:, 0:4], ext9_orig[:, 0:4])
+    assert torch.all(ext9_zm[:, 4:6] == 0.0)
+    assert torch.equal(ext9_zm[:, 6:9], ext9_orig[:, 6:9])
+    assert torch.equal(ext9, ext9_orig)
+
 
 def test_moge2_runner_skips_scale_head_and_pads_fixed_batch() -> None:
     """Verify ``_MoGe2Runner`` deletes ``scale_head`` and pads/chunks to fixed batch size."""
@@ -535,3 +558,193 @@ def test_geo_dit_vla_sim_policy_end_to_end_rgb_and_diag_flags(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_make_policy_obs_camera_info_contract() -> None:
+    """Verify ``make_policy_obs`` attaches ``camera_info`` only when supplied."""
+    pytest.importorskip("vla_sim_datagen")
+    from evaluations.cross_sim.contract import make_policy_obs
+
+    cam_info = {
+        "base_0_rgb": {
+            "cam2base_cv": np.eye(4).tolist(),
+            "intrinsics": [480.0, 480.0, 320.0, 180.0],
+            "image_size": [640, 360],
+        }
+    }
+    img = np.zeros((32, 48, 3), dtype=np.uint8)
+    obs_no_cam = make_policy_obs(
+        img, img, prompt="Pick up cube.", joint_qpos7=np.zeros(7), gripper_width_m=0.08
+    )
+    assert "camera_info" not in obs_no_cam
+    obs_with_cam = make_policy_obs(
+        img,
+        img,
+        prompt="Pick up cube.",
+        joint_qpos7=np.zeros(7),
+        gripper_width_m=0.08,
+        camera_info=cam_info,
+    )
+    assert obs_with_cam["camera_info"] == cam_info
+
+
+def test_geo_dit_vla_sim_policy_robot_frame_and_camera_info_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ``use_robot_frame=True`` 9ch inference and missing ``camera_info`` error."""
+    ckpt_rf = tmp_path / "geo_dit_v3_rf"
+    _write_tiny_geo_dit_ckpt(
+        ckpt_rf, use_rgb=True, use_wrist_edge=False, use_robot_frame=True
+    )
+
+    server, _, url = _make_fake_vllm_server(['{"bbox_2d": [200, 200, 600, 600]}'])
+
+    def _fake_load_moge2(
+        model_path: Any,
+        device: Any,
+        *,
+        num_tokens: int = 768,
+        compile_enabled: bool = True,
+        pad_batch: int = 0,
+    ) -> _MoGe2Runner:
+        del model_path
+        return _MoGe2Runner(
+            _FakeRawMoGe2(),
+            device=device,
+            num_tokens=num_tokens,
+            compile_enabled=compile_enabled,
+            pad_batch=pad_batch,
+            recover_fn=_fake_recover_focal_shift,
+        )
+
+    monkeypatch.setattr(geo_dit_policy, "_load_moge2_model", _fake_load_moge2)
+    monkeypatch.setenv("RLINF_BRAIN_VLLM_URL", url)
+    monkeypatch.setenv("RLINF_BRAIN_REFRESH_EVERY", "0")
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_FLATTEN_3D", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_MASK", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_RGB", raising=False)
+
+    # 90-deg rotation mapping cam +Z -> base +X, cam +X -> base -Y, cam +Y -> base -Z
+    cam2base = [
+        [0.0, 0.0, 1.0, -0.5],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.6],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    cam_info = {
+        "base_0_rgb": {
+            "cam2base_cv": cam2base,
+            "intrinsics": [480.0, 480.0, 320.0, 180.0],
+            "image_size": [640, 360],
+        }
+    }
+
+    try:
+        policy = GeoDitVlaSimPolicy(
+            ckpt_rf, device="cpu", exec_chunk=8, num_steps=2, precision="fp32"
+        )
+        assert policy.use_robot_frame is True
+        assert policy.metadata["use_robot_frame"] is True
+
+        # Missing camera_info or missing required key raises a clear ValueError.
+        obs_missing = _make_raw_obs(0)
+        with pytest.raises(ValueError, match="camera_info"):
+            policy.predict_batch([obs_missing], ["c_miss"], [0], eval_seed=0)
+
+        obs_partial = _make_raw_obs(1)
+        obs_partial["camera_info"] = {"base_0_rgb": {"cam2base_cv": cam2base}}
+        with pytest.raises(ValueError, match="camera_info"):
+            policy.predict_batch([obs_partial], ["c_part"], [0], eval_seed=0)
+
+        captured: dict[str, Any] = {}
+        orig_sample = policy.model.sample_actions
+
+        def _spy(
+            ext_geo: torch.Tensor,
+            wri_geo: torch.Tensor,
+            state: torch.Tensor,
+            state_mask: torch.Tensor | None = None,
+            *,
+            ext_rgb: torch.Tensor | None = None,
+            wri_rgb: torch.Tensor | None = None,
+            **kwargs: Any,
+        ) -> torch.Tensor:
+            captured["ext"] = ext_geo.clone()
+            captured["wri"] = wri_geo.clone()
+            return orig_sample(
+                ext_geo,
+                wri_geo,
+                state,
+                state_mask,
+                ext_rgb=ext_rgb,
+                wri_rgb=wri_rgb,
+                **kwargs,
+            )
+
+        monkeypatch.setattr(policy.model, "sample_actions", _spy)
+        obs_valid = _make_raw_obs(2)
+        obs_valid["camera_info"] = cam_info
+        out = policy.predict_batch([obs_valid], ["c_rf"], [0], eval_seed=7)
+        assert out.shape == (1, 8, 10) and out.dtype == np.float32
+        assert np.isfinite(out).all()
+        assert captured["ext"].shape == (1, 9, 24, 24)
+
+        # _FakeRawMoGe2 emits constant normal [0, 0.6, 0.8] -> rotated by R_cam2base = [0.8, 0.0, -0.6].
+        expected_n = torch.tensor([0.8, 0.0, -0.6], dtype=torch.float32)
+        assert torch.allclose(captured["ext"][0, 0:3, 12, 12], expected_n, atol=1e-4)
+        # Unit rays in robot base frame; mean around principal point aligns with +X_base.
+        rays = captured["ext"][0, 6:9]
+        assert torch.allclose(rays.norm(dim=0), torch.ones(24, 24), atol=1e-5)
+        center_ray = rays[:, 11:13, 11:13].mean(dim=(1, 2))
+        assert float(center_ray[0]) > 0.99
+
+        # FLATTEN_3D zeros both 0:5 and 6:9 while keeping target_mask at channel 5.
+        monkeypatch.setenv("RLINF_GEODIT_DIAG_FLATTEN_3D", "1")
+        p_flat = GeoDitVlaSimPolicy(
+            ckpt_rf, device="cpu", exec_chunk=8, num_steps=2, precision="fp32"
+        )
+        orig_flat = p_flat.model.sample_actions
+        monkeypatch.setattr(
+            p_flat.model,
+            "sample_actions",
+            lambda ext_geo, wri_geo, state, state_mask=None, **kw: (
+                captured.update({"ext_flat": ext_geo.clone()}),
+                orig_flat(ext_geo, wri_geo, state, state_mask, **kw),
+            )[1],
+        )
+        p_flat.predict_batch([obs_valid], ["c_rf_flat"], [0], eval_seed=7)
+        assert torch.all(captured["ext_flat"][:, 0:5] == 0.0)
+        assert float(captured["ext_flat"][:, 5:6].abs().max()) > 0.5
+        assert torch.all(captured["ext_flat"][:, 6:9] == 0.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_policy_bridge_preserves_camera_info() -> None:
+    """Verify binary policy bridge round-trips optional ``camera_info`` losslessly."""
+    from evaluations.vla_sim.policy_bridge import (
+        decode_predict_request,
+        encode_predict_request,
+    )
+
+    cam_info = {
+        "base_0_rgb": {
+            "cam2base_cv": np.eye(4).tolist(),
+            "intrinsics": [480.0, 480.0, 320.0, 180.0],
+            "image_size": [640, 360],
+        }
+    }
+    obs_with = _make_raw_obs(0)
+    obs_with["camera_info"] = cam_info
+    obs_without = _make_raw_obs(1)
+
+    payload = encode_predict_request(
+        [obs_with, obs_without], ["c0", "c1"], [0, 1], eval_seed=42
+    )
+    dec_obs, dec_ids, dec_gens, dec_seed = decode_predict_request(payload)
+    assert dec_ids == ["c0", "c1"]
+    assert dec_gens == [0, 1]
+    assert dec_seed == 42
+    assert dec_obs[0]["camera_info"] == cam_info
+    assert "camera_info" not in dec_obs[1]

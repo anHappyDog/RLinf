@@ -267,6 +267,41 @@ def _assert_libero_runtime_contract(env) -> dict[str, Any]:
     }
 
 
+def _get_libero_camera_info(
+    env: Any, width: int, height: int
+) -> dict[str, dict[str, Any]]:
+    """Extract robot-base OpenCV extrinsics and intrinsics for LIBERO ``agentview``."""
+    sim = env.env.sim
+    base_bid = sim.model.body_name2id("robot0_base")
+    base_pos = sim.data.body_xpos[base_bid].astype(np.float64)
+    base_rot = sim.data.body_xmat[base_bid].reshape(3, 3).astype(np.float64)
+
+    cam_id = sim.model.camera_name2id("agentview")
+    cam_pos_w = sim.data.cam_xpos[cam_id].astype(np.float64)
+    cam_rot_mj = sim.data.cam_xmat[cam_id].reshape(3, 3).astype(np.float64)
+    cam_rot_cv = cam_rot_mj @ np.diag([1.0, -1.0, -1.0])
+
+    world_to_base = np.eye(4, dtype=np.float64)
+    world_to_base[:3, :3] = base_rot.T
+    world_to_base[:3, 3] = -base_rot.T @ base_pos
+
+    cam2world_cv = np.eye(4, dtype=np.float64)
+    cam2world_cv[:3, :3] = cam_rot_cv
+    cam2world_cv[:3, 3] = cam_pos_w
+    cam2base_cv = world_to_base @ cam2world_cv
+
+    w, h = int(width), int(height)
+    fovy_deg = float(sim.model.cam_fovy[cam_id])
+    fy = 0.5 * h / float(np.tan(np.deg2rad(fovy_deg) * 0.5))
+    return {
+        "base_0_rgb": {
+            "cam2base_cv": cam2base_cv.tolist(),
+            "intrinsics": [float(fy), float(fy), 0.5 * w, 0.5 * h],
+            "image_size": [w, h],
+        }
+    }
+
+
 def _get_libero_body_pos(env, obj_name: str) -> np.ndarray:
     sim = env.env.sim
     bid = sim.model.body_name2id(f"{obj_name}_main")
@@ -720,6 +755,9 @@ def run_libero_episode(
                 )
             else:
                 assert policy is not None
+                camera_info = _get_libero_camera_info(
+                    env, int(ext_rgb.shape[1]), int(ext_rgb.shape[0])
+                )
                 p_obs = make_policy_obs(
                     ext_rgb,
                     wri_rgb_true,
@@ -728,6 +766,7 @@ def run_libero_episode(
                     gripper_width_m=gw_cur,
                     state_mode=state_mode,
                     rotate_wrist_180=rotate_wrist,
+                    camera_info=camera_info,
                 )
                 raw_chunk = policy.predict_batch(
                     [p_obs], [case["case_id"]], [gen_idx], eval_seed=eval_seed

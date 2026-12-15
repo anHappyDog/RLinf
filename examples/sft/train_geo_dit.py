@@ -49,11 +49,19 @@ from rlinf.models.embodiment.geo_dit import (  # noqa: E402
     build_ext_target_channels,
     compute_lighting_invariant_edge,
     dequantize_geo_i8,
+    transform_ext_geo_to_robot_frame,
 )
 from rlinf.utils.logging import get_logger  # noqa: E402
 
 LOGGER = get_logger()
 _DEFAULT_VIEW_CHANNELS = {"primary": 4, "aux": 4, "wrist": 4}
+_CAMERA_META_KEYS = (
+    "primary_cam2base_cv",
+    "aux_cam2base_cv",
+    "primary_intrinsics",
+    "aux_intrinsics",
+    "calib_size",
+)
 _STRIP_PREFIXES = ("_orig_mod.", "module.")
 _DEFAULT_DINOV2_PATH = "/mnt/public/daibo/models/dinov2-base"
 _LUMA_W = np.array([0.2989, 0.5870, 0.1140], dtype=np.float32).reshape(3, 1, 1)
@@ -200,6 +208,7 @@ class GeoCacheDataset(Dataset):
         dataset_dir: str | Path,
         *,
         use_rgb: bool = True,
+        use_robot_frame: bool = False,
         use_wrist_edge: bool = False,
         aux_view_prob: float = 0.5,
         state_qpos_dropout_prob: float = 0.35,
@@ -213,6 +222,7 @@ class GeoCacheDataset(Dataset):
         self.cache_dir = Path(cache_dir).expanduser().resolve()
         self.dataset_dir = Path(dataset_dir).expanduser().resolve()
         self.use_rgb = bool(use_rgb)
+        self.use_robot_frame = bool(use_robot_frame)
         self.use_wrist_edge = bool(use_wrist_edge)
         self.aux_view_prob = float(aux_view_prob)
         self.state_qpos_dropout_prob = float(state_qpos_dropout_prob)
@@ -262,6 +272,14 @@ class GeoCacheDataset(Dataset):
                 row = json.loads(line)
                 train_rows[row["catalog_id"]] = row
 
+        camera_rows: dict[str, dict[str, Any]] = {}
+        cameras_path = self.cache_dir / "episode_cameras.jsonl"
+        if self.use_robot_frame and cameras_path.is_file():
+            for line in cameras_path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    cam_row = json.loads(line)
+                    camera_rows[cam_row["catalog_id"]] = cam_row
+
         self.episodes: list[dict[str, Any]] = []
         ends: list[int] = []
         total = 0
@@ -278,24 +296,60 @@ class GeoCacheDataset(Dataset):
                 continue
             anchors = row.get("anchor_indices") or list(range(int(ep["frames"])))
             total += len(anchors)
-            self.episodes.append(
-                {
-                    "shard_id": int(ep["shard_id"]),
-                    "shard_frame_offset": int(ep["shard_frame_offset"]),
-                    "frames": int(ep["frames"]),
-                    "bbox_primary_xyxy": ep.get("bbox_primary_xyxy"),
-                    "bbox_aux_xyxy": ep.get("bbox_aux_xyxy"),
-                    "valid_bbox": bool(ep.get("valid_bbox", True)),
-                    "valid_bbox_primary": bool(
-                        ep.get("valid_bbox_primary", ep.get("valid_bbox", True))
-                    ),
-                    "valid_bbox_aux": bool(
-                        ep.get("valid_bbox_aux", ep.get("valid_bbox", True))
-                    ),
-                    "row": row,
-                    "anchors": anchors,
-                }
-            )
+            ep_entry: dict[str, Any] = {
+                "shard_id": int(ep["shard_id"]),
+                "shard_frame_offset": int(ep["shard_frame_offset"]),
+                "frames": int(ep["frames"]),
+                "bbox_primary_xyxy": ep.get("bbox_primary_xyxy"),
+                "bbox_aux_xyxy": ep.get("bbox_aux_xyxy"),
+                "valid_bbox": bool(ep.get("valid_bbox", True)),
+                "valid_bbox_primary": bool(
+                    ep.get("valid_bbox_primary", ep.get("valid_bbox", True))
+                ),
+                "valid_bbox_aux": bool(
+                    ep.get("valid_bbox_aux", ep.get("valid_bbox", True))
+                ),
+                "row": row,
+                "anchors": anchors,
+            }
+            if self.use_robot_frame:
+                cid = ep["catalog_id"]
+                cam_src = camera_rows.get(cid)
+                if cam_src is None:
+                    has_inline = all(ep.get(k) is not None for k in _CAMERA_META_KEYS)
+                    if has_inline:
+                        cam_src = ep
+                    elif not cameras_path.is_file():
+                        raise FileNotFoundError(
+                            f"use_robot_frame=True requires {cameras_path} or inline "
+                            f"camera fields in episode_index.jsonl (missing for {cid!r})"
+                        )
+                    else:
+                        raise KeyError(
+                            f"Missing camera metadata for catalog_id={cid!r} in {cameras_path}"
+                        )
+                missing = [k for k in _CAMERA_META_KEYS if cam_src.get(k) is None]
+                if missing:
+                    raise KeyError(
+                        f"Incomplete camera metadata for catalog_id={cid!r}: missing {missing}"
+                    )
+                ep_entry["primary_cam2base_cv"] = np.asarray(
+                    cam_src["primary_cam2base_cv"], dtype=np.float32
+                )
+                ep_entry["aux_cam2base_cv"] = np.asarray(
+                    cam_src["aux_cam2base_cv"], dtype=np.float32
+                )
+                ep_entry["primary_intrinsics"] = tuple(
+                    float(v) for v in cam_src["primary_intrinsics"]
+                )
+                ep_entry["aux_intrinsics"] = tuple(
+                    float(v) for v in cam_src["aux_intrinsics"]
+                )
+                ep_entry["calib_size"] = (
+                    int(cam_src["calib_size"][0]),
+                    int(cam_src["calib_size"][1]),
+                )
+            self.episodes.append(ep_entry)
             ends.append(total)
         if not self.episodes:
             raise RuntimeError(
@@ -423,13 +477,27 @@ class GeoCacheDataset(Dataset):
         ext_raw = dequantize_geo_i8(
             np.array(self._get_geo_memmap(shard_id, ext_view)[shard_pos], copy=True)
         )
-        ext_geo = build_ext_target_channels(
-            ext_raw[:3],
-            ext_raw[3:4],
-            bbox,
-            augment=self.bbox_augment,
-            rng=rng,
-        )
+        if self.use_robot_frame:
+            cam_mat = ep["aux_cam2base_cv"] if use_aux else ep["primary_cam2base_cv"]
+            cam_intr = ep["aux_intrinsics"] if use_aux else ep["primary_intrinsics"]
+            ext_geo = transform_ext_geo_to_robot_frame(
+                ext_raw[:3],
+                ext_raw[3:4],
+                bbox,
+                cam2base_cv=cam_mat,
+                intrinsics=cam_intr,
+                calib_size=ep["calib_size"],
+                augment=self.bbox_augment,
+                rng=rng,
+            )
+        else:
+            ext_geo = build_ext_target_channels(
+                ext_raw[:3],
+                ext_raw[3:4],
+                bbox,
+                augment=self.bbox_augment,
+                rng=rng,
+            )
 
         wri_raw = dequantize_geo_i8(
             np.array(self._get_geo_memmap(shard_id, "wrist")[shard_pos], copy=True)
@@ -528,6 +596,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--rgb-drop-prob", type=float, default=0.30)
     ap.add_argument("--rgb-gray-prob", type=float, default=0.50)
     ap.add_argument("--no-rgb-aug", action="store_true")
+    ap.add_argument("--use-robot-frame", action="store_true")
     ap.add_argument("--use-wrist-edge", action="store_true")
     ap.add_argument("--aux-view-prob", type=float, default=0.5)
     ap.add_argument("--state-qpos-dropout-prob", type=float, default=0.35)
@@ -589,6 +658,7 @@ def main(argv: list[str] | None = None) -> None:
         args.cache_dir,
         args.dataset_dir,
         use_rgb=args.use_rgb,
+        use_robot_frame=args.use_robot_frame,
         use_wrist_edge=args.use_wrist_edge,
         aux_view_prob=args.aux_view_prob,
         state_qpos_dropout_prob=args.state_qpos_dropout_prob,
@@ -608,7 +678,9 @@ def main(argv: list[str] | None = None) -> None:
         dec_layers=args.dec_layers,
         heads=args.heads,
         mlp_ratio=args.mlp_ratio,
+        ext_channels=9 if args.use_robot_frame else 6,
         wri_channels=5 if args.use_wrist_edge else 4,
+        use_robot_frame=args.use_robot_frame,
         use_wrist_edge=args.use_wrist_edge,
         use_rgb=args.use_rgb,
         dinov2_model_path=args.dinov2_model_path if args.use_rgb else None,

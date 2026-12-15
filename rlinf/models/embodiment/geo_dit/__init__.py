@@ -18,8 +18,10 @@ from .geometry import (
     build_ext_target_channels,
     compute_lighting_invariant_edge,
     compute_rel_depth_and_normal,
+    compute_robot_frame_rays,
     dequantize_geo_i8,
     quantize_geo_i8,
+    transform_ext_geo_to_robot_frame,
 )
 from .model import GeoDitConfig, GeoDitPolicy
 
@@ -29,6 +31,8 @@ __all__ = [
     "build_ext_target_channels",
     "compute_lighting_invariant_edge",
     "compute_rel_depth_and_normal",
+    "compute_robot_frame_rays",
     "dequantize_geo_i8",
     "quantize_geo_i8",
+    "transform_ext_geo_to_robot_frame",
 ]

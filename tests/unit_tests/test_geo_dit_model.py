@@ -40,8 +40,10 @@ from rlinf.models.embodiment.geo_dit import (
     build_ext_target_channels,
     compute_lighting_invariant_edge,
     compute_rel_depth_and_normal,
+    compute_robot_frame_rays,
     dequantize_geo_i8,
     quantize_geo_i8,
+    transform_ext_geo_to_robot_frame,
 )
 
 _TINY_DINOV2_CONFIG = {
@@ -58,6 +60,7 @@ _TINY_DINOV2_CONFIG = {
 def _small_config(
     *,
     use_rgb: bool = True,
+    use_robot_frame: bool = False,
     use_wrist_edge: bool = False,
     freeze_dinov2: bool = False,
     rgb_drop_prob: float = 0.30,
@@ -71,6 +74,7 @@ def _small_config(
         dec_layers=2,
         heads=4,
         mlp_ratio=4.0,
+        use_robot_frame=use_robot_frame,
         use_wrist_edge=use_wrist_edge,
         use_rgb=use_rgb,
         dinov2_model_path=None,
@@ -693,3 +697,363 @@ def test_geo_cache_dataset_v2_rgb_and_photometric_aug(tmp_path: Path):
     assert cosine_warmup_lr(250, 3e-4, 1e-5, 500, 1000) == pytest.approx(1.5e-4)
     assert cosine_warmup_lr(500, 3e-4, 1e-5, 500, 1000) == pytest.approx(3e-4)
     assert cosine_warmup_lr(1000, 3e-4, 1e-5, 500, 1000) == pytest.approx(1e-5)
+
+
+def _look_at_cam2base_cv(
+    cam_pos: np.ndarray, target: np.ndarray, *, roll_deg: float = 0.0
+) -> np.ndarray:
+    """Build OpenCV cam2base 4x4 (+X right, +Y down, +Z forward) in Robot Base Frame."""
+    z_axis = target - cam_pos
+    z_axis = z_axis / np.linalg.norm(z_axis)
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    x_axis = np.cross(z_axis, world_up)
+    x_axis = x_axis / np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)
+    if roll_deg != 0.0:
+        rad = np.deg2rad(roll_deg)
+        c, s = float(np.cos(rad)), float(np.sin(rad))
+        x_rot = c * x_axis + s * y_axis
+        y_rot = -s * x_axis + c * y_axis
+        x_axis, y_axis = x_rot, y_rot
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, 0] = x_axis
+    mat[:3, 1] = y_axis
+    mat[:3, 2] = z_axis
+    mat[:3, 3] = cam_pos
+    return mat
+
+
+def test_robot_frame_canonical_normals_and_viewing_rays():
+    target = np.array([0.45, 0.0, 0.0], dtype=np.float64)
+    cam_a = _look_at_cam2base_cv(np.array([1.15, 0.0, 0.65]), target)
+    # Camera B rotated 90 deg in azimuth around target with distinct height and roll.
+    cam_b = _look_at_cam2base_cv(np.array([0.45, 0.70, 0.45]), target, roll_deg=20.0)
+    assert not np.allclose(cam_a[:3, :3], cam_b[:3, :3])
+
+    calib_size = (1280, 720)
+    intrinsics = (900.0, 900.0, 640.0, 360.0)
+    h, w = 108, 192
+    n_table_base = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    n_cam_a_vec = (cam_a[:3, :3].T @ n_table_base).astype(np.float32)
+    n_cam_b_vec = (cam_b[:3, :3].T @ n_table_base).astype(np.float32)
+    assert not np.allclose(n_cam_a_vec, n_cam_b_vec)
+
+    normal_a = torch.from_numpy(n_cam_a_vec).view(3, 1, 1).expand(3, h, w).clone()
+    normal_b = torch.from_numpy(n_cam_b_vec).view(3, 1, 1).expand(3, h, w).clone()
+    normal_a[:, :4, :4] = 0.0
+    normal_b[:, :4, :4] = 0.0
+    rel_depth = torch.linspace(-1.0, 1.0, h).view(1, h, 1).expand(1, h, w).clone()
+    bbox = [0.25, 0.25, 0.55, 0.65]
+
+    out_a = transform_ext_geo_to_robot_frame(
+        normal_a,
+        rel_depth,
+        bbox,
+        cam2base_cv=cam_a,
+        intrinsics=intrinsics,
+        calib_size=calib_size,
+        augment=False,
+    )
+    out_b = transform_ext_geo_to_robot_frame(
+        normal_b,
+        rel_depth,
+        bbox,
+        cam2base_cv=cam_b,
+        intrinsics=intrinsics,
+        calib_size=calib_size,
+        augment=False,
+    )
+    assert out_a.shape == (9, h, w) and out_b.shape == (9, h, w)
+    expected_up = torch.tensor([0.0, 0.0, 1.0]).view(3, 1, 1)
+    assert torch.allclose(
+        out_a[:3, 4:, 4:], expected_up.expand(3, h - 4, w - 4), atol=1e-5
+    )
+    assert torch.allclose(
+        out_b[:3, 4:, 4:], expected_up.expand(3, h - 4, w - 4), atol=1e-5
+    )
+    assert torch.equal(out_a[:3, :4, :4], torch.zeros(3, 4, 4))
+    assert torch.equal(out_b[:3, :4, :4], torch.zeros(3, 4, 4))
+    assert torch.allclose(out_a[6:9].norm(dim=0), torch.ones(h, w), atol=1e-5)
+    assert torch.allclose(out_b[6:9].norm(dim=0), torch.ones(h, w), atol=1e-5)
+
+    # Verify viewing ray at projected pixel of a 3D point P_base matches (P_base - cam_pos)/||...||.
+    p_base = np.array([0.52, -0.12, 0.08], dtype=np.float64)
+    for cam in (cam_a, cam_b):
+        # High-res check (calib_size == out_hw -> sub-pixel error < 1e-3).
+        rays_hi = compute_robot_frame_rays(
+            cam, intrinsics, calib_size, (calib_size[1], calib_size[0])
+        )
+        p_cam = cam[:3, :3].T @ (p_base - cam[:3, 3])
+        assert p_cam[2] > 0.0
+        u_px = intrinsics[0] * p_cam[0] / p_cam[2] + intrinsics[2]
+        v_px = intrinsics[1] * p_cam[1] / p_cam[2] + intrinsics[3]
+        col = int(np.floor(u_px))
+        row = int(np.floor(v_px))
+        expected_dir = (p_base - cam[:3, 3]) / np.linalg.norm(p_base - cam[:3, 3])
+        assert torch.allclose(
+            rays_hi[:, row, col],
+            torch.from_numpy(expected_dir.astype(np.float32)),
+            atol=1e-3,
+        )
+
+        # Downscaled out_hw=(108, 192) exact pixel-center projection check.
+        rays_lo = compute_robot_frame_rays(cam, intrinsics, calib_size, (h, w))
+        sx, sy = w / calib_size[0], h / calib_size[1]
+        fx_s, fy_s = intrinsics[0] * sx, intrinsics[1] * sy
+        cx_s, cy_s = intrinsics[2] * sx, intrinsics[3] * sy
+        row_lo, col_lo = 42, 117
+        p_cam_exact = np.array(
+            [(col_lo + 0.5 - cx_s) / fx_s, (row_lo + 0.5 - cy_s) / fy_s, 1.0],
+            dtype=np.float64,
+        )
+        p_base_exact = cam[:3, :3] @ (0.85 * p_cam_exact) + cam[:3, 3]
+        exp_lo = (p_base_exact - cam[:3, 3]) / np.linalg.norm(p_base_exact - cam[:3, 3])
+        assert torch.allclose(
+            rays_lo[:, row_lo, col_lo],
+            torch.from_numpy(exp_lo.astype(np.float32)),
+            atol=1e-5,
+        )
+
+
+def test_geo_dit_v3_robot_frame_forward_backward_and_checkpoint_round_trip(
+    tmp_path: Path,
+):
+    # Backward compatibility: default config and legacy v2 dict stay 6ch / use_robot_frame=False.
+    default_cfg = GeoDitConfig()
+    assert default_cfg.use_robot_frame is False
+    assert default_cfg.ext_channels == 6
+    legacy_dict = default_cfg.to_dict()
+    legacy_dict.pop("use_robot_frame")
+    legacy_cfg = GeoDitConfig.from_dict(legacy_dict)
+    assert legacy_cfg.use_robot_frame is False
+    assert legacy_cfg.ext_channels == 6
+
+    torch.manual_seed(11)
+    cfg = _small_config(use_rgb=False, use_robot_frame=True, use_wrist_edge=True)
+    assert cfg.use_robot_frame is True
+    assert cfg.ext_channels == 9
+    assert cfg.wri_channels == 5
+
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    assert model.dinov2 is None
+    assert model.ext_patch_embed.in_channels == 9
+    assert model.wri_patch_embed.in_channels == 5
+
+    b, h, w = 2, 36, 48
+    ext_geo = torch.randn(b, 9, h, w)
+    wri_geo = torch.randn(b, 5, h, w)
+    state = torch.randn(b, 8)
+    state_mask = torch.ones(b, 8, dtype=torch.bool)
+    actions = torch.randn(b, 8, 10)
+    action_mask = torch.ones(b, 8, 10, dtype=torch.bool)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        loss, metrics = model(ext_geo, wri_geo, state, state_mask, actions, action_mask)
+        assert torch.isfinite(loss)
+        assert all(torch.isfinite(v) for v in metrics.values())
+        loss.backward()
+        opt.step()
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        assert param.grad is not None, f"Missing gradient on {name}"
+        assert torch.isfinite(param.grad).all(), f"Non-finite gradient on {name}"
+        assert param.grad.abs().sum().item() > 0.0, f"Zero gradient on {name}"
+
+    model.eval()
+    assets = {
+        "version": 1,
+        "recipe": dict(RECIPE),
+        "normalization": _sample_normalization_json(),
+        "image_keys": ["base_0_rgb", "left_wrist_0_rgb", "base_1_rgb"],
+    }
+    ckpt_dir = save_geo_dit_checkpoint(tmp_path, 1000, model, cfg, assets)
+    cfg_disk = json.loads((ckpt_dir / "actor/config.json").read_text(encoding="utf-8"))
+    assert cfg_disk["use_robot_frame"] is True
+    assert cfg_disk["ext_channels"] == 9
+    assert cfg_disk["use_wrist_edge"] is True
+    assert cfg_disk["wri_channels"] == 5
+
+    reloaded = GeoDitPolicy.from_checkpoint(ckpt_dir, device="cpu").eval()
+    assert reloaded.config.use_robot_frame is True
+    assert reloaded.config.ext_channels == 9
+    noise = torch.randn(b, 8, 10)
+    out_orig = model.sample_actions(
+        ext_geo, wri_geo, state, state_mask, num_steps=5, noise=noise
+    )
+    out_reload = reloaded.sample_actions(
+        ext_geo, wri_geo, state, state_mask, num_steps=5, noise=noise
+    )
+    assert torch.equal(out_orig, out_reload)
+
+
+def test_geo_cache_dataset_v3_robot_frame_and_missing_cameras(tmp_path: Path):
+    dataset_dir = tmp_path / "dataset"
+    cache_dir = tmp_path / "cache"
+    dataset_dir.mkdir()
+    cache_dir.mkdir()
+
+    frames = 6
+    h, w = 24, 36
+    parquet_path = dataset_dir / "ep0.parquet"
+    action_rows = [[0.01 * i] * 7 + [float(i >= 3)] for i in range(frames)]
+    state_rows = [
+        [0.01 * i] * 7 + [0.08 * (1.0 - float(i >= 3))] for i in range(frames)
+    ]
+    mask_rows = [[True] * 8 for _ in range(frames)]
+    table = pa.table(
+        {
+            "action": pa.array(action_rows, type=pa.list_(pa.float32(), 8)),
+            "observation.state": pa.array(state_rows, type=pa.list_(pa.float32(), 8)),
+            "observation.state_mask": pa.array(mask_rows, type=pa.list_(pa.bool_(), 8)),
+        }
+    )
+    pq.write_table(table, parquet_path)
+
+    (dataset_dir / "normalization.json").write_text(
+        json.dumps(_sample_normalization_json()), encoding="utf-8"
+    )
+    train_row = {
+        "catalog_id": "d18:ep_0000",
+        "schema_id": "molmobot",
+        "data_file": str(parquet_path),
+        "row_offset": 0,
+        "frames": frames,
+        "core_range": [0, frames],
+        "anchor_indices": list(range(frames)),
+        "fps": 15.0,
+    }
+    (dataset_dir / "train.jsonl").write_text(
+        json.dumps(train_row) + "\n", encoding="utf-8"
+    )
+
+    target = np.array([0.45, 0.0, 0.0], dtype=np.float64)
+    cam_p = _look_at_cam2base_cv(np.array([1.15, 0.0, 0.65]), target)
+    cam_a = _look_at_cam2base_cv(np.array([0.45, 0.70, 0.65]), target)
+    intr_p = [900.0, 900.0, 640.0, 360.0]
+    intr_a = [850.0, 850.0, 640.0, 360.0]
+    calib_size = [1280, 720]
+    up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    for view, cam_mat in (("primary", cam_p), ("aux", cam_a), ("wrist", np.eye(4))):
+        n_cam = (cam_mat[:3, :3].T @ up).astype(np.float32)
+        geo_f = torch.zeros(frames, 4, h, w, dtype=torch.float32)
+        geo_f[:, :3] = torch.from_numpy(n_cam).view(1, 3, 1, 1)
+        geo_i8 = quantize_geo_i8(geo_f).numpy()
+        (cache_dir / f"shard_000_{view}.i8").write_bytes(geo_i8.tobytes())
+        rgb = np.full((frames, 3, h, w), 120, dtype=np.uint8)
+        (cache_dir / f"shard_000_{view}_rgb.u8").write_bytes(rgb.tobytes())
+
+    ep_idx = {
+        "shard_id": 0,
+        "ep_idx": 0,
+        "catalog_id": "d18:ep_0000",
+        "episode_id": "ep_0000",
+        "data_file": str(parquet_path),
+        "frames": frames,
+        "shard_frame_offset": 0,
+        "bbox_primary_xyxy": [0.2, 0.2, 0.6, 0.6],
+        "bbox_aux_xyxy": [0.3, 0.3, 0.7, 0.7],
+        "valid_bbox": True,
+    }
+    (cache_dir / "episode_index.jsonl").write_text(
+        json.dumps(ep_idx) + "\n", encoding="utf-8"
+    )
+    manifest = {
+        "version": 2,
+        "geo_hw": [h, w],
+        "channels": {
+            "primary": ["nx", "ny", "nz", "rel_depth"],
+            "aux": ["nx", "ny", "nz", "rel_depth"],
+            "wrist": ["nx", "ny", "nz", "rel_depth"],
+        },
+        "shards": [{"shard_id": 0, "total_frames": frames}],
+        "complete": True,
+    }
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Missing episode_cameras.jsonl and no inline camera fields -> FileNotFoundError.
+    with pytest.raises(FileNotFoundError, match="episode_cameras.jsonl"):
+        GeoCacheDataset(cache_dir, dataset_dir, use_rgb=False, use_robot_frame=True)
+
+    # episode_cameras.jsonl present but missing this catalog_id -> KeyError.
+    cam_file = cache_dir / "episode_cameras.jsonl"
+    cam_file.write_text(
+        json.dumps(
+            {
+                "ep_idx": 99,
+                "catalog_id": "d18:ep_other",
+                "primary_cam2base_cv": cam_p.tolist(),
+                "aux_cam2base_cv": cam_a.tolist(),
+                "primary_intrinsics": intr_p,
+                "aux_intrinsics": intr_a,
+                "calib_size": calib_size,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(KeyError, match="d18:ep_0000"):
+        GeoCacheDataset(cache_dir, dataset_dir, use_rgb=False, use_robot_frame=True)
+
+    # Valid episode_cameras.jsonl -> 9ch ext_geo with canonical [0, 0, +1] normals & unit rays.
+    cam_row = {
+        "ep_idx": 0,
+        "catalog_id": "d18:ep_0000",
+        "primary_cam2base_cv": cam_p.tolist(),
+        "aux_cam2base_cv": cam_a.tolist(),
+        "primary_intrinsics": intr_p,
+        "aux_intrinsics": intr_a,
+        "calib_size": calib_size,
+    }
+    cam_file.write_text(json.dumps(cam_row) + "\n", encoding="utf-8")
+
+    ds_primary = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=False,
+        use_robot_frame=True,
+        aux_view_prob=0.0,
+        bbox_augment=False,
+    )
+    sample_p = ds_primary[1]
+    assert sample_p["ext_geo"].shape == (9, h, w)
+    expected_up = torch.tensor([0.0, 0.0, 1.0]).view(3, 1, 1).expand(3, h, w)
+    assert torch.allclose(sample_p["ext_geo"][:3], expected_up, atol=0.02)
+    exp_rays_p = compute_robot_frame_rays(cam_p, intr_p, tuple(calib_size), (h, w))
+    assert torch.allclose(sample_p["ext_geo"][6:9], exp_rays_p, atol=1e-5)
+
+    ds_aux = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=False,
+        use_robot_frame=True,
+        aux_view_prob=1.0,
+        bbox_augment=False,
+    )
+    sample_a = ds_aux[1]
+    assert sample_a["ext_geo"].shape == (9, h, w)
+    assert torch.allclose(sample_a["ext_geo"][:3], expected_up, atol=0.02)
+    exp_rays_a = compute_robot_frame_rays(cam_a, intr_a, tuple(calib_size), (h, w))
+    assert torch.allclose(sample_a["ext_geo"][6:9], exp_rays_a, atol=1e-5)
+    assert not torch.allclose(sample_p["ext_geo"][6:9], sample_a["ext_geo"][6:9])
+
+    # Fallback to inline camera fields in episode_index.jsonl when episode_cameras.jsonl is absent.
+    cam_file.unlink()
+    ep_idx_inline = {**ep_idx, **{k: cam_row[k] for k in cam_row if k not in ep_idx}}
+    (cache_dir / "episode_index.jsonl").write_text(
+        json.dumps(ep_idx_inline) + "\n", encoding="utf-8"
+    )
+    ds_inline = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=False,
+        use_robot_frame=True,
+        aux_view_prob=0.0,
+        bbox_augment=False,
+    )
+    assert torch.equal(ds_inline[1]["ext_geo"], sample_p["ext_geo"])

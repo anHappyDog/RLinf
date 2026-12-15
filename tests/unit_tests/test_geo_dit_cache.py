@@ -35,6 +35,7 @@ from extract_d18_moge2_cache import (  # noqa: E402
     ShardWriter,
     _flush_completed_episodes,
     _pop_frames,
+    compute_episode_cameras,
     decode_normal_i8,
     decode_rel_depth_i8,
     encode_normal_i8,
@@ -43,6 +44,7 @@ from extract_d18_moge2_cache import (  # noqa: E402
     finalize_cache,
     open_shard_memmap,
     pad_batch_for_static_shape,
+    parse_args,
     project_obb_xyxy_norm,
     resolve_shard_ids,
     shard_filename,
@@ -323,3 +325,89 @@ def test_shard_writer_cleans_tmp_on_error_and_shard_id_resolution(tmp_path: Path
     assert resolve_shard_ids(6, None, 1, 3) == [1, 4]
     with pytest.raises(ValueError):
         resolve_shard_ids(4, "4", None, None)
+
+
+def test_compute_episode_cameras_writes_only_cameras_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import extract_d18_moge2_cache as cache_mod
+
+    args = parse_args(
+        [
+            "--mode",
+            "cameras",
+            "--dataset-dir",
+            str(tmp_path / "ds"),
+            "--out-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert args.mode == "cameras"
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    sentinels = {
+        "episode_meta.jsonl": '{"ep_idx":0}\n',
+        "episode_index.jsonl": '{"shard_id":0,"ep_idx":0}\n',
+        "manifest.json": '{"complete":true}\n',
+        "shard_000_primary.i8": "binary-placeholder",
+    }
+    for name, content in sentinels.items():
+        (out_dir / name).write_text(content, encoding="utf-8")
+
+    fake_metas = [
+        {
+            "ep_idx": 0,
+            "catalog_id": "d18:ep_0000",
+            "frames": 10,
+            "bbox_primary_xyxy": [0.1, 0.2, 0.3, 0.4],
+            "primary_cam2base_cv": np.eye(4).tolist(),
+            "aux_cam2base_cv": np.eye(4).tolist(),
+            "primary_intrinsics": [900.0, 900.0, 640.0, 360.0],
+            "aux_intrinsics": [880.0, 880.0, 640.0, 360.0],
+            "calib_size": [1280, 720],
+        },
+        {
+            "ep_idx": 1,
+            "catalog_id": "d18:ep_0001",
+            "frames": 12,
+            "bbox_primary_xyxy": [0.2, 0.2, 0.4, 0.5],
+            "primary_cam2base_cv": np.eye(4).tolist(),
+            "aux_cam2base_cv": np.eye(4).tolist(),
+            "primary_intrinsics": [910.0, 910.0, 640.0, 360.0],
+            "aux_intrinsics": [870.0, 870.0, 640.0, 360.0],
+            "calib_size": [1280, 720],
+        },
+    ]
+    monkeypatch.setattr(
+        cache_mod, "_replay_dataset_episodes", lambda *a, **kw: fake_metas
+    )
+
+    summary = compute_episode_cameras(
+        tmp_path / "ds", out_dir, datagen_root=tmp_path, workers=2
+    )
+    assert summary["total_episodes"] == 2
+    cam_path = out_dir / "episode_cameras.jsonl"
+    assert cam_path.is_file()
+    rows = [
+        json.loads(ln)
+        for ln in cam_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(rows) == 2
+    expected_keys = {
+        "ep_idx",
+        "catalog_id",
+        "primary_cam2base_cv",
+        "aux_cam2base_cv",
+        "primary_intrinsics",
+        "aux_intrinsics",
+        "calib_size",
+    }
+    for row in rows:
+        assert set(row.keys()) == expected_keys
+
+    # Existing cache files must remain completely untouched.
+    for name, content in sentinels.items():
+        assert (out_dir / name).read_text(encoding="utf-8") == content
+    assert not list(out_dir.glob("*.tmp*"))

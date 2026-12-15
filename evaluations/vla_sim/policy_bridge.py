@@ -59,22 +59,23 @@ def encode_predict_request(
             }
             chunks.append(raw)
 
-        obs_headers.append(
-            {
-                "prompt": str(obs["prompt"]),
-                "state": {
-                    "shape": list(state.shape),
-                    "dtype": str(state.dtype),
-                    "nbytes": len(state_bytes),
-                },
-                "state_mask": {
-                    "shape": list(state_mask.shape),
-                    "dtype": str(state_mask.dtype),
-                    "nbytes": len(mask_bytes),
-                },
-                "raw_images": images_meta,
-            }
-        )
+        obs_header: dict[str, Any] = {
+            "prompt": str(obs["prompt"]),
+            "state": {
+                "shape": list(state.shape),
+                "dtype": str(state.dtype),
+                "nbytes": len(state_bytes),
+            },
+            "state_mask": {
+                "shape": list(state_mask.shape),
+                "dtype": str(state_mask.dtype),
+                "nbytes": len(mask_bytes),
+            },
+            "raw_images": images_meta,
+        }
+        if "camera_info" in obs and obs["camera_info"] is not None:
+            obs_header["camera_info"] = obs["camera_info"]
+        obs_headers.append(obs_header)
 
     header = {
         "case_ids": [str(c) for c in case_ids],
@@ -135,14 +136,15 @@ def decode_predict_request(
             offset += i_meta["nbytes"]
             raw_images[slot] = img
 
-        raw_obs_list.append(
-            {
-                "prompt": item["prompt"],
-                "state": state,
-                "state_mask": state_mask,
-                "raw_images": raw_images,
-            }
-        )
+        decoded_obs: dict[str, Any] = {
+            "prompt": item["prompt"],
+            "state": state,
+            "state_mask": state_mask,
+            "raw_images": raw_images,
+        }
+        if "camera_info" in item and item["camera_info"] is not None:
+            decoded_obs["camera_info"] = item["camera_info"]
+        raw_obs_list.append(decoded_obs)
 
     return (
         raw_obs_list,

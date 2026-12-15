@@ -261,10 +261,10 @@ def apply_geo_diagnostics(
     flatten_3d: bool = False,
     zero_mask: bool = False,
 ) -> tuple[Any, Any]:
-    """Apply causal ablations to ``ext_geo`` (6ch) and ``wri_geo`` (4 or 5ch).
+    """Apply causal ablations to ``ext_geo`` (6 or 9ch) and ``wri_geo`` (4 or 5ch).
 
-    Channel layout: ``ext_geo=[normal(0:3), rel_depth(3), depth_diff(4), target_mask(5)]``,
-    ``wri_geo=[normal(0:3), rel_depth(3), optional edge(4)]``.
+    Channel layout: ``ext_geo=[normal(0:3), rel_depth(3), depth_diff(4), target_mask(5),
+    optional ray_base(6:9)]``, ``wri_geo=[normal(0:3), rel_depth(3), optional edge(4)]``.
     """
     if not flatten_3d and not zero_mask:
         return ext_geo, wri_geo
@@ -276,6 +276,8 @@ def apply_geo_diagnostics(
     )
     if flatten_3d:
         ext_out[..., 0:5, :, :] = 0.0
+        if ext_out.shape[-3] >= 9:
+            ext_out[..., 6:9, :, :] = 0.0
         wri_out[..., 0:4, :, :] = 0.0
     if zero_mask:
         ext_out[..., 4:6, :, :] = 0.0
@@ -516,6 +518,9 @@ class GeoDitVlaSimPolicy:
             self.model_path, device=self.device
         ).eval()
         self.geo_hw = self.model.config.geo_hw
+        self.use_robot_frame = bool(
+            getattr(self.model.config, "use_robot_frame", False)
+        )
         self.use_wrist_edge = self.model.config.wri_channels == 5
         self.use_rgb = bool(self.model.config.use_rgb)
         self.rgb_hw = tuple(int(v) for v in self.model.config.rgb_hw)
@@ -556,6 +561,7 @@ class GeoDitVlaSimPolicy:
             "model_type": "GeoDitPolicy",
             "crop_mode": self.crop_mode,
             "geo_hw": list(self.geo_hw),
+            "use_robot_frame": self.use_robot_frame,
             "use_wrist_edge": self.use_wrist_edge,
             "use_rgb": self.use_rgb,
             "rgb_hw": list(self.rgb_hw),
@@ -606,6 +612,7 @@ class GeoDitVlaSimPolicy:
         from rlinf.models.embodiment.geo_dit import (
             build_ext_target_channels,
             compute_lighting_invariant_edge,
+            transform_ext_geo_to_robot_frame,
         )
 
         ext_rgbs = [
@@ -629,15 +636,41 @@ class GeoDitVlaSimPolicy:
         )
         ext_norm, ext_depth = self._encode_moge2_base(ext_rgbs)
         wri_norm, wri_depth = self._encode_moge2_base(wri_rgbs)
-        ext_geo = torch.stack(
-            [
-                build_ext_target_channels(
-                    ext_norm[i], ext_depth[i], bbox, augment=False
+        if self.use_robot_frame:
+            ext_items = []
+            for i, (obs, bbox) in enumerate(zip(raw_obs_list, bboxes, strict=True)):
+                cam_info = (obs.get("camera_info") or {}).get("base_0_rgb")
+                if not isinstance(cam_info, dict) or any(
+                    cam_info.get(k) is None
+                    for k in ("cam2base_cv", "intrinsics", "image_size")
+                ):
+                    raise ValueError(
+                        "GeoDitPolicy with use_robot_frame=True requires "
+                        "obs['camera_info']['base_0_rgb'] containing 'cam2base_cv', "
+                        f"'intrinsics', and 'image_size' (case_id={case_ids[i]!r})"
+                    )
+                ext_items.append(
+                    transform_ext_geo_to_robot_frame(
+                        ext_norm[i],
+                        ext_depth[i],
+                        bbox,
+                        cam2base_cv=cam_info["cam2base_cv"],
+                        intrinsics=cam_info["intrinsics"],
+                        calib_size=cam_info["image_size"],
+                        augment=False,
+                    )
                 )
-                for i, bbox in enumerate(bboxes)
-            ],
-            dim=0,
-        )
+            ext_geo = torch.stack(ext_items, dim=0)
+        else:
+            ext_geo = torch.stack(
+                [
+                    build_ext_target_channels(
+                        ext_norm[i], ext_depth[i], bbox, augment=False
+                    )
+                    for i, bbox in enumerate(bboxes)
+                ],
+                dim=0,
+            )
         wri_geo = torch.cat((wri_norm, wri_depth), dim=1)
         if self.use_wrist_edge:
             edges = torch.stack(

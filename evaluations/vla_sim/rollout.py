@@ -14,7 +14,11 @@ import numpy as np
 from vla_sim_datagen.backends.base import SimWorld
 from vla_sim_datagen.config import PipelineConfig
 from vla_sim_datagen.embodiments.base import ControlCommand, RobotEmbodiment
-from vla_sim_datagen.geometry import rotation_error_vec
+from vla_sim_datagen.geometry import (
+    cam2world_gl_to_cv,
+    rotation_error_vec,
+    se3_inv,
+)
 from vla_sim_datagen.scene.builder import BuiltScene
 from vla_sim_datagen.tasks.base import (
     EpisodeVerdict,
@@ -255,7 +259,11 @@ def decode_action_chunk_world(
                 f"{action_representation} requires action_dim={arm_dof + 1}, got {expected_action_dim}",
             )
         q_raw = arr[:, :arm_dof]
-        target_joints = q_raw if action_representation == "absolute" else (q_anchor[None, :] + q_raw)
+        target_joints = (
+            q_raw
+            if action_representation == "absolute"
+            else (q_anchor[None, :] + q_raw)
+        )
         closedness = np.clip(arr[:, arm_dof], 0.0, 1.0)
         return DecodedActionChunk(
             mode="joint",
@@ -351,7 +359,9 @@ def compute_ee_controller_target(
         return q_jac, False, False
 
     if controller != "ik":
-        raise ValueError(f"Unknown controller {controller!r}; expected 'ik' or 'cartesian'")
+        raise ValueError(
+            f"Unknown controller {controller!r}; expected 'ik' or 'cartesian'"
+        )
 
     q_sol, info = emb.solve_ik(
         world,
@@ -365,9 +375,13 @@ def compute_ee_controller_target(
 
     if q_sol is not None:
         q_sol_arr = np.asarray(q_sol, dtype=np.float64)
-        linf_jump = float(np.max(np.abs(q_sol_arr - q_cur))) if q_sol_arr.size > 0 else 0.0
+        linf_jump = (
+            float(np.max(np.abs(q_sol_arr - q_cur))) if q_sol_arr.size > 0 else 0.0
+        )
         if linf_jump <= IK_BRANCH_JUMP_RAD:
-            q_cmd = clip_joint_delta_linf(q_cur, q_sol_arr, max_joint_delta_rad, low, high)
+            q_cmd = clip_joint_delta_linf(
+                q_cur, q_sol_arr, max_joint_delta_rad, low, high
+            )
             return q_cmd, False, False
         # Branch jump detected (> 0.60 rad): reject and fall back to 1-step damped Jacobian.
         q_jac, _ = damped_jacobian_step(
@@ -385,13 +399,21 @@ def compute_ee_controller_target(
         return q_cur.copy(), True, True
 
     # q_sol is None: inspect best_q only when within tolerance and branch-safe.
-    pos_err_m = float(info.get("pos_err_m", float("inf"))) if isinstance(info, dict) else float("inf")
+    pos_err_m = (
+        float(info.get("pos_err_m", float("inf")))
+        if isinstance(info, dict)
+        else float("inf")
+    )
     best_q = info.get("best_q") if isinstance(info, dict) else None
     if best_q is not None:
         best_q_arr = np.asarray(best_q, dtype=np.float64)
-        best_linf = float(np.max(np.abs(best_q_arr - q_cur))) if best_q_arr.size > 0 else 0.0
+        best_linf = (
+            float(np.max(np.abs(best_q_arr - q_cur))) if best_q_arr.size > 0 else 0.0
+        )
         if pos_err_m <= IK_BEST_Q_POS_TOL_M and best_linf <= IK_BRANCH_JUMP_RAD:
-            q_cmd = clip_joint_delta_linf(q_cur, best_q_arr, max_joint_delta_rad, low, high)
+            q_cmd = clip_joint_delta_linf(
+                q_cur, best_q_arr, max_joint_delta_rad, low, high
+            )
             return q_cmd, True, False
 
     q_jac, _ = damped_jacobian_step(
@@ -408,6 +430,41 @@ def compute_ee_controller_target(
         unreachable = bool(pos_err_m > IK_BEST_Q_POS_TOL_M)
         return q_jac, True, unreachable
     return q_cur.copy(), True, True
+
+
+def _extract_camera_info(
+    world: SimWorld,
+    emb: RobotEmbodiment,
+    cam_slots: list[tuple[str, str]],
+    slot_sizes: dict[str, tuple[int, int]],
+) -> dict[str, dict[str, Any]]:
+    """Extract robot-base OpenCV extrinsics and intrinsics for external cameras."""
+    if not (
+        hasattr(world, "get_camera_world_pose")
+        and hasattr(world, "get_camera_intrinsics")
+    ):
+        return {}
+    world_to_base = se3_inv(np.asarray(emb.base_pose_matrix(), dtype=np.float64))
+    camera_info: dict[str, dict[str, Any]] = {}
+    for slot, cam_name in cam_slots:
+        if slot not in ("base_0_rgb", "base_1_rgb"):
+            continue
+        w, h = slot_sizes[slot]
+        try:
+            cam_pos_w, cam_rot_gl = world.get_camera_world_pose(cam_name)
+            fx, fy, cx, cy = world.get_camera_intrinsics(cam_name, w, h)
+        except NotImplementedError:
+            return {}
+        cam2world_gl = np.eye(4, dtype=np.float64)
+        cam2world_gl[:3, :3] = cam_rot_gl
+        cam2world_gl[:3, 3] = cam_pos_w
+        cam2base_cv = world_to_base @ cam2world_gl_to_cv(cam2world_gl)
+        camera_info[slot] = {
+            "cam2base_cv": cam2base_cv.tolist(),
+            "intrinsics": [float(fx), float(fy), float(cx), float(cy)],
+            "image_size": [int(w), int(h)],
+        }
+    return camera_info
 
 
 def capture_policy_observation(
@@ -461,11 +518,19 @@ def capture_policy_observation(
         else:
             raw_images[slot] = real_rgb
 
-    obs = {
+    obs: dict[str, Any] = {
         "state": state,
         "state_mask": state_mask,
         "raw_images": raw_images,
     }
+    camera_info = _extract_camera_info(
+        world,
+        emb,
+        cam_slots,
+        {slot: (render_w, render_h) for slot, _ in cam_slots},
+    )
+    if camera_info:
+        obs["camera_info"] = camera_info
     return obs, video_frames
 
 
@@ -529,16 +594,23 @@ def classify_failure_bucket(
         return "success"
     if str(failure_mode).startswith(("policy_action_failure:", "simulation_failure:")):
         return "sim_or_policy_error"
-    if wrong_object_lift or (wrong_object_contact_ever and not correct_target_contact_ever):
+    if wrong_object_lift or (
+        wrong_object_contact_ever and not correct_target_contact_ever
+    ):
         return "wrong_target"
     if not approach_5cm and not correct_target_contact_ever:
         return "approach_miss"
-    if task_type in ("pnp", "stacking") and failure_mode in _PLACE_OR_RELEASE_FAILURE_MODES:
+    if (
+        task_type in ("pnp", "stacking")
+        and failure_mode in _PLACE_OR_RELEASE_FAILURE_MODES
+    ):
         return "place_or_release_miss"
     return "grasp_slip"
 
 
-def _make_last_command(emb: RobotEmbodiment, rec: EvalTelemetryRecorder, world: SimWorld) -> ControlCommand:
+def _make_last_command(
+    emb: RobotEmbodiment, rec: EvalTelemetryRecorder, world: SimWorld
+) -> ControlCommand:
     """Reconstruct the exact last commanded arm & gripper target (NEVER forces gripper open)."""
     if rec.commanded_action:
         last_vec = rec.commanded_action[-1]
@@ -583,7 +655,11 @@ def _check_instantaneous_task_satisfied(
         inside = rec_spec.receptacle.is_inside(
             obj_pos, target_asset.half_extents, rec_pos, rec_rot
         )
-        contact = bool(rec.post_correct_target_contact[-1]) if rec.post_correct_target_contact else False
+        contact = (
+            bool(rec.post_correct_target_contact[-1])
+            if rec.post_correct_target_contact
+            else False
+        )
         return bool(upright and inside and not contact)
 
     if task_type == "stacking":
@@ -595,14 +671,22 @@ def _check_instantaneous_task_satisfied(
         assert top_asset is not None and base_asset is not None
         xy_offset = float(np.linalg.norm(top_pos[:2] - base_pos[:2]))
         max_xy = max(
-            0.012, 0.72 * float(min(base_asset.half_extents[0], base_asset.half_extents[1]))
+            0.012,
+            0.72 * float(min(base_asset.half_extents[0], base_asset.half_extents[1])),
         )
         z_contact_err = float(
-            abs((top_pos[2] - top_asset.half_extents[2]) - (base_pos[2] + base_asset.half_extents[2]))
+            abs(
+                (top_pos[2] - top_asset.half_extents[2])
+                - (base_pos[2] + base_asset.half_extents[2])
+            )
         )
         top_tilt_deg = float(np.degrees(np.arccos(np.clip(top_rot[2, 2], -1.0, 1.0))))
         base_tilt_deg = float(np.degrees(np.arccos(np.clip(base_rot[2, 2], -1.0, 1.0))))
-        contact = bool(rec.post_correct_target_contact[-1]) if rec.post_correct_target_contact else False
+        contact = (
+            bool(rec.post_correct_target_contact[-1])
+            if rec.post_correct_target_contact
+            else False
+        )
         return bool(
             xy_offset <= max_xy
             and z_contact_err <= 0.008
@@ -681,12 +765,16 @@ class EpisodeSession:
         self.blackout_wrist = bool(blackout_wrist)
         self.save_video = bool(save_video)
         self.render_observations = bool(render_observations)
-        self.asset_cache_dir = Path(asset_cache_dir) if asset_cache_dir is not None else None
+        self.asset_cache_dir = (
+            Path(asset_cache_dir) if asset_cache_dir is not None else None
+        )
         self.scene_id = (
             str(scene_id) if scene_id is not None else f"{layout.task_type}_{id(self)}"
         )
         self.capture_real_for_video = (
-            self.save_video if capture_real_for_video is None else bool(capture_real_for_video)
+            self.save_video
+            if capture_real_for_video is None
+            else bool(capture_real_for_video)
         )
         valid_cam_slots = {"base_0_rgb", "left_wrist_0_rgb", "base_1_rgb"}
         if rtx_camera_slots is not None:
@@ -736,7 +824,10 @@ class EpisodeSession:
                 int(self.cfg.embodiment.render_size[1]),
             )
             state = np.concatenate(
-                [self.emb.get_arm_qpos(self.world), [self.emb.get_gripper_width(self.world)]]
+                [
+                    self.emb.get_arm_qpos(self.world),
+                    [self.emb.get_gripper_width(self.world)],
+                ]
             ).astype(np.float32)
             state_mask = np.ones(self.emb.arm_dof + 1, dtype=bool)
 
@@ -809,6 +900,17 @@ class EpisodeSession:
                 cams=self.cams,
                 skip_camera_slots=tuple(skip_slots),
             )
+            slot_sizes = {
+                slot: (
+                    (int(effective_rtx_size[0]), int(effective_rtx_size[1]))
+                    if slot in rtx_slot_set
+                    else (render_w, render_h)
+                )
+                for slot, _ in cam_slots
+            }
+            camera_info = _extract_camera_info(
+                self.world, self.emb, cam_slots, slot_sizes
+            )
             obs_out: dict[str, Any] = {
                 "state": state,
                 "state_mask": state_mask,
@@ -819,6 +921,8 @@ class EpisodeSession:
                     "scene_manifest": scene_manifest,
                 },
             }
+            if camera_info:
+                obs_out["camera_info"] = camera_info
             if video_images:
                 obs_out["video_images"] = video_images
             return obs_out
@@ -882,7 +986,9 @@ class EpisodeSession:
             "wrong_object_lift": wrong_object_lift,
             "wrong_grasp_objects": sorted(self.rec.wrong_grasp_objects),
             "max_lift_m": float(self.rec.max_lift_m),
-            "final_lift_m": float(self.rec.post_lift_m[-1]) if self.rec.post_lift_m else 0.0,
+            "final_lift_m": float(self.rec.post_lift_m[-1])
+            if self.rec.post_lift_m
+            else 0.0,
             "final_contact": bool(self.rec.post_correct_target_contact[-1])
             if self.rec.post_correct_target_contact
             else False,
@@ -915,10 +1021,17 @@ class EpisodeSession:
         task_type = self.layout.task_type
 
         if task_type == "pick":
-            final_lift = float(self.rec.post_lift_m[-1]) if self.rec.post_lift_m else 0.0
-            if final_lift >= self.cfg.task.min_lift_m and self.consecutive_success_steps < PICK_EARLY_STOP_STEPS:
+            final_lift = (
+                float(self.rec.post_lift_m[-1]) if self.rec.post_lift_m else 0.0
+            )
+            if (
+                final_lift >= self.cfg.task.min_lift_m
+                and self.consecutive_success_steps < PICK_EARLY_STOP_STEPS
+            ):
                 for _ in range(TAIL_HOLD_STEPS):
-                    if not self._step_physics_guarded(last_cmd, "tail_hold", is_hold=True):
+                    if not self._step_physics_guarded(
+                        last_cmd, "tail_hold", is_hold=True
+                    ):
                         return self._build_result(
                             strict_success=False,
                             failure_mode="simulation_failure:mujoco_badqacc",
@@ -935,7 +1048,9 @@ class EpisodeSession:
         elif task_type == "stacking":
             settle_steps = int(self.cfg.task.stack_settle_steps)
             for _ in range(settle_steps):
-                if not self._step_physics_guarded(last_cmd, "settle_verify", is_hold=True):
+                if not self._step_physics_guarded(
+                    last_cmd, "settle_verify", is_hold=True
+                ):
                     return self._build_result(
                         strict_success=False,
                         failure_mode="simulation_failure:mujoco_badqacc",
@@ -990,7 +1105,10 @@ class EpisodeSession:
         for k in range(steps_to_run):
             closedness = float(decoded.gripper_closedness[k])
             if decoded.mode == "ee_world":
-                assert decoded.target_positions is not None and decoded.target_rotations is not None
+                assert (
+                    decoded.target_positions is not None
+                    and decoded.target_rotations is not None
+                )
                 q_cmd, used_fb, unreachable = compute_ee_controller_target(
                     self.emb,
                     self.world,
@@ -1044,7 +1162,10 @@ class EpisodeSession:
             else:
                 self.consecutive_success_steps = 0
 
-            if task_type == "pick" and self.consecutive_success_steps >= PICK_EARLY_STOP_STEPS:
+            if (
+                task_type == "pick"
+                and self.consecutive_success_steps >= PICK_EARLY_STOP_STEPS
+            ):
                 verdict = self.task.verify(
                     self.world, self.scene, self.layout, self.rec, True, ""
                 )
@@ -1056,7 +1177,10 @@ class EpisodeSession:
                         verdict=verdict,
                     )
                     return None, True, res
-            elif task_type == "pnp" and self.consecutive_success_steps >= PNP_EARLY_STOP_STEPS:
+            elif (
+                task_type == "pnp"
+                and self.consecutive_success_steps >= PNP_EARLY_STOP_STEPS
+            ):
                 verdict = self.task.verify(
                     self.world, self.scene, self.layout, self.rec, True, ""
                 )

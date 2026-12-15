@@ -125,6 +125,7 @@ def make_policy_obs(
     gripper_width_m: float,
     state_mode: StateMode = "real_qpos",
     rotate_wrist_180: bool = True,
+    camera_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build ``VlaSimPolicy`` input dict with explicit wrist-180 and state-mode contract."""
     w_img = (
@@ -145,7 +146,7 @@ def make_policy_obs(
         state_mask = np.zeros((8,), dtype=bool)
     else:
         raise ValueError(f"Unsupported state_mode: {state_mode!r}")
-    return {
+    obs: dict[str, Any] = {
         "raw_images": {
             "base_0_rgb": e_img,
             "left_wrist_0_rgb": w_img,
@@ -154,6 +155,9 @@ def make_policy_obs(
         "state_mask": state_mask,
         "prompt": prompt,
     }
+    if camera_info is not None:
+        obs["camera_info"] = camera_info
+    return obs
 
 
 def check_state_bounds(state8: np.ndarray) -> dict[str, Any]:

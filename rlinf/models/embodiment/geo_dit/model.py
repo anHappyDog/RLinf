@@ -47,6 +47,7 @@ class GeoDitConfig:
     mlp_ratio: float = 4.0
     ext_channels: int = 6
     wri_channels: int = 4
+    use_robot_frame: bool = False
     use_wrist_edge: bool = False
     use_rgb: bool = True
     dinov2_model_path: str | None = None
@@ -61,6 +62,8 @@ class GeoDitConfig:
     def __post_init__(self) -> None:
         self.geo_hw = (int(self.geo_hw[0]), int(self.geo_hw[1]))
         self.rgb_hw = (int(self.rgb_hw[0]), int(self.rgb_hw[1]))
+        if self.use_robot_frame and self.ext_channels == 6:
+            self.ext_channels = 9
         if self.use_wrist_edge and self.wri_channels == 4:
             self.wri_channels = 5
         if self.patch_size <= 0:

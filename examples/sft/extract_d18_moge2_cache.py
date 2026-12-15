@@ -44,6 +44,14 @@ SHARD_STREAMS: dict[str, tuple[int, np.dtype, str]] = {
     "aux_rgb": (3, np.dtype(np.uint8), "u8"),
     "wrist_rgb": (3, np.dtype(np.uint8), "u8"),
 }
+_INLINE_CAMERA_FIELDS = (
+    "primary_cam2base_cv",
+    "aux_cam2base_cv",
+    "primary_intrinsics",
+    "aux_intrinsics",
+    "calib_size",
+)
+_CAMERA_JSONL_FIELDS = ("ep_idx", "catalog_id", *_INLINE_CAMERA_FIELDS)
 _BBOX_WORKER: dict[str, Any] = {}
 
 
@@ -261,19 +269,21 @@ class ShardWriter:
                     f"got {arr.shape} {arr.dtype}"
                 )
             self._fhs[stream].write(np.ascontiguousarray(arr).tobytes())
-        self.episodes.append(
-            {
-                "ep_idx": int(ep_meta["ep_idx"]),
-                "catalog_id": ep_meta["catalog_id"],
-                "episode_id": ep_meta["episode_id"],
-                "data_file": ep_meta["data_file"],
-                "frames": frames,
-                "shard_frame_offset": self.total_frames,
-                "bbox_primary_xyxy": ep_meta["bbox_primary_xyxy"],
-                "bbox_aux_xyxy": ep_meta["bbox_aux_xyxy"],
-                "valid_bbox": bool(ep_meta.get("valid_bbox", True)),
-            }
-        )
+        ep_entry: dict[str, Any] = {
+            "ep_idx": int(ep_meta["ep_idx"]),
+            "catalog_id": ep_meta["catalog_id"],
+            "episode_id": ep_meta["episode_id"],
+            "data_file": ep_meta["data_file"],
+            "frames": frames,
+            "shard_frame_offset": self.total_frames,
+            "bbox_primary_xyxy": ep_meta["bbox_primary_xyxy"],
+            "bbox_aux_xyxy": ep_meta["bbox_aux_xyxy"],
+            "valid_bbox": bool(ep_meta.get("valid_bbox", True)),
+        }
+        for key in _INLINE_CAMERA_FIELDS:
+            if key in ep_meta:
+                ep_entry[key] = ep_meta[key]
+        self.episodes.append(ep_entry)
         self.total_frames += frames
 
     def commit(self) -> dict[str, Any]:
@@ -402,11 +412,12 @@ def _replay_episode_bbox(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
     cx = 0.5 * (float(ws.workspace_xy_min[0]) + float(ws.workspace_xy_max[0]))
     cy = 0.5 * (float(ws.workspace_xy_min[1]) + float(ws.workspace_xy_max[1]))
     tz = s_rand.support_surface_z(cx, cy)
+    base_pose = np.asarray(emb.base_pose_matrix(), dtype=np.float64)
     ctx = {
         "table_z_offset_m": surf["table_z_offset_m"],
         "table_z_center": tz,
         "wall_aabbs": surf.get("wall_aabbs", []),
-        "robot_base_pose": emb.base_pose_matrix(),
+        "robot_base_pose": base_pose,
         "critical_corners_world": layout.critical_corners_world,
         "workspace_center_world": [cx, cy, tz + 0.03],
         "sightline_points": emb.default_sightline_points(),
@@ -429,20 +440,27 @@ def _replay_episode_bbox(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         if not np.allclose(got, np.asarray(exp_aux, float), atol=1e-9):
             raise RuntimeError(f"Aux camera replay mismatch on {cid}")
     corners = object_world_corners(tgt)
+    base_inv = np.linalg.inv(base_pose)
+    primary_cam2world = np.asarray(cam["primary_cam2world_cv"], dtype=np.float64)
+    aux_cam2world = np.asarray(cam["aux_cam2world_cv"], dtype=np.float64)
+    primary_cam2base_cv = (base_inv @ primary_cam2world).tolist()
+    aux_cam2base_cv = (base_inv @ aux_cam2world).tolist()
+    primary_intrinsics = [float(v) for v in cam["primary_intrinsics"]]
+    aux_intrinsics = [float(v) for v in cam["aux_intrinsics"]]
     calib_size = (
         int(cfg.workspace.primary_image_size[0]),
         int(cfg.workspace.primary_image_size[1]),
     )
     box_p, ok_p = project_obb_xyxy_norm(
         corners,
-        np.asarray(cam["primary_cam2world_cv"], float),
-        tuple(float(v) for v in cam["primary_intrinsics"]),
+        primary_cam2world,
+        tuple(primary_intrinsics),
         calib_size,
     )
     box_a, ok_a = project_obb_xyxy_norm(
         corners,
-        np.asarray(cam["aux_cam2world_cv"], float),
-        tuple(float(v) for v in cam["aux_intrinsics"]),
+        aux_cam2world,
+        tuple(aux_intrinsics),
         calib_size,
     )
     videos = row["videos"]
@@ -457,21 +475,24 @@ def _replay_episode_bbox(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
         "valid_bbox": bool(ok_p and ok_a),
         "valid_bbox_primary": ok_p,
         "valid_bbox_aux": ok_a,
+        "primary_cam2base_cv": primary_cam2base_cv,
+        "aux_cam2base_cv": aux_cam2base_cv,
+        "primary_intrinsics": primary_intrinsics,
+        "aux_intrinsics": aux_intrinsics,
+        "calib_size": [calib_size[0], calib_size[1]],
         "primary_video": _abs_path(src, videos["base_0_rgb"]["path"]),
         "aux_video": _abs_path(src, videos["base_1_rgb"]["path"]),
         "wrist_video": _abs_path(src, videos["left_wrist_0_rgb"]["path"]),
     }
 
 
-def compute_episode_bboxes(
+def _replay_dataset_episodes(
     dataset_dir: Path,
-    out_dir: Path | None,
     *,
     datagen_root: Path,
     workers: int = 16,
     limit_episodes: int | None = None,
-) -> dict[str, Any]:
-    """Stage 1: replay scenes and write exact normalized target 2D bboxes."""
+) -> list[dict[str, Any]]:
     dataset_dir = dataset_dir.resolve()
     if str(datagen_root) not in sys.path:
         sys.path.insert(0, str(datagen_root))
@@ -494,10 +515,26 @@ def compute_episode_bboxes(
             initializer=_init_bbox_worker,
             initargs=(cfg_dict, wps, str(dataset_dir), str(datagen_root)),
         ) as ex:
-            metas = list(ex.map(_replay_episode_bbox, items, chunksize=64))
-    else:
-        _init_bbox_worker(cfg_dict, wps, str(dataset_dir), str(datagen_root))
-        metas = [_replay_episode_bbox(it) for it in items]
+            return list(ex.map(_replay_episode_bbox, items, chunksize=64))
+    _init_bbox_worker(cfg_dict, wps, str(dataset_dir), str(datagen_root))
+    return [_replay_episode_bbox(it) for it in items]
+
+
+def compute_episode_bboxes(
+    dataset_dir: Path,
+    out_dir: Path | None,
+    *,
+    datagen_root: Path,
+    workers: int = 16,
+    limit_episodes: int | None = None,
+) -> dict[str, Any]:
+    """Stage 1: replay scenes and write exact normalized target 2D bboxes."""
+    metas = _replay_dataset_episodes(
+        dataset_dir,
+        datagen_root=datagen_root,
+        workers=workers,
+        limit_episodes=limit_episodes,
+    )
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = "".join(json.dumps(m, separators=(",", ":")) + "\n" for m in metas)
@@ -510,6 +547,32 @@ def compute_episode_bboxes(
         "valid_both": valid_both,
         "invalid_episodes": len(metas) - valid_both,
         "total_frames": sum(m["frames"] for m in metas),
+    }
+
+
+def compute_episode_cameras(
+    dataset_dir: Path,
+    out_dir: Path,
+    *,
+    datagen_root: Path,
+    workers: int = 16,
+    limit_episodes: int | None = None,
+) -> dict[str, Any]:
+    """Replay scenes in parallel and write ``episode_cameras.jsonl`` without touching shards."""
+    metas = _replay_dataset_episodes(
+        dataset_dir,
+        datagen_root=datagen_root,
+        workers=workers,
+        limit_episodes=limit_episodes,
+    )
+    camera_rows = [{k: m[k] for k in _CAMERA_JSONL_FIELDS} for m in metas]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in camera_rows)
+    out_path = out_dir / "episode_cameras.jsonl"
+    _atomic_write_text(out_path, payload)
+    return {
+        "total_episodes": len(camera_rows),
+        "out_file": str(out_path.resolve()),
     }
 
 
@@ -1040,7 +1103,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pickup = _default_pickup_root()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
-        "--mode", choices=["bboxes", "extract", "finalize"], default="extract"
+        "--mode",
+        choices=["bboxes", "cameras", "extract", "finalize"],
+        default="extract",
     )
     ap.add_argument("--dataset-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, default=None)
@@ -1096,6 +1161,15 @@ def main(argv: list[str] | None = None) -> None:
             limit_episodes=args.limit_episodes,
         )
         LOGGER.info("BBox summary: %s", json.dumps(summary))
+    elif mode == "cameras":
+        summary = compute_episode_cameras(
+            args.dataset_dir,
+            args.out_dir,
+            datagen_root=args.datagen_root,
+            workers=args.workers,
+            limit_episodes=args.limit_episodes,
+        )
+        LOGGER.info("Camera summary: %s", json.dumps(summary))
     elif mode == "extract":
         sids = resolve_shard_ids(
             args.num_shards, args.shard_ids, args.rank, args.world_size

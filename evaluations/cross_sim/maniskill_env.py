@@ -446,6 +446,40 @@ def _get_ms_state(
     return p_w, r_w, qpos[:7], grip_width, rp_w, rr_w
 
 
+def _get_ms_camera_info(
+    obs: dict[str, Any],
+    root_pos_w: np.ndarray,
+    root_rot_w: np.ndarray,
+    width: int,
+    height: int,
+) -> dict[str, dict[str, Any]]:
+    """Extract robot-base OpenCV extrinsics and intrinsics for ManiSkill ``base_camera``."""
+    sp = obs["sensor_param"]["base_camera"]
+    cam2world_gl = sp["cam2world_gl"][0].detach().cpu().numpy().astype(np.float64)
+    intrinsic = sp["intrinsic_cv"][0].detach().cpu().numpy().astype(np.float64)
+
+    cam2world_cv = cam2world_gl.copy()
+    cam2world_cv[:3, :3] = cam2world_gl[:3, :3] @ np.diag([1.0, -1.0, -1.0])
+
+    world_to_base = np.eye(4, dtype=np.float64)
+    world_to_base[:3, :3] = root_rot_w.T
+    world_to_base[:3, 3] = -root_rot_w.T @ root_pos_w
+    cam2base_cv = world_to_base @ cam2world_cv
+
+    return {
+        "base_0_rgb": {
+            "cam2base_cv": cam2base_cv.tolist(),
+            "intrinsics": [
+                float(intrinsic[0, 0]),
+                float(intrinsic[1, 1]),
+                float(intrinsic[0, 2]),
+                float(intrinsic[1, 2]),
+            ],
+            "image_size": [int(width), int(height)],
+        }
+    }
+
+
 def _check_ms_finger_contact(env, target_actor) -> bool:
     """Verify real PhysX bilateral finger contact force (> 0.05 N on both fingers)."""
     import torch
@@ -718,6 +752,13 @@ def run_maniskill_episode(
                 )
             else:
                 assert policy is not None
+                camera_info = _get_ms_camera_info(
+                    obs,
+                    rp_w,
+                    rr_w,
+                    int(ext_rgb.shape[1]),
+                    int(ext_rgb.shape[0]),
+                )
                 p_obs = make_policy_obs(
                     ext_rgb,
                     wri_rgb,
@@ -726,6 +767,7 @@ def run_maniskill_episode(
                     gripper_width_m=gw_cur,
                     state_mode=state_mode,
                     rotate_wrist_180=rotate_wrist,
+                    camera_info=camera_info,
                 )
                 raw_chunk = policy.predict_batch(
                     [p_obs], [case["case_id"]], [gen_idx], eval_seed=eval_seed

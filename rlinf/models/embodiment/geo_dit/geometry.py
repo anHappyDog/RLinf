@@ -319,3 +319,129 @@ def build_ext_target_channels(
     target_med = depth_t[inside].median()
     depth_diff = (depth_t - target_med).clamp(-REL_DEPTH_CLIP, REL_DEPTH_CLIP)
     return _assemble(depth_diff, target_mask)
+
+
+def _extract_rot3x3(
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    mat = torch.as_tensor(cam2base_cv, dtype=torch.float32)
+    if device is not None:
+        mat = mat.to(device=device)
+    if mat.ndim != 2 or mat.shape not in ((3, 3), (4, 4)):
+        raise ValueError(
+            f"Expected cam2base_cv shape (3, 3) or (4, 4), got {tuple(mat.shape)}"
+        )
+    if not torch.isfinite(mat).all():
+        raise ValueError("cam2base_cv contains non-finite values")
+    return mat[:3, :3]
+
+
+def compute_robot_frame_rays(
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    out_hw: tuple[int, int],
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Compute per-pixel unit viewing rays ``[3, H_out, W_out]`` in Robot Base Frame."""
+    rot = _extract_rot3x3(cam2base_cv, device=device)
+    if isinstance(intrinsics, torch.Tensor):
+        intr = intrinsics.detach().cpu().to(dtype=torch.float64).numpy().reshape(-1)
+    else:
+        intr = np.asarray(intrinsics, dtype=np.float64).reshape(-1)
+    if intr.shape != (4,) or not np.isfinite(intr).all():
+        raise ValueError(
+            f"Expected intrinsics (fx, fy, cx, cy), got shape {intr.shape}"
+        )
+    fx, fy, cx, cy = (float(v) for v in intr)
+    w_cal, h_cal = float(calib_size[0]), float(calib_size[1])
+    h_out, w_out = int(out_hw[0]), int(out_hw[1])
+    if fx <= 0.0 or fy <= 0.0:
+        raise ValueError(f"Expected positive focal lengths, got fx={fx}, fy={fy}")
+    if w_cal <= 0.0 or h_cal <= 0.0:
+        raise ValueError(f"Expected positive calib_size (W, H), got {(w_cal, h_cal)}")
+    if h_out <= 0 or w_out <= 0:
+        raise ValueError(f"Expected positive out_hw (H, W), got {(h_out, w_out)}")
+
+    sx = float(w_out) / w_cal
+    sy = float(h_out) / h_cal
+    fx_s = fx * sx
+    fy_s = fy * sy
+    cx_s = cx * sx
+    cy_s = cy * sy
+
+    dev = rot.device
+    u = torch.arange(w_out, device=dev, dtype=torch.float32) + 0.5
+    v = torch.arange(h_out, device=dev, dtype=torch.float32) + 0.5
+    x_cam = ((u - cx_s) / fx_s).view(1, w_out).expand(h_out, w_out)
+    y_cam = ((v - cy_s) / fy_s).view(h_out, 1).expand(h_out, w_out)
+    z_cam = torch.ones((h_out, w_out), device=dev, dtype=torch.float32)
+    d_cam = F.normalize(torch.stack((x_cam, y_cam, z_cam), dim=0), dim=0)
+    ray_base = torch.einsum("ij,jhw->ihw", rot, d_cam)
+    return F.normalize(ray_base, dim=0)
+
+
+def transform_ext_geo_to_robot_frame(
+    normal_cam: torch.Tensor | np.ndarray,
+    rel_depth: torch.Tensor | np.ndarray,
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    *,
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> torch.Tensor:
+    """Build 9ch canonical Robot-Base-Frame ``ext_geo`` ``[9, H, W]``.
+
+    Channel layout: ``[n_base(0:3), rel_depth(3), depth_diff(4), target_mask(5), ray_base(6:9)]``.
+    """
+    norm_t = torch.as_tensor(normal_cam, dtype=torch.float32)
+    depth_t = torch.as_tensor(rel_depth, dtype=torch.float32)
+    if depth_t.ndim == 2:
+        depth_t = depth_t.unsqueeze(0)
+    if norm_t.ndim != 3 or norm_t.shape[0] != 3:
+        raise ValueError(f"Expected normal_cam [3, H, W], got {tuple(norm_t.shape)}")
+    if (
+        depth_t.ndim != 3
+        or depth_t.shape[0] != 1
+        or depth_t.shape[1:] != norm_t.shape[1:]
+    ):
+        raise ValueError(
+            f"Expected rel_depth [1, H, W] matching normal_cam {tuple(norm_t.shape)}, "
+            f"got {tuple(depth_t.shape)}"
+        )
+    norm_t = norm_t.to(device=depth_t.device)
+    rot = _extract_rot3x3(cam2base_cv, device=depth_t.device)
+    n_rot = torch.einsum("ij,jhw->ihw", rot, norm_t)
+    valid = norm_t.norm(dim=0, keepdim=True) > 1e-6
+    n_norm = n_rot.norm(dim=0, keepdim=True)
+    n_base = torch.where(
+        valid & (n_norm > 1e-6),
+        n_rot / n_norm.clamp_min(1e-6),
+        torch.zeros_like(n_rot),
+    )
+
+    ext6 = build_ext_target_channels(
+        n_base,
+        depth_t,
+        bbox_xyxy,
+        augment=augment,
+        jitter_px=jitter_px,
+        scale_jitter=scale_jitter,
+        blur_prob=blur_prob,
+        drop_prob=drop_prob,
+        rng=rng,
+    )
+    _, h, w = depth_t.shape
+    ray_base = compute_robot_frame_rays(
+        cam2base_cv, intrinsics, calib_size, (h, w), device=depth_t.device
+    )
+    return torch.cat((ext6, ray_base), dim=0)

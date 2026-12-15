@@ -29,6 +29,7 @@ from evaluations.cross_sim.libero_env import (
     LiberoCameraView,
     _ensure_libero_importable,
     _get_libero_body_pos,
+    _get_libero_camera_info,
     _make_libero_env,
     _reset_libero_episode,
     _wrist_rotate_180_for_libero,
@@ -48,6 +49,7 @@ from evaluations.cross_sim.maniskill_env import (
     SUPPORTED_ROBOT_UIDS,
     CameraView,
     RobotUid,
+    _get_ms_camera_info,
     _get_ms_state,
     _make_single_episode_env,
     _wrist_rotate_180_for_env,
@@ -285,6 +287,9 @@ def run_preflight(
                 joint_qpos7=q_l,
                 gripper_width_m=gw_l,
                 rotate_wrist_180=lib_rotate_wrist,
+                camera_info=_get_libero_camera_info(
+                    lenv_s, lext_s.shape[1], lext_s.shape[0]
+                ),
             )
             lraw = policy.predict_batch(
                 [lpo], ["lib_diag_fixed_noise"], [0], eval_seed=0
@@ -375,7 +380,7 @@ def run_preflight(
         try:
             env_s.reset(seed=0)
             obs_s = settle_maniskill_env(env_s, settle_steps=10)
-            p_s, r_s, q_s, gw_s, _, _ = _get_ms_state(env_s)
+            p_s, r_s, q_s, gw_s, rp_s, rr_s = _get_ms_state(env_s)
             t_s = (
                 env_s.unwrapped.obj_actors[0]
                 .pose.p[0]
@@ -393,6 +398,9 @@ def run_preflight(
                 joint_qpos7=q_s,
                 gripper_width_m=gw_s,
                 rotate_wrist_180=_wrist_rotate_180_for_env(env_s),
+                camera_info=_get_ms_camera_info(
+                    obs_s, rp_s, rr_s, ext_s.shape[1], ext_s.shape[0]
+                ),
             )
             # Fixed case_id across probes keeps FM initial noise identical across placements.
             raw = policy.predict_batch([po], ["ms_diag_fixed_noise"], [0], eval_seed=0)[

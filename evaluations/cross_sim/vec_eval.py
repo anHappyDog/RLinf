@@ -27,6 +27,7 @@ from evaluations.cross_sim.libero_env import (
     _check_libero_gripper_contact,
     _ensure_libero_importable,
     _get_libero_body_pos,
+    _get_libero_camera_info,
     _make_libero_env,
     _max_open_width_for_libero,
     _osc_pose_feedback_action,
@@ -48,6 +49,7 @@ from evaluations.cross_sim.maniskill_env import (
     CameraView,
     RobotUid,
     _check_ms_finger_contact,
+    _get_ms_camera_info,
     _get_ms_state,
     _make_single_episode_env,
     _world_pose_to_ms_action,
@@ -107,6 +109,9 @@ def _step_ms_case_in_worker(
             p_cur, r_cur, q_cur, gw_cur, rp_w, rr_w = _get_ms_state(env)
             ext_rgb = obs["sensor_data"]["base_camera"]["rgb"][0].detach().cpu().numpy()
             wri_rgb = obs["sensor_data"]["hand_camera"]["rgb"][0].detach().cpu().numpy()
+            cam_info = _get_ms_camera_info(
+                obs, rp_w, rr_w, ext_rgb.shape[1], ext_rgb.shape[0]
+            )
             p_obs = make_policy_obs(
                 ext_rgb,
                 wri_rgb,
@@ -115,6 +120,7 @@ def _step_ms_case_in_worker(
                 gripper_width_m=gw_cur,
                 state_mode=state_mode,
                 rotate_wrist_180=rotate_wrist,
+                camera_info=cam_info,
             )
             conn.send(
                 {
@@ -359,6 +365,9 @@ def _libero_worker_main(
                     wri_rgb_true = np.ascontiguousarray(
                         obs["robot0_eye_in_hand_image"][::-1]
                     )
+                    cam_info = _get_libero_camera_info(
+                        env, ext_rgb.shape[1], ext_rgb.shape[0]
+                    )
                     p_obs = make_policy_obs(
                         ext_rgb,
                         wri_rgb_true,
@@ -367,6 +376,7 @@ def _libero_worker_main(
                         gripper_width_m=gw_cur,
                         state_mode=state_mode,
                         rotate_wrist_180=rotate_wrist,
+                        camera_info=cam_info,
                     )
                     conn.send(
                         {
