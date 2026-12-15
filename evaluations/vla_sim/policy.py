@@ -380,7 +380,7 @@ def load_vla_sim_policy(
     torch_compile: bool = False,
     flow_time_wrist_route: tuple[str, float] = ("none", 0.6303),
 ) -> Any:
-    """Dispatch to remote bridge, GR00T-N1.7, or Pi0.5 ``VlaSimPolicy`` by contract."""
+    """Dispatch to remote bridge, GR00T-N1.7, Geo-DiT, or Pi0.5 ``VlaSimPolicy``."""
     from evaluations.vla_sim.policy_bridge import (
         RemoteVlaSimPolicy,
         is_remote_policy_endpoint,
@@ -388,6 +388,27 @@ def load_vla_sim_policy(
 
     if is_remote_policy_endpoint(model_path):
         return RemoteVlaSimPolicy(str(model_path), exec_chunk=exec_chunk)
+
+    from evaluations.vla_sim.geo_dit_policy import (
+        GeoDitVlaSimPolicy,
+        is_geo_dit_checkpoint,
+    )
+
+    if is_geo_dit_checkpoint(model_path):
+        return GeoDitVlaSimPolicy(
+            model_path,
+            device=device,
+            exec_chunk=exec_chunk,
+            num_steps=num_steps,
+            ref_assets_path=ref_assets_path,
+            backbone_model_path=backbone_model_path,
+            precision=precision,
+            merge_mode=merge_mode,
+            base_ckpt=base_ckpt,
+            attention_backend=attention_backend,
+            torch_compile=torch_compile,
+            flow_time_wrist_route=flow_time_wrist_route,
+        )
 
     from evaluations.vla_sim.gr00t_policy import (
         Gr00tVlaSimPolicy,

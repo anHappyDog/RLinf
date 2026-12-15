@@ -1,0 +1,321 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reusable geometry and target-channel tensor utilities for Geo-DiT."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+REL_DEPTH_CLIP = 4.0
+DEFAULT_JITTER_PX = 25.0
+DEFAULT_SCALE_JITTER = (0.75, 1.35)
+DEFAULT_BLUR_PROB = 0.10
+DEFAULT_DROP_PROB = 0.05
+_REF_WIDTH = 640.0
+_REF_HEIGHT = 360.0
+
+
+def dequantize_geo_i8(arr_i8: torch.Tensor | np.ndarray) -> torch.Tensor:
+    """Dequantize int8 geometry tensor ``[..., C, H, W]`` (C=4 or C=5) to float32."""
+    x = torch.as_tensor(arr_i8, dtype=torch.float32)
+    if x.ndim < 3 or x.shape[-3] not in (4, 5):
+        raise ValueError(
+            f"Expected geometry tensor [..., C, H, W] with C in (4, 5), got {tuple(x.shape)}"
+        )
+    normal = x[..., :3, :, :] / 127.0
+    rel_depth = x[..., 3:4, :, :] * (REL_DEPTH_CLIP / 127.0)
+    if x.shape[-3] == 5:
+        edge = x[..., 4:5, :, :] / 127.0
+        return torch.cat((normal, rel_depth, edge), dim=-3)
+    return torch.cat((normal, rel_depth), dim=-3)
+
+
+def quantize_geo_i8(geo: torch.Tensor | np.ndarray) -> torch.Tensor:
+    """Quantize float geometry tensor ``[..., C, H, W]`` (C=4 or C=5) to int8."""
+    x = torch.as_tensor(geo, dtype=torch.float32)
+    if x.ndim < 3 or x.shape[-3] not in (4, 5):
+        raise ValueError(
+            f"Expected geometry tensor [..., C, H, W] with C in (4, 5), got {tuple(x.shape)}"
+        )
+    normal = torch.round(x[..., :3, :, :].clamp(-1.0, 1.0) * 127.0)
+    rel_depth = torch.round(
+        x[..., 3:4, :, :].clamp(-REL_DEPTH_CLIP, REL_DEPTH_CLIP)
+        * (127.0 / REL_DEPTH_CLIP)
+    )
+    parts = [normal, rel_depth]
+    if x.shape[-3] == 5:
+        parts.append(torch.round(x[..., 4:5, :, :].clamp(-1.0, 1.0) * 127.0))
+    return torch.cat(parts, dim=-3).to(torch.int8)
+
+
+def _to_b1hw(tensor: torch.Tensor | np.ndarray, name: str) -> tuple[torch.Tensor, bool]:
+    t = torch.as_tensor(tensor, dtype=torch.float32)
+    if t.ndim == 2:
+        return t.unsqueeze(0).unsqueeze(0), True
+    if t.ndim == 3:
+        if t.shape[0] == 1:
+            return t.unsqueeze(0), True
+        return t.unsqueeze(1), False
+    if t.ndim == 4 and t.shape[1] == 1:
+        return t, False
+    raise ValueError(
+        f"Expected {name} shape [H, W], [B, H, W], or [B, 1, H, W], got {tuple(t.shape)}"
+    )
+
+
+def _to_b3hw(
+    normal: torch.Tensor | np.ndarray, hw: tuple[int, int], unbatched: bool
+) -> torch.Tensor:
+    n = torch.as_tensor(normal, dtype=torch.float32)
+    if unbatched:
+        if n.ndim != 3:
+            raise ValueError(
+                f"Expected unbatched normal [H, W, 3] or [3, H, W], got {tuple(n.shape)}"
+            )
+        if n.shape[:2] == hw and n.shape[2] == 3:
+            return n.permute(2, 0, 1).unsqueeze(0)
+        if n.shape[0] == 3 and n.shape[1:] == hw:
+            return n.unsqueeze(0)
+        raise ValueError(
+            f"Normal shape {tuple(n.shape)} does not match depth spatial size {hw}"
+        )
+    if n.ndim != 4:
+        raise ValueError(
+            f"Expected batched normal [B, H, W, 3] or [B, 3, H, W], got {tuple(n.shape)}"
+        )
+    if n.shape[1:3] == hw and n.shape[3] == 3:
+        return n.permute(0, 3, 1, 2)
+    if n.shape[1] == 3 and n.shape[2:] == hw:
+        return n
+    raise ValueError(
+        f"Normal shape {tuple(n.shape)} does not match depth spatial size {hw}"
+    )
+
+
+def compute_rel_depth_and_normal(
+    depth: torch.Tensor | np.ndarray,
+    normal: torch.Tensor | np.ndarray,
+    mask: torch.Tensor | np.ndarray,
+    out_hw: tuple[int, int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Postprocess MoGe-2 depth/normal into unit normals and clipped log-MAD relative depth.
+
+    Returns:
+        ``(normal_out, rel_depth)`` as float32 tensors of shape ``[3, H_out, W_out]``
+        and ``[1, H_out, W_out]`` for single-frame inputs, or ``[B, 3, H_out, W_out]``
+        and ``[B, 1, H_out, W_out]`` for batched inputs.
+    """
+    depth_b, unbatched = _to_b1hw(depth, "depth")
+    mask_b, _ = _to_b1hw(mask, "mask")
+    hw = (int(depth_b.shape[-2]), int(depth_b.shape[-1]))
+    if mask_b.shape != depth_b.shape:
+        raise ValueError(
+            f"Mask shape {tuple(mask_b.shape)} does not match depth shape {tuple(depth_b.shape)}"
+        )
+    normal_b = _to_b3hw(normal, hw, unbatched).to(device=depth_b.device)
+    mask_b = mask_b.to(device=depth_b.device)
+    out_size = (int(out_hw[0]), int(out_hw[1]))
+
+    valid = (mask_b > 0.5) & torch.isfinite(depth_b) & (depth_b > 0.0)
+    safe_depth = torch.where(valid, depth_b, torch.ones_like(depth_b)).clamp_min(1e-4)
+    log_d = torch.where(valid, torch.log(safe_depth), torch.zeros_like(safe_depth))
+    if hw != out_size:
+        m_f = valid.float()
+        m_ds = F.interpolate(m_f, size=out_size, mode="bilinear", align_corners=False)
+        log_d = F.interpolate(
+            log_d * m_f, size=out_size, mode="bilinear", align_corners=False
+        ) / m_ds.clamp_min(1e-6)
+        valid = m_ds > 0.5
+
+    rel_list = []
+    for b in range(log_d.shape[0]):
+        v_b = valid[b]
+        vals = log_d[b][v_b]
+        if vals.numel() > 0:
+            med = vals.median()
+            mad = (vals - med).abs().median()
+            rel = ((log_d[b] - med) / (mad + 1e-4)).clamp(
+                -REL_DEPTH_CLIP, REL_DEPTH_CLIP
+            )
+            rel = torch.where(v_b, rel, torch.zeros_like(rel))
+        else:
+            rel = torch.zeros_like(log_d[b])
+        rel_list.append(rel)
+    rel_depth = torch.stack(rel_list, dim=0)
+
+    normal_clean = torch.nan_to_num(normal_b, nan=0.0, posinf=0.0, neginf=0.0)
+    if hw != out_size:
+        normal_clean = F.interpolate(
+            normal_clean, size=out_size, mode="bilinear", align_corners=False
+        )
+    norm = normal_clean.norm(dim=1, keepdim=True)
+    normal_out = torch.where(
+        norm > 1e-6, normal_clean / norm.clamp_min(1e-6), torch.zeros_like(normal_clean)
+    )
+
+    if unbatched:
+        return normal_out[0], rel_depth[0]
+    return normal_out, rel_depth
+
+
+def compute_lighting_invariant_edge(
+    rgb_hwc: torch.Tensor | np.ndarray,
+    out_hw: tuple[int, int],
+) -> torch.Tensor:
+    """Compute lighting-invariant Sobel edge map normalized by per-frame p95 into ``[-1, 1]``."""
+    rgb = torch.as_tensor(rgb_hwc, dtype=torch.float32)
+    unbatched = rgb.ndim == 3
+    if unbatched:
+        if rgb.shape[-1] != 3:
+            raise ValueError(f"Expected rgb_hwc [H, W, 3], got {tuple(rgb.shape)}")
+        rgb = rgb.unsqueeze(0)
+    elif rgb.ndim != 4 or rgb.shape[-1] != 3:
+        raise ValueError(f"Expected rgb_hwc [B, H, W, 3], got {tuple(rgb.shape)}")
+
+    gray = (
+        0.2989 * rgb[..., 0] + 0.5870 * rgb[..., 1] + 0.1140 * rgb[..., 2]
+    ).unsqueeze(1)
+    out_size = (int(out_hw[0]), int(out_hw[1]))
+    if tuple(gray.shape[-2:]) != out_size:
+        gray = F.interpolate(gray, size=out_size, mode="bilinear", align_corners=False)
+
+    kx = torch.tensor(
+        [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+        device=gray.device,
+        dtype=torch.float32,
+    ).view(1, 1, 3, 3)
+    ky = kx.transpose(-1, -2)
+    padded = F.pad(gray, (1, 1, 1, 1), mode="replicate")
+    mag = torch.hypot(F.conv2d(padded, kx), F.conv2d(padded, ky))
+
+    p95 = torch.quantile(mag.flatten(1), 0.95, dim=1).view(-1, 1, 1, 1).clamp_min(1e-6)
+    edge = (mag / p95).clamp(0.0, 1.0) * 2.0 - 1.0
+    return edge[0] if unbatched else edge
+
+
+def _resolve_scale_bounds(
+    scale_jitter: float | tuple[float, float], augment: bool
+) -> tuple[float, float] | None:
+    if isinstance(scale_jitter, tuple):
+        lo, hi = float(scale_jitter[0]), float(scale_jitter[1])
+        if lo <= 0.0 or hi < lo:
+            raise ValueError(f"Expected 0 < scale_lo <= scale_hi, got {(lo, hi)}")
+        return (lo, hi)
+    val = float(scale_jitter)
+    if val < 0.0:
+        raise ValueError(f"Expected non-negative scale_jitter, got {val}")
+    if val > 0.0:
+        return (max(0.1, 1.0 - val), 1.0 + val)
+    return DEFAULT_SCALE_JITTER if augment else None
+
+
+def build_ext_target_channels(
+    normal: torch.Tensor | np.ndarray,
+    rel_depth: torch.Tensor | np.ndarray,
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    *,
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> torch.Tensor:
+    """Build ``ext_geo = cat([normal, rel_depth, depth_diff, target_mask], dim=0)`` ``[6, H, W]``.
+
+    When ``augment=True``, applies Brain error augmentation defaults unless overridden:
+    center shift ``±25 px`` (scaled by ``W/640, H/360``), scale jitter ``0.75x-1.35x``,
+    10% Gaussian softness, and 5% full box dropout.
+    """
+    norm_t = torch.as_tensor(normal, dtype=torch.float32)
+    depth_t = torch.as_tensor(rel_depth, dtype=torch.float32)
+    if depth_t.ndim == 2:
+        depth_t = depth_t.unsqueeze(0)
+    if norm_t.ndim != 3 or norm_t.shape[0] != 3:
+        raise ValueError(f"Expected normal [3, H, W], got {tuple(norm_t.shape)}")
+    if (
+        depth_t.ndim != 3
+        or depth_t.shape[0] != 1
+        or depth_t.shape[1:] != norm_t.shape[1:]
+    ):
+        raise ValueError(
+            f"Expected rel_depth [1, H, W] matching normal {tuple(norm_t.shape)}, got {tuple(depth_t.shape)}"
+        )
+    _, h, w = depth_t.shape
+    norm_t = norm_t.to(device=depth_t.device)
+    zeros = torch.zeros_like(depth_t)
+
+    def _assemble(diff: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return torch.cat((norm_t, depth_t, diff, mask), dim=0)
+
+    if bbox_xyxy is None:
+        return _assemble(zeros, zeros)
+    box = np.asarray(bbox_xyxy, dtype=np.float64).reshape(-1)
+    if box.shape != (4,) or not np.isfinite(box).all():
+        return _assemble(zeros, zeros)
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    if x2 <= x1 or y2 <= y1:
+        return _assemble(zeros, zeros)
+
+    eff_jitter = (
+        DEFAULT_JITTER_PX if (augment and jitter_px == 0.0) else float(jitter_px)
+    )
+    eff_scale = _resolve_scale_bounds(scale_jitter, augment)
+    eff_blur = DEFAULT_BLUR_PROB if (augment and blur_prob == 0.0) else float(blur_prob)
+    eff_drop = DEFAULT_DROP_PROB if (augment and drop_prob == 0.0) else float(drop_prob)
+    gen = rng if rng is not None else np.random.default_rng()
+
+    if eff_drop > 0.0 and float(gen.random()) < eff_drop:
+        return _assemble(zeros, zeros)
+
+    cx = 0.5 * (x1 + x2) * w
+    cy = 0.5 * (y1 + y2) * h
+    bw = (x2 - x1) * w
+    bh = (y2 - y1) * h
+
+    if eff_jitter > 0.0:
+        cx += float(gen.uniform(-eff_jitter, eff_jitter)) * (w / _REF_WIDTH)
+        cy += float(gen.uniform(-eff_jitter, eff_jitter)) * (h / _REF_HEIGHT)
+    if eff_scale is not None:
+        bw = max(bw * float(gen.uniform(eff_scale[0], eff_scale[1])), 1.0)
+        bh = max(bh * float(gen.uniform(eff_scale[0], eff_scale[1])), 1.0)
+
+    px1 = max(0.0, cx - 0.5 * bw)
+    px2 = min(float(w), cx + 0.5 * bw)
+    py1 = max(0.0, cy - 0.5 * bh)
+    py2 = min(float(h), cy + 0.5 * bh)
+    if px2 <= px1 + 1e-4 or py2 <= py1 + 1e-4:
+        return _assemble(zeros, zeros)
+
+    ys = torch.arange(h, device=depth_t.device, dtype=torch.float32).view(h, 1) + 0.5
+    xs = torch.arange(w, device=depth_t.device, dtype=torch.float32).view(1, w) + 0.5
+    dx_out = (px1 - xs).clamp_min(0.0) + (xs - px2).clamp_min(0.0)
+    dy_out = (py1 - ys).clamp_min(0.0) + (ys - py2).clamp_min(0.0)
+    dist = torch.sqrt(dx_out * dx_out + dy_out * dy_out)
+
+    soft = eff_blur > 0.0 and float(gen.random()) < eff_blur
+    sigma = max(3.0, 0.08 * min(h, w)) if soft else max(1.0, 0.02 * min(h, w))
+    target_mask = torch.exp(-0.5 * (dist / sigma).pow(2)).unsqueeze(0)
+
+    inside = target_mask > 0.5
+    if not bool(inside.any()):
+        return _assemble(zeros, zeros)
+    target_med = depth_t[inside].median()
+    depth_diff = (depth_t - target_med).clamp(-REL_DEPTH_CLIP, REL_DEPTH_CLIP)
+    return _assemble(depth_diff, target_mask)

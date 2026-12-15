@@ -1,0 +1,695 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for Geo-DiT v2 geometry utilities, DINOv2+DiT model, and DDP trainer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+from evaluations.vla_sim.policy import load_policy_metadata
+from examples.sft.train_geo_dit import (
+    GeoCacheDataset,
+    augment_rgb_photometric,
+    build_optimizer_param_groups,
+    cosine_warmup_lr,
+    save_geo_dit_checkpoint,
+)
+from rlinf.data.datasets.openpi_official.qtarget import RECIPE
+from rlinf.models.embodiment.geo_dit import (
+    GeoDitConfig,
+    GeoDitPolicy,
+    build_ext_target_channels,
+    compute_lighting_invariant_edge,
+    compute_rel_depth_and_normal,
+    dequantize_geo_i8,
+    quantize_geo_i8,
+)
+
+_TINY_DINOV2_CONFIG = {
+    "hidden_size": 128,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 4,
+    "mlp_ratio": 2,
+    "patch_size": 14,
+    "image_size": 224,
+    "num_channels": 3,
+}
+
+
+def _small_config(
+    *,
+    use_rgb: bool = True,
+    use_wrist_edge: bool = False,
+    freeze_dinov2: bool = False,
+    rgb_drop_prob: float = 0.30,
+) -> GeoDitConfig:
+    return GeoDitConfig(
+        geo_hw=(36, 48),
+        patch_size=12,
+        rgb_hw=(42, 56),
+        dim=128,
+        enc_layers=2,
+        dec_layers=2,
+        heads=4,
+        mlp_ratio=4.0,
+        use_wrist_edge=use_wrist_edge,
+        use_rgb=use_rgb,
+        dinov2_model_path=None,
+        dinov2_config=dict(_TINY_DINOV2_CONFIG) if use_rgb else None,
+        freeze_dinov2=freeze_dinov2,
+        rgb_drop_prob=rgb_drop_prob,
+    )
+
+
+def _sample_normalization_json() -> dict:
+    return {
+        "version": 2,
+        "target_recipe": dict(RECIPE),
+        "sampling_unit": "episode",
+        "action_horizon": 8,
+        "action_dim": 10,
+        "model_adapter": {"action_representation": "ee_local_delta_pose6d"},
+        "schemas": {
+            "molmobot": {
+                "weight": 1.0,
+                "robot_identity": {
+                    "robot_type": "franka_fr3",
+                    "gripper_type": "robotiq_2f85",
+                },
+                "state": {
+                    "q01": [-1.0] * 7 + [0.0],
+                    "q99": [1.0] * 7 + [0.085],
+                    "transform": "quantile",
+                },
+                "action": {
+                    "q01": [-0.1] * 3 + [-1.0] * 6 + [0.0],
+                    "q99": [0.1] * 3 + [1.0] * 6 + [1.0],
+                    "transform": "quantile",
+                },
+            }
+        },
+    }
+
+
+_DINOV2_BASE_CONFIG = {
+    "hidden_size": 768,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 12,
+    "mlp_ratio": 4,
+    "patch_size": 14,
+    "image_size": 518,
+    "num_channels": 3,
+}
+
+
+def test_default_v2_parameter_counts_rgb_and_zero_rgb():
+    # Use explicit DINOv2-Base config dict to avoid any host path dependency.
+    cfg_rgb = GeoDitConfig(use_rgb=True, dinov2_config=dict(_DINOV2_BASE_CONFIG))
+    m_rgb = GeoDitPolicy(cfg_rgb, load_pretrained=False)
+    total_rgb = sum(p.numel() for p in m_rgb.parameters())
+    dino_params = sum(p.numel() for p in m_rgb.dinov2.parameters())
+    enc_params = sum(p.numel() for p in m_rgb.encoder_blocks.parameters())
+    dec_params = sum(p.numel() for p in m_rgb.decoder_blocks.parameters())
+    assert 85_000_000 <= dino_params <= 88_000_000
+    assert 55_000_000 <= enc_params <= 58_000_000
+    assert 74_000_000 <= dec_params <= 77_000_000
+    assert 215_000_000 <= total_rgb <= 230_000_000
+    assert m_rgb.config.dinov2_config is not None
+    assert m_rgb.dinov2.embeddings.mask_token.requires_grad is False
+    assert cfg_rgb.geo_hw == (108, 192)
+    assert cfg_rgb.rgb_hw == (126, 224)
+    assert cfg_rgb.out_hw == (108, 192)
+    assert cfg_rgb.wri_channels == 4
+
+    cfg_zero_rgb = GeoDitConfig(use_rgb=False)
+    m_zero = GeoDitPolicy(cfg_zero_rgb)
+    total_zero = sum(p.numel() for p in m_zero.parameters())
+    assert m_zero.dinov2 is None and m_zero.vis_proj is None
+    assert 130_000_000 <= total_zero <= 145_000_000
+
+
+@pytest.mark.parametrize("use_rgb", [True, False])
+def test_forward_loss_and_backward_gradient_flow(use_rgb: bool):
+    torch.manual_seed(0)
+    cfg = _small_config(use_rgb=use_rgb, rgb_drop_prob=0.0)
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    b, h, w = 2, 36, 48
+    ext_geo = torch.randn(b, 6, h, w)
+    wri_geo = torch.randn(b, 4, h, w)
+    ext_rgb = torch.rand(b, 3, h, w) if use_rgb else None
+    wri_rgb = torch.rand(b, 3, h, w) if use_rgb else None
+    state = torch.randn(b, 8)
+    state_mask = torch.ones(b, 8, dtype=torch.bool)
+    actions = torch.randn(b, 8, 10)
+    action_mask = torch.ones(b, 8, 10, dtype=torch.bool)
+    action_mask[0, 5:] = False
+
+    # AdaLN-Zero init yields exact zero velocity on initial forward.
+    mem = model.encode_condition(
+        ext_geo, wri_geo, state, state_mask, ext_rgb=ext_rgb, wri_rgb=wri_rgb
+    )
+    v0 = model.decode_velocity(torch.randn(b, 8, 10), torch.full((b,), 0.5), mem)
+    assert torch.allclose(v0, torch.zeros_like(v0))
+
+    # Masked action positions must not affect loss.
+    noise = torch.randn_like(actions)
+    t = torch.tensor([0.3, 0.7])
+    loss_a, metrics = model.compute_loss(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        actions,
+        action_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        t=t,
+        noise=noise,
+    )
+    actions_perturbed = actions.clone()
+    actions_perturbed[0, 5:] = 999.0
+    loss_b, _ = model.compute_loss(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        actions_perturbed,
+        action_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        t=t,
+        noise=noise,
+    )
+    assert torch.allclose(loss_a, loss_b, atol=1e-6)
+    assert set(metrics.keys()) == {"loss", "position3", "rotation6", "gripper1"}
+    for val in metrics.values():
+        assert torch.isfinite(val)
+
+    # After 3 AdamW steps from AdaLN-Zero init, every active parameter receives finite grad.
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        loss, _ = model(
+            ext_geo,
+            wri_geo,
+            state,
+            state_mask,
+            actions,
+            action_mask,
+            ext_rgb=ext_rgb,
+            wri_rgb=wri_rgb,
+        )
+        loss.backward()
+        opt.step()
+
+    if use_rgb:
+        assert model.dinov2.embeddings.mask_token.requires_grad is False
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        assert param.grad is not None, f"Missing gradient on {name}"
+        assert torch.isfinite(param.grad).all(), f"Non-finite gradient on {name}"
+        assert param.grad.abs().sum().item() > 0.0, f"Zero gradient on {name}"
+
+
+def test_rgb_dropout_freeze_and_optimizer_param_groups():
+    torch.manual_seed(4)
+    cfg = _small_config(use_rgb=True, rgb_drop_prob=1.0)
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    b, h, w = 2, 36, 48
+    ext_geo = torch.randn(b, 6, h, w)
+    wri_geo = torch.randn(b, 4, h, w)
+    state = torch.randn(b, 8)
+    state_mask = torch.ones(b, 8, dtype=torch.bool)
+    rgb_a = torch.zeros(b, 3, h, w)
+    rgb_b = torch.ones(b, 3, h, w)
+
+    # During training with rgb_drop_prob=1.0, RGB is dropped -> identical to Zero-RGB.
+    model.train()
+    mem_drop_a = model.encode_condition(
+        ext_geo, wri_geo, state, state_mask, ext_rgb=rgb_a, wri_rgb=rgb_a
+    )
+    mem_drop_b = model.encode_condition(
+        ext_geo, wri_geo, state, state_mask, ext_rgb=rgb_b, wri_rgb=rgb_b
+    )
+    mem_none = model.encode_condition(ext_geo, wri_geo, state, state_mask)
+    assert torch.allclose(mem_drop_a, mem_drop_b, atol=1e-6)
+    assert torch.allclose(mem_drop_a, mem_none, atol=1e-6)
+
+    # During eval, rgb_drop_prob is inactive -> RGB actively modulates tokens.
+    model.eval()
+    mem_eval_a = model.encode_condition(
+        ext_geo, wri_geo, state, state_mask, ext_rgb=rgb_a, wri_rgb=rgb_a
+    )
+    mem_eval_b = model.encode_condition(
+        ext_geo, wri_geo, state, state_mask, ext_rgb=rgb_b, wri_rgb=rgb_b
+    )
+    assert not torch.allclose(mem_eval_a, mem_eval_b)
+
+    # Separate DINOv2 (0.1x) vs DiT (1.0x) param groups.
+    groups = build_optimizer_param_groups(
+        model, lr=3e-4, weight_decay=1e-2, dinov2_lr_scale=0.1
+    )
+    by_name = {g["name"]: g for g in groups}
+    assert by_name["dit_decay"]["lr"] == pytest.approx(3e-4)
+    assert by_name["dit_nodecay"]["weight_decay"] == 0.0
+    assert by_name["dinov2_decay"]["lr"] == pytest.approx(3e-5)
+    assert by_name["dinov2_nodecay"]["lr"] == pytest.approx(3e-5)
+
+    # Frozen DINOv2 stays in eval mode and is excluded from optimizer groups.
+    frozen = GeoDitPolicy(
+        _small_config(use_rgb=True, freeze_dinov2=True), load_pretrained=False
+    )
+    frozen.train()
+    assert not frozen.dinov2.training
+    assert all(not p.requires_grad for p in frozen.dinov2.parameters())
+    frozen_groups = build_optimizer_param_groups(
+        frozen, lr=3e-4, weight_decay=1e-2, dinov2_lr_scale=0.1
+    )
+    assert all(not g["name"].startswith("dinov2_") for g in frozen_groups)
+
+
+@pytest.mark.parametrize("use_rgb", [True, False])
+@pytest.mark.parametrize(
+    "hw,expected_tokens",
+    [
+        ((108, 192), 2 * (9 * 16) + 1),
+        ((144, 256), 2 * (12 * 22) + 1),
+        ((96, 144), 2 * (8 * 12) + 1),
+    ],
+)
+def test_2d_rope_arbitrary_resolutions(use_rgb: bool, hw, expected_tokens: int):
+    torch.manual_seed(1)
+    cfg = _small_config(use_rgb=use_rgb)
+    model = GeoDitPolicy(cfg, load_pretrained=False).eval()
+    b = 2
+    ext_geo = torch.randn(b, 6, hw[0], hw[1])
+    wri_geo = torch.randn(b, 4, hw[0], hw[1])
+    ext_rgb = torch.rand(b, 3, hw[0], hw[1]) if use_rgb else None
+    wri_rgb = torch.rand(b, 3, hw[0], hw[1]) if use_rgb else None
+    state = torch.randn(b, 8)
+    state_mask = torch.ones(b, 8, dtype=torch.bool)
+    actions = torch.randn(b, 8, 10)
+
+    mem = model.encode_condition(
+        ext_geo, wri_geo, state, state_mask, ext_rgb=ext_rgb, wri_rgb=wri_rgb
+    )
+    assert mem.shape == (b, expected_tokens, cfg.dim)
+    assert torch.isfinite(mem).all()
+
+    loss, _ = model.compute_loss(
+        ext_geo, wri_geo, state, state_mask, actions, ext_rgb=ext_rgb, wri_rgb=wri_rgb
+    )
+    assert torch.isfinite(loss)
+
+    pred = model.sample_actions(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        num_steps=4,
+    )
+    assert pred.shape == (b, 8, 10)
+    assert torch.isfinite(pred).all()
+
+
+def test_deterministic_sample_actions_and_encoder_called_once():
+    torch.manual_seed(2)
+    cfg = _small_config(use_rgb=True)
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.uniform_(-0.05, 0.05)
+    model.eval()
+
+    ext_geo = torch.randn(2, 6, 36, 48)
+    wri_geo = torch.randn(2, 4, 36, 48)
+    ext_rgb = torch.rand(2, 3, 36, 48)
+    wri_rgb = torch.rand(2, 3, 36, 48)
+    state = torch.randn(2, 8)
+    state_mask = torch.ones(2, 8, dtype=torch.bool)
+    noise = torch.randn(2, 8, 10)
+
+    counts = {"enc": 0, "dec": 0}
+    orig_enc = model.encode_condition
+    orig_dec = model.decode_velocity
+
+    def _wrapped_enc(*args, **kwargs):
+        counts["enc"] += 1
+        return orig_enc(*args, **kwargs)
+
+    def _wrapped_dec(*args, **kwargs):
+        counts["dec"] += 1
+        return orig_dec(*args, **kwargs)
+
+    model.encode_condition = _wrapped_enc
+    model.decode_velocity = _wrapped_dec
+
+    out1 = model.sample_actions(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        num_steps=10,
+        noise=noise,
+    )
+    assert counts == {"enc": 1, "dec": 10}
+
+    out2 = model.sample_actions(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        num_steps=10,
+        noise=noise,
+    )
+    assert torch.equal(out1, out2)
+
+    dropped_mask = state_mask.clone()
+    dropped_mask[:, :7] = False
+    out_masked = model.sample_actions(
+        ext_geo,
+        wri_geo,
+        state,
+        dropped_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        num_steps=10,
+        noise=noise,
+    )
+    assert not torch.allclose(out1, out_masked)
+
+
+def test_geometry_quantize_depth_normal_and_edge_invariance():
+    raw5 = torch.zeros(2, 5, 16, 24)
+    raw5[:, :3] = torch.tensor([0.0, 0.6, -0.8]).view(1, 3, 1, 1)
+    raw5[:, 3:4] = 2.0
+    raw5[:, 4:5] = -0.5
+    q5 = quantize_geo_i8(raw5)
+    assert q5.dtype == torch.int8
+    dq5 = dequantize_geo_i8(q5)
+    assert torch.allclose(dq5, raw5, atol=0.05)
+    assert dequantize_geo_i8(q5[0, :4]).shape == (4, 16, 24)
+
+    h, w = 48, 64
+    yy, xx = torch.meshgrid(
+        torch.linspace(0.5, 2.5, h), torch.linspace(0.5, 2.0, w), indexing="ij"
+    )
+    depth = yy + 0.5 * xx
+    normal = torch.stack([xx, yy, torch.ones_like(xx)], dim=-1)
+    mask = torch.ones((h, w), dtype=torch.bool)
+    mask[:4, :4] = False
+    depth_dirty = depth.clone()
+    depth_dirty[0, 0] = float("inf")
+    normal_dirty = normal.clone()
+    normal_dirty[0, 0] = float("nan")
+
+    n1, d1 = compute_rel_depth_and_normal(depth_dirty, normal_dirty, mask, (24, 32))
+    n2, d2 = compute_rel_depth_and_normal(
+        depth_dirty * 3.7, normal_dirty, mask, (24, 32)
+    )
+    assert n1.shape == (3, 24, 32) and d1.shape == (1, 24, 32)
+    assert torch.allclose(d1, d2, atol=1e-5)
+    assert torch.allclose(n1, n2, atol=1e-5)
+    norms = n1.norm(dim=0)
+    assert torch.allclose(
+        norms[norms > 0], torch.ones_like(norms[norms > 0]), atol=1e-5
+    )
+    assert d1.min().item() >= -4.0 and d1.max().item() <= 4.0
+
+    rgb = torch.zeros(48, 64, 3)
+    rgb[12:36, 16:48] = 80.0
+    rgb[20:28, 24:40] = 160.0
+    e_base = compute_lighting_invariant_edge(rgb, (24, 32))
+    e_scaled = compute_lighting_invariant_edge(rgb * 2.5 + 35.0, (24, 32))
+    assert e_base.shape == (1, 24, 32)
+    assert e_base.min().item() >= -1.0 and e_base.max().item() <= 1.0
+    assert torch.allclose(e_base, e_scaled, atol=1e-4)
+
+
+def test_build_ext_target_channels_dropout_jitter_blur_and_depth_diff():
+    h, w = 108, 192
+    normal = torch.zeros(3, h, w)
+    normal[2] = 1.0
+    rel_depth = torch.linspace(-2.0, 2.0, h).view(1, h, 1).expand(1, h, w).clone()
+    bbox = [0.25, 0.25, 0.55, 0.65]
+
+    clean = build_ext_target_channels(normal, rel_depth, bbox, augment=False)
+    assert clean.shape == (6, h, w)
+    assert torch.equal(clean[:3], normal)
+    assert torch.equal(clean[3:4], rel_depth)
+    diff = clean[4:5]
+    mask = clean[5:6]
+    assert mask.min().item() >= 0.0 and mask.max().item() <= 1.0
+    assert mask[0, int(0.45 * h), int(0.40 * w)].item() == pytest.approx(1.0)
+    assert diff[mask > 0.5].median().item() == pytest.approx(0.0, abs=1e-5)
+
+    none_out = build_ext_target_channels(normal, rel_depth, None)
+    drop_out = build_ext_target_channels(
+        normal, rel_depth, bbox, drop_prob=1.0, rng=np.random.default_rng(0)
+    )
+    assert torch.equal(none_out[4:6], torch.zeros(2, h, w))
+    assert torch.equal(drop_out[4:6], torch.zeros(2, h, w))
+
+    blur_out = build_ext_target_channels(
+        normal, rel_depth, bbox, blur_prob=1.0, rng=np.random.default_rng(1)
+    )
+    assert blur_out[5].sum().item() > mask.sum().item()
+
+    aug1 = build_ext_target_channels(
+        normal,
+        rel_depth,
+        bbox,
+        augment=True,
+        drop_prob=0.0,
+        rng=np.random.default_rng(7),
+    )
+    aug2 = build_ext_target_channels(
+        normal,
+        rel_depth,
+        bbox,
+        augment=True,
+        drop_prob=0.0,
+        rng=np.random.default_rng(7),
+    )
+    assert torch.equal(aug1, aug2)
+    assert not torch.allclose(aug1[5], mask)
+
+
+@pytest.mark.parametrize("use_rgb", [True, False])
+def test_checkpoint_round_trip_and_load_policy_metadata(tmp_path: Path, use_rgb: bool):
+    torch.manual_seed(3)
+    cfg = _small_config(use_rgb=use_rgb)
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.uniform_(-0.02, 0.02)
+    model.eval()
+
+    assets = {
+        "version": 1,
+        "recipe": dict(RECIPE),
+        "normalization": _sample_normalization_json(),
+        "image_keys": ["base_0_rgb", "left_wrist_0_rgb", "base_1_rgb"],
+    }
+    ckpt_dir = save_geo_dit_checkpoint(tmp_path, 500, model, cfg, assets)
+    assert (ckpt_dir / "CHECKPOINT_COMPLETE.json").is_file()
+    assert (ckpt_dir / "actor/config.json").is_file()
+    assert (ckpt_dir / "actor/canonical_qtarget.json").is_file()
+    assert (ckpt_dir / "actor/upstream_assets/canonical_qtarget.json").is_file()
+    assert (ckpt_dir / "actor/model_state_dict/full_weights.pt").is_file()
+
+    cfg_disk = json.loads((ckpt_dir / "actor/config.json").read_text(encoding="utf-8"))
+    assert cfg_disk["model_type"] == "GeoDitPolicy"
+    assert cfg_disk["use_rgb"] is use_rgb
+
+    loaded_assets, meta, is_fallback = load_policy_metadata(ckpt_dir)
+    assert not is_fallback
+    assert loaded_assets["normalization"]["action_dim"] == 10
+    assert meta["action_horizon"] == 8
+    assert meta["action_dim"] == 10
+    assert meta["action_representation"] == "ee_local_delta_pose6d"
+
+    reloaded = GeoDitPolicy.from_checkpoint(ckpt_dir, device="cpu").eval()
+    ext_geo = torch.randn(1, 6, 36, 48)
+    wri_geo = torch.randn(1, 4, 36, 48)
+    ext_rgb = torch.rand(1, 3, 36, 48) if use_rgb else None
+    wri_rgb = torch.rand(1, 3, 36, 48) if use_rgb else None
+    state = torch.randn(1, 8)
+    state_mask = torch.ones(1, 8, dtype=torch.bool)
+    noise = torch.randn(1, 8, 10)
+    out_orig = model.sample_actions(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        num_steps=5,
+        noise=noise,
+    )
+    out_reload = reloaded.sample_actions(
+        ext_geo,
+        wri_geo,
+        state,
+        state_mask,
+        ext_rgb=ext_rgb,
+        wri_rgb=wri_rgb,
+        num_steps=5,
+        noise=noise,
+    )
+    assert torch.equal(out_orig, out_reload)
+
+
+def test_geo_cache_dataset_v2_rgb_and_photometric_aug(tmp_path: Path):
+    dataset_dir = tmp_path / "dataset"
+    cache_dir = tmp_path / "cache"
+    dataset_dir.mkdir()
+    cache_dir.mkdir()
+
+    frames = 12
+    h, w = 24, 36
+    parquet_path = dataset_dir / "ep0.parquet"
+    action_rows = [[0.01 * i] * 7 + [float(i >= 6)] for i in range(frames)]
+    state_rows = [
+        [0.01 * i] * 7 + [0.08 * (1.0 - float(i >= 6))] for i in range(frames)
+    ]
+    mask_rows = [[True] * 8 for _ in range(frames)]
+    table = pa.table(
+        {
+            "action": pa.array(action_rows, type=pa.list_(pa.float32(), 8)),
+            "observation.state": pa.array(state_rows, type=pa.list_(pa.float32(), 8)),
+            "observation.state_mask": pa.array(mask_rows, type=pa.list_(pa.bool_(), 8)),
+        }
+    )
+    pq.write_table(table, parquet_path)
+
+    (dataset_dir / "normalization.json").write_text(
+        json.dumps(_sample_normalization_json()), encoding="utf-8"
+    )
+    train_row = {
+        "catalog_id": "d18:ep_0000",
+        "schema_id": "molmobot",
+        "data_file": str(parquet_path),
+        "row_offset": 0,
+        "frames": frames,
+        "core_range": [0, frames],
+        "anchor_indices": list(range(frames)),
+        "fps": 15.0,
+    }
+    (dataset_dir / "train.jsonl").write_text(
+        json.dumps(train_row) + "\n", encoding="utf-8"
+    )
+
+    for view in ("primary", "aux", "wrist"):
+        geo = np.zeros((frames, 4, h, w), dtype=np.int8)
+        geo[:, 2] = 127
+        (cache_dir / f"shard_000_{view}.i8").write_bytes(geo.tobytes())
+        rgb = np.zeros((frames, 3, h, w), dtype=np.uint8)
+        rgb[:, 0] = 200
+        rgb[:, 1] = 100
+        rgb[:, 2] = 50
+        (cache_dir / f"shard_000_{view}_rgb.u8").write_bytes(rgb.tobytes())
+
+    ep_idx = {
+        "shard_id": 0,
+        "ep_idx": 0,
+        "catalog_id": "d18:ep_0000",
+        "episode_id": "ep_0000",
+        "data_file": str(parquet_path),
+        "frames": frames,
+        "shard_frame_offset": 0,
+        "bbox_primary_xyxy": [0.2, 0.2, 0.6, 0.6],
+        "bbox_aux_xyxy": [0.3, 0.3, 0.7, 0.7],
+        "valid_bbox": True,
+    }
+    (cache_dir / "episode_index.jsonl").write_text(
+        json.dumps(ep_idx) + "\n", encoding="utf-8"
+    )
+    manifest = {
+        "version": 2,
+        "geo_hw": [h, w],
+        "channels": {
+            "primary": ["nx", "ny", "nz", "rel_depth"],
+            "aux": ["nx", "ny", "nz", "rel_depth"],
+            "wrist": ["nx", "ny", "nz", "rel_depth"],
+            "primary_rgb": ["r", "g", "b"],
+            "aux_rgb": ["r", "g", "b"],
+            "wrist_rgb": ["r", "g", "b"],
+        },
+        "shards": [{"shard_id": 0, "total_frames": frames}],
+        "complete": True,
+    }
+    (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Photometric aug produces valid [0, 1] RGB and exact grayscale when gray_prob=1.0.
+    raw_rgb = np.stack(
+        [np.full((h, w), 0.8), np.full((h, w), 0.4), np.full((h, w), 0.2)], axis=0
+    ).astype(np.float32)
+    aug_gray = augment_rgb_photometric(raw_rgb, np.random.default_rng(0), gray_prob=1.0)
+    assert aug_gray.shape == (3, h, w)
+    assert 0.0 <= aug_gray.min() <= aug_gray.max() <= 1.0
+    assert np.allclose(aug_gray[0], aug_gray[1]) and np.allclose(
+        aug_gray[1], aug_gray[2]
+    )
+
+    ds_rgb = GeoCacheDataset(
+        cache_dir,
+        dataset_dir,
+        use_rgb=True,
+        use_wrist_edge=False,
+        state_qpos_dropout_prob=1.0,
+        bbox_augment=False,
+        rgb_augment=True,
+    )
+    assert len(ds_rgb) == frames
+    sample = ds_rgb[2]
+    assert sample["ext_geo"].shape == (6, h, w)
+    assert sample["wri_geo"].shape == (4, h, w)
+    assert sample["ext_rgb"].shape == (3, h, w)
+    assert sample["wri_rgb"].shape == (3, h, w)
+    assert (
+        0.0 <= sample["ext_rgb"].min().item() <= sample["ext_rgb"].max().item() <= 1.0
+    )
+    # Geometry normals are untouched by RGB photometric aug.
+    assert torch.allclose(sample["ext_geo"][2], torch.ones(h, w))
+    assert sample["state"].shape == (8,)
+    assert sample["actions"].shape == (8, 10)
+    assert sample["action_mask"].shape == (8, 10)
+    assert torch.equal(sample["state"][:7], torch.zeros(7))
+    assert not bool(sample["state_mask"][:7].any())
+    assert bool(sample["state_mask"][7])
+
+    # Zero-RGB mode omits ext_rgb / wri_rgb keys cleanly.
+    ds_zero = GeoCacheDataset(cache_dir, dataset_dir, use_rgb=False, bbox_augment=False)
+    sample_zero = ds_zero[2]
+    assert "ext_rgb" not in sample_zero and "wri_rgb" not in sample_zero
+
+    assert cosine_warmup_lr(250, 3e-4, 1e-5, 500, 1000) == pytest.approx(1.5e-4)
+    assert cosine_warmup_lr(500, 3e-4, 1e-5, 500, 1000) == pytest.approx(3e-4)
+    assert cosine_warmup_lr(1000, 3e-4, 1e-5, 500, 1000) == pytest.approx(1e-5)
