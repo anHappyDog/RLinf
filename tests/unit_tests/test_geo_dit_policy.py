@@ -121,6 +121,7 @@ def _write_tiny_geo_dit_ckpt(
     use_robot_frame: bool = False,
     use_ee_plucker: bool = False,
     plucker_frame: str = "base",
+    ext_mode: str = "plucker_moge",
     state_representation: str = "qpos8",
     nonzero_weights: bool = False,
 ) -> None:
@@ -150,6 +151,7 @@ def _write_tiny_geo_dit_ckpt(
         use_robot_frame=use_robot_frame,
         use_ee_plucker=use_ee_plucker,
         plucker_frame=plucker_frame,
+        ext_mode=ext_mode,
         state_representation=state_representation,
         use_wrist_edge=use_wrist_edge,
         use_rgb=use_rgb,
@@ -374,6 +376,31 @@ def test_apply_geo_diagnostics() -> None:
     assert torch.all(ext9_zm[:, 4:6] == 0.0)
     assert torch.equal(ext9_zm[:, 6:9], ext9_orig[:, 6:9])
     assert torch.equal(ext9, ext9_orig)
+
+    # 8ch plucker_only: FLATTEN_3D zeros ray+d_perp (0:6) keeping mask (6:8); ZERO_MASK zeros 6:8.
+    ext8 = torch.arange(1, 1 + 2 * 8 * 4 * 4, dtype=torch.float32).reshape(2, 8, 4, 4)
+    ext8_orig = ext8.clone()
+    ext8_flat, _ = apply_geo_diagnostics(ext8, wri, flatten_3d=True, zero_mask=False)
+    assert torch.all(ext8_flat[:, 0:6] == 0.0)
+    assert torch.equal(ext8_flat[:, 6:8], ext8_orig[:, 6:8])
+    ext8_zm, _ = apply_geo_diagnostics(ext8, wri, flatten_3d=False, zero_mask=True)
+    assert torch.equal(ext8_zm[:, 0:6], ext8_orig[:, 0:6])
+    assert torch.all(ext8_zm[:, 6:8] == 0.0)
+    assert torch.equal(ext8, ext8_orig)
+
+    # 11ch plucker_rgb: FLATTEN_3D zeros ray+d_perp (3:9) keeping rgb (0:3) & mask (9:11); ZERO_MASK zeros 9:11.
+    ext11 = torch.arange(1, 1 + 2 * 11 * 4 * 4, dtype=torch.float32).reshape(
+        2, 11, 4, 4
+    )
+    ext11_orig = ext11.clone()
+    ext11_flat, _ = apply_geo_diagnostics(ext11, wri, flatten_3d=True, zero_mask=False)
+    assert torch.equal(ext11_flat[:, 0:3], ext11_orig[:, 0:3])
+    assert torch.all(ext11_flat[:, 3:9] == 0.0)
+    assert torch.equal(ext11_flat[:, 9:11], ext11_orig[:, 9:11])
+    ext11_zm, _ = apply_geo_diagnostics(ext11, wri, flatten_3d=False, zero_mask=True)
+    assert torch.equal(ext11_zm[:, 0:9], ext11_orig[:, 0:9])
+    assert torch.all(ext11_zm[:, 9:11] == 0.0)
+    assert torch.equal(ext11, ext11_orig)
 
 
 def test_moge2_runner_skips_scale_head_and_pads_fixed_batch() -> None:
@@ -1248,6 +1275,195 @@ def test_geo_dit_vla_sim_policy_v41_ee_local_yaw_invariance(
         assert np.allclose(cap_orig["state"][0].numpy(), exp_s_ok, atol=1e-6)
         assert np.allclose(cap_masked["state"][0].numpy(), exp_s_masked, atol=1e-6)
         assert out_masked.shape == (1, 8, 10) and np.isfinite(out_masked).all()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_geo_dit_vla_sim_policy_v42_ext_modes_skip_ext_moge2_and_rgb_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify plucker_only/plucker_rgb skip external MoGe-2, match RGB parity, and preserve SE(2) yaw."""
+    from rlinf.models.embodiment.geo_dit import normalize_ext_rgb_to_geo
+
+    ckpt_only = tmp_path / "geo_dit_v42_plucker_only"
+    ckpt_rgb = tmp_path / "geo_dit_v42_plucker_rgb"
+    ckpt_moge = tmp_path / "geo_dit_v42_plucker_moge"
+    for ckpt_dir, mode in (
+        (ckpt_only, "plucker_only"),
+        (ckpt_rgb, "plucker_rgb"),
+        (ckpt_moge, "plucker_moge"),
+    ):
+        _write_tiny_geo_dit_ckpt(
+            ckpt_dir,
+            use_rgb=False,
+            use_wrist_edge=False,
+            use_robot_frame=False,
+            use_ee_plucker=True,
+            plucker_frame="ee_local",
+            ext_mode=mode,
+            state_representation="ee_grav_grip",
+            nonzero_weights=True,
+        )
+
+    server, _, url = _make_fake_vllm_server(['{"bbox_2d": [200, 200, 600, 600]}'])
+    raw_models: list[_FakeRawMoGe2] = []
+
+    def _fake_load_moge2(
+        model_path: Any,
+        device: Any,
+        *,
+        num_tokens: int = 768,
+        compile_enabled: bool = True,
+        pad_batch: int = 0,
+    ) -> _MoGe2Runner:
+        del model_path
+        raw = _FakeRawMoGe2()
+        raw_models.append(raw)
+        return _MoGe2Runner(
+            raw,
+            device=device,
+            num_tokens=num_tokens,
+            compile_enabled=compile_enabled,
+            pad_batch=pad_batch,
+            recover_fn=_fake_recover_focal_shift,
+        )
+
+    monkeypatch.setattr(geo_dit_policy, "_load_moge2_model", _fake_load_moge2)
+    monkeypatch.setenv("RLINF_BRAIN_VLLM_URL", url)
+    monkeypatch.setenv("RLINF_BRAIN_REFRESH_EVERY", "0")
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_FLATTEN_3D", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_MASK", raising=False)
+    monkeypatch.delenv("RLINF_GEODIT_DIAG_ZERO_RGB", raising=False)
+
+    cam_ext_mat = np.array(
+        [
+            [0.0, 0.0, 1.0, -0.5],
+            [-1.0, 0.0, 0.0, 0.12],
+            [0.0, -1.0, 0.0, 0.62],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    cam_wri_mat = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.45],
+            [0.0, -1.0, 0.0, -0.04],
+            [0.0, 0.0, -1.0, 0.40],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    ee_rot_mat = np.array(
+        [
+            [0.93937271, 0.0, 0.34289781],
+            [0.0, -1.0, 0.0],
+            [0.34289781, 0.0, -0.93937271],
+        ],
+        dtype=np.float64,
+    )
+    ee_pos_vec = np.array([0.46, 0.05, 0.35], dtype=np.float64)
+    r_z = np.array(
+        [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    shift = np.array([1.2, -0.8, 0.5], dtype=np.float64)
+    t_se2 = np.eye(4, dtype=np.float64)
+    t_se2[:3, :3] = r_z
+    t_se2[:3, 3] = shift
+
+    base_obs = _make_raw_obs(9)
+
+    def _obs_with(
+        ext_m: np.ndarray, wri_m: np.ndarray, pos_v: np.ndarray, rot_m: np.ndarray
+    ) -> dict[str, Any]:
+        return {
+            "raw_images": dict(base_obs["raw_images"]),
+            "state": base_obs["state"].copy(),
+            "state_mask": np.array([False] * 7 + [True], dtype=bool),
+            "prompt": base_obs["prompt"],
+            "camera_info": {
+                "base_0_rgb": {
+                    "cam2base_cv": ext_m.tolist(),
+                    "intrinsics": [480.0, 480.0, 320.0, 180.0],
+                    "image_size": [640, 360],
+                },
+                "left_wrist_0_rgb": {
+                    "cam2base_cv": wri_m.tolist(),
+                    "intrinsics": [454.0, 454.0, 320.0, 180.0],
+                    "image_size": [640, 360],
+                },
+            },
+            "ee_pose_base": {"pos": pos_v.tolist(), "rot": rot_m.tolist()},
+        }
+
+    obs_orig = _obs_with(cam_ext_mat, cam_wri_mat, ee_pos_vec, ee_rot_mat)
+    obs_yaw = _obs_with(
+        t_se2 @ cam_ext_mat,
+        t_se2 @ cam_wri_mat,
+        r_z @ ee_pos_vec + shift,
+        r_z @ ee_rot_mat,
+    )
+
+    try:
+        # 1) plucker_only: 1 MoGe-2 call (wrist only), 8ch ext_geo, exact yaw invariance.
+        p_only = GeoDitVlaSimPolicy(
+            ckpt_only, device="cpu", exec_chunk=8, num_steps=3, precision="fp32"
+        )
+        raw_only = raw_models[-1]
+        assert p_only.ext_mode == "plucker_only"
+        assert p_only.metadata["ext_mode"] == "plucker_only"
+        captured_only: list[torch.Tensor] = []
+        orig_sample_only = p_only.model.sample_actions
+        monkeypatch.setattr(
+            p_only.model,
+            "sample_actions",
+            lambda ext_geo, wri_geo, state, state_mask=None, **kw: (
+                captured_only.append(ext_geo.clone()),
+                orig_sample_only(ext_geo, wri_geo, state, state_mask, **kw),
+            )[1],
+        )
+        out_only_0 = p_only.predict_batch([obs_orig], ["c_only"], [0], eval_seed=17)
+        assert len(raw_only.seen_calls) == 1  # Wrist only! External skipped!
+        out_only_yaw = p_only.predict_batch([obs_yaw], ["c_only"], [0], eval_seed=17)
+        assert len(raw_only.seen_calls) == 2
+        assert captured_only[0].shape == (1, 8, 24, 24)
+        assert torch.allclose(captured_only[0], captured_only[1], atol=1e-5)
+        assert np.allclose(out_only_0, out_only_yaw, atol=1e-5)
+
+        # 2) plucker_rgb: 1 MoGe-2 call (wrist only), 11ch ext_geo with exact [-1, 1] RGB parity.
+        p_rgb = GeoDitVlaSimPolicy(
+            ckpt_rgb, device="cpu", exec_chunk=8, num_steps=3, precision="fp32"
+        )
+        raw_rgb = raw_models[-1]
+        assert p_rgb.ext_mode == "plucker_rgb"
+        assert p_rgb.metadata["ext_mode"] == "plucker_rgb"
+        captured_rgb: list[torch.Tensor] = []
+        orig_sample_rgb = p_rgb.model.sample_actions
+        monkeypatch.setattr(
+            p_rgb.model,
+            "sample_actions",
+            lambda ext_geo, wri_geo, state, state_mask=None, **kw: (
+                captured_rgb.append(ext_geo.clone()),
+                orig_sample_rgb(ext_geo, wri_geo, state, state_mask, **kw),
+            )[1],
+        )
+        out_rgb = p_rgb.predict_batch([obs_orig], ["c_rgb"], [0], eval_seed=17)
+        assert out_rgb.shape == (1, 8, 10) and np.isfinite(out_rgb).all()
+        assert len(raw_rgb.seen_calls) == 1  # Wrist only! External skipped!
+        assert captured_rgb[0].shape == (1, 11, 24, 24)
+        exp_rgb = normalize_ext_rgb_to_geo(
+            obs_orig["raw_images"]["base_0_rgb"], p_rgb.geo_hw
+        )
+        assert torch.allclose(captured_rgb[0][0, :3], exp_rgb, atol=1e-6)
+        assert torch.allclose(captured_rgb[0][0, 3:], captured_only[0][0], atol=1e-6)
+
+        # 3) Control: plucker_moge still runs 2 MoGe-2 calls (external + wrist).
+        p_moge = GeoDitVlaSimPolicy(
+            ckpt_moge, device="cpu", exec_chunk=8, num_steps=2, precision="fp32"
+        )
+        raw_moge = raw_models[-1]
+        p_moge.predict_batch([obs_orig], ["c_moge"], [0], eval_seed=17)
+        assert len(raw_moge.seen_calls) == 2
     finally:
         server.shutdown()
         server.server_close()

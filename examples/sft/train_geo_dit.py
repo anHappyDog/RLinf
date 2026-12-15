@@ -52,6 +52,7 @@ from rlinf.models.embodiment.geo_dit import (  # noqa: E402
     apply_ext_bg_geometry_dropout,
     build_ee_grav_grip_state,
     build_ee_rot6d_grip_state,
+    build_ext_plucker_channels,
     build_ext_target_channels,
     compose_cam2ee_cv,
     compose_wrist_cam2base_cv,
@@ -288,6 +289,7 @@ class GeoCacheDataset(Dataset):
         use_robot_frame: bool = False,
         use_ee_plucker: bool = False,
         plucker_frame: str = "base",
+        ext_mode: str = "plucker_moge",
         use_wrist_edge: bool = False,
         state_representation: str = "qpos8",
         ee_rot_noise_std: float = 0.02,
@@ -308,6 +310,7 @@ class GeoCacheDataset(Dataset):
         self.use_robot_frame = bool(use_robot_frame)
         self.use_ee_plucker = bool(use_ee_plucker)
         self.plucker_frame = str(plucker_frame)
+        self.ext_mode = str(ext_mode)
         self.use_wrist_edge = bool(use_wrist_edge)
         self.state_representation = str(state_representation)
         self.ee_rot_noise_std = float(ee_rot_noise_std)
@@ -320,6 +323,22 @@ class GeoCacheDataset(Dataset):
             )
         if self.plucker_frame == "ee_local" and not self.use_ee_plucker:
             raise ValueError("plucker_frame='ee_local' requires use_ee_plucker=True")
+        if self.ext_mode not in ("plucker_moge", "plucker_only", "plucker_rgb"):
+            raise ValueError(
+                "Expected ext_mode in ('plucker_moge', 'plucker_only', 'plucker_rgb'), "
+                f"got {self.ext_mode!r}"
+            )
+        if self.ext_mode != "plucker_moge" and not self.use_ee_plucker:
+            raise ValueError(f"ext_mode={self.ext_mode!r} requires use_ee_plucker=True")
+        if self.ext_mode != "plucker_moge" and (
+            self.ext_normal_drop_prob > 0.0 or self.ext_bg_drop_prob > 0.0
+        ):
+            raise ValueError(
+                "ext_normal_drop_prob and ext_bg_drop_prob require "
+                f"ext_mode='plucker_moge', got ext_mode={self.ext_mode!r} "
+                f"(ext_normal_drop_prob={self.ext_normal_drop_prob}, "
+                f"ext_bg_drop_prob={self.ext_bg_drop_prob})"
+            )
         if self.use_ee_plucker and self.use_robot_frame:
             raise ValueError(
                 "use_ee_plucker and use_robot_frame are mutually exclusive"
@@ -625,9 +644,6 @@ class GeoCacheDataset(Dataset):
         shard_id = ep["shard_id"]
         shard_pos = ep["shard_frame_offset"] + frame
 
-        ext_raw = dequantize_geo_i8(
-            np.array(self._get_geo_memmap(shard_id, ext_view)[shard_pos], copy=True)
-        )
         if self.use_ee_plucker:
             assert fk_result is not None
             link7_pos, link7_rot, ee_pos, ee_rot = fk_result
@@ -639,18 +655,46 @@ class GeoCacheDataset(Dataset):
             else:
                 ext_cam_mat = cam_mat
                 ee_origin = ee_pos
-            ext_geo = transform_ext_geo_to_ee_plucker(
-                ext_raw[:3],
-                ext_raw[3:4],
-                bbox,
-                cam2base_cv=ext_cam_mat,
-                intrinsics=cam_intr,
-                calib_size=ep["calib_size"],
-                ee_pos_base=ee_origin,
-                augment=self.bbox_augment,
-                rng=rng,
-            )
+            if self.ext_mode == "plucker_moge":
+                ext_raw = dequantize_geo_i8(
+                    np.array(
+                        self._get_geo_memmap(shard_id, ext_view)[shard_pos], copy=True
+                    )
+                )
+                ext_geo = transform_ext_geo_to_ee_plucker(
+                    ext_raw[:3],
+                    ext_raw[3:4],
+                    bbox,
+                    cam2base_cv=ext_cam_mat,
+                    intrinsics=cam_intr,
+                    calib_size=ep["calib_size"],
+                    ee_pos_base=ee_origin,
+                    augment=self.bbox_augment,
+                    rng=rng,
+                )
+            else:
+                ext_rgb_u8: np.ndarray | None = None
+                if self.ext_mode == "plucker_rgb":
+                    ext_rgb_u8 = np.array(
+                        self._get_rgb_memmap(shard_id, ext_view)[shard_pos], copy=True
+                    )
+                    if self.rgb_layout == "hwc":
+                        ext_rgb_u8 = np.transpose(ext_rgb_u8, (2, 0, 1))
+                ext_geo = build_ext_plucker_channels(
+                    bbox,
+                    self.geo_hw,
+                    cam2base_cv=ext_cam_mat,
+                    intrinsics=cam_intr,
+                    calib_size=ep["calib_size"],
+                    ee_pos_base=ee_origin,
+                    ext_rgb=ext_rgb_u8,
+                    augment=self.bbox_augment,
+                    rng=rng,
+                )
         elif self.use_robot_frame:
+            ext_raw = dequantize_geo_i8(
+                np.array(self._get_geo_memmap(shard_id, ext_view)[shard_pos], copy=True)
+            )
             cam_mat = ep["aux_cam2base_cv"] if use_aux else ep["primary_cam2base_cv"]
             cam_intr = ep["aux_intrinsics"] if use_aux else ep["primary_intrinsics"]
             ext_geo = transform_ext_geo_to_robot_frame(
@@ -664,6 +708,9 @@ class GeoCacheDataset(Dataset):
                 rng=rng,
             )
         else:
+            ext_raw = dequantize_geo_i8(
+                np.array(self._get_geo_memmap(shard_id, ext_view)[shard_pos], copy=True)
+            )
             ext_geo = build_ext_target_channels(
                 ext_raw[:3],
                 ext_raw[3:4],
@@ -824,6 +871,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--use-robot-frame", action="store_true")
     ap.add_argument("--use-ee-plucker", action="store_true")
     ap.add_argument("--plucker-frame", choices=["base", "ee_local"], default="base")
+    ap.add_argument(
+        "--ext-mode",
+        choices=["plucker_moge", "plucker_only", "plucker_rgb"],
+        default="plucker_moge",
+    )
     ap.add_argument("--use-wrist-edge", action="store_true")
     ap.add_argument("--use-qk-norm", action="store_true")
     ap.add_argument(
@@ -907,6 +959,7 @@ def main(argv: list[str] | None = None) -> None:
         use_robot_frame=args.use_robot_frame,
         use_ee_plucker=args.use_ee_plucker,
         plucker_frame=args.plucker_frame,
+        ext_mode=args.ext_mode,
         use_wrist_edge=args.use_wrist_edge,
         state_representation=args.state_representation,
         ee_rot_noise_std=args.ee_rot_noise_std,
@@ -924,6 +977,7 @@ def main(argv: list[str] | None = None) -> None:
     if not (0.0 <= args.ema_decay < 1.0):
         raise ValueError(f"Expected ema_decay in [0, 1), got {args.ema_decay}")
     state_dim_map = {"qpos8": 8, "ee_rot6d_grip": 7, "ee_grav_grip": 4}
+    ext_ch_map = {"plucker_moge": 12, "plucker_only": 8, "plucker_rgb": 11}
     model_cfg = GeoDitConfig(
         geo_hw=dataset.geo_hw,
         patch_size=args.patch_size,
@@ -933,11 +987,16 @@ def main(argv: list[str] | None = None) -> None:
         dec_layers=args.dec_layers,
         heads=args.heads,
         mlp_ratio=args.mlp_ratio,
-        ext_channels=12 if args.use_ee_plucker else (9 if args.use_robot_frame else 6),
+        ext_channels=(
+            ext_ch_map[args.ext_mode]
+            if args.use_ee_plucker
+            else (9 if args.use_robot_frame else 6)
+        ),
         wri_channels=10 if args.use_ee_plucker else (5 if args.use_wrist_edge else 4),
         use_robot_frame=args.use_robot_frame,
         use_ee_plucker=args.use_ee_plucker,
         plucker_frame=args.plucker_frame,
+        ext_mode=args.ext_mode,
         use_wrist_edge=args.use_wrist_edge,
         use_qk_norm=args.use_qk_norm,
         state_representation=args.state_representation,
@@ -972,8 +1031,8 @@ def main(argv: list[str] | None = None) -> None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info(
             "GeoDitPolicy ready: params=%.2fM (trainable=%.2fM), use_rgb=%s, "
-            "ee_plucker=%s, plucker_frame=%s, ext_normal_drop=%.2f, ext_bg_drop=%.2f, "
-            "qk_norm=%s, state=%s, conv_stem=%s, view_bias=%s, "
+            "ee_plucker=%s, plucker_frame=%s, ext_mode=%s, ext_normal_drop=%.2f, "
+            "ext_bg_drop=%.2f, qk_norm=%s, state=%s, conv_stem=%s, view_bias=%s, "
             "num_t=%d, loss=%s, ema=%.4f, beta2=%.3f, world=%d, gbs=%d, mbs=%d, "
             "accum=%d, samples=%d",
             n_params / 1e6,
@@ -981,6 +1040,7 @@ def main(argv: list[str] | None = None) -> None:
             args.use_rgb,
             args.use_ee_plucker,
             args.plucker_frame,
+            args.ext_mode,
             args.ext_normal_drop_prob,
             args.ext_bg_drop_prob,
             args.use_qk_norm,

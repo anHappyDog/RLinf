@@ -261,11 +261,16 @@ def apply_geo_diagnostics(
     flatten_3d: bool = False,
     zero_mask: bool = False,
 ) -> tuple[Any, Any]:
-    """Apply causal ablations to ``ext_geo`` (6, 9, or 12ch) and ``wri_geo`` (4, 5, or 10ch).
+    """Apply causal ablations to ``ext_geo`` (6/8/9/11/12ch) and ``wri_geo`` (4/5/10ch).
 
-    Channel layout: ``ext_geo=[normal(0:3), rel_depth(3), depth_diff(4), target_mask(5),
-    optional ray_base(6:9), optional d_perp(9:12)]``, ``wri_geo=[normal(0:3), rel_depth(3),
-    optional edge(4) | optional ray_base(4:7) + d_perp(7:10)]``.
+    Channel layouts:
+    - MoGe ``ext_geo`` (6/9/12ch): ``[normal(0:3), rel_depth(3), depth_diff(4),
+      target_mask(5), optional ray_base(6:9), optional d_perp(9:12)]``.
+    - ``plucker_only`` (8ch): ``[ray_ee(0:3), d_perp_ee(3:6), target_mask(6:8)]``.
+    - ``plucker_rgb`` (11ch): ``[rgb_norm(0:3), ray_ee(3:6), d_perp_ee(6:9),
+      target_mask(9:11)]``.
+    - ``wri_geo`` (4/5/10ch): ``[normal(0:3), rel_depth(3),
+      optional edge(4) | optional ray_base(4:7) + d_perp(7:10)]``.
     """
     if not flatten_3d and not zero_mask:
         return ext_geo, wri_geo
@@ -275,15 +280,24 @@ def apply_geo_diagnostics(
     wri_out = (
         wri_geo.clone() if hasattr(wri_geo, "clone") else np.array(wri_geo, copy=True)
     )
+    ext_ch = int(ext_out.shape[-3])
     if flatten_3d:
-        ext_out[..., 0:5, :, :] = 0.0
-        if ext_out.shape[-3] > 6:
-            ext_out[..., 6:, :, :] = 0.0
+        if ext_ch == 8:
+            ext_out[..., 0:6, :, :] = 0.0
+        elif ext_ch == 11:
+            ext_out[..., 3:9, :, :] = 0.0
+        else:
+            ext_out[..., 0:5, :, :] = 0.0
+            if ext_ch > 6:
+                ext_out[..., 6:, :, :] = 0.0
         wri_out[..., 0:4, :, :] = 0.0
         if wri_out.shape[-3] >= 10:
             wri_out[..., 4:, :, :] = 0.0
     if zero_mask:
-        ext_out[..., 4:6, :, :] = 0.0
+        if ext_ch in (8, 11):
+            ext_out[..., -2:, :, :] = 0.0
+        else:
+            ext_out[..., 4:6, :, :] = 0.0
     return ext_out, wri_out
 
 
@@ -560,6 +574,12 @@ class GeoDitVlaSimPolicy:
                 f"Unsupported GeoDit plucker_frame={self.plucker_frame!r}; "
                 "expected 'base' or 'ee_local'"
             )
+        self.ext_mode = str(getattr(self.model.config, "ext_mode", "plucker_moge"))
+        if self.ext_mode not in ("plucker_moge", "plucker_only", "plucker_rgb"):
+            raise ValueError(
+                f"Unsupported GeoDit ext_mode={self.ext_mode!r}; "
+                "expected 'plucker_moge', 'plucker_only', or 'plucker_rgb'"
+            )
         self.state_representation = str(
             getattr(self.model.config, "state_representation", "qpos8")
         )
@@ -613,6 +633,7 @@ class GeoDitVlaSimPolicy:
             "use_robot_frame": self.use_robot_frame,
             "use_ee_plucker": self.use_ee_plucker,
             "plucker_frame": self.plucker_frame,
+            "ext_mode": self.ext_mode,
             "state_representation": self.state_representation,
             "use_wrist_edge": self.use_wrist_edge,
             "use_rgb": self.use_rgb,
@@ -686,10 +707,15 @@ class GeoDitVlaSimPolicy:
             case_ids,
             generations,
         )
-        ext_norm, ext_depth = self._encode_moge2_base(ext_rgbs)
+        need_ext_moge = (not self.use_ee_plucker) or (self.ext_mode == "plucker_moge")
+        ext_norm: Any = None
+        ext_depth: Any = None
+        if need_ext_moge:
+            ext_norm, ext_depth = self._encode_moge2_base(ext_rgbs)
         wri_norm, wri_depth = self._encode_moge2_base(wri_rgbs)
         if self.use_ee_plucker:
             from rlinf.models.embodiment.geo_dit import (
+                build_ext_plucker_channels,
                 compose_cam2ee_cv,
                 transform_ext_geo_to_ee_plucker,
                 transform_wri_geo_to_ee_plucker,
@@ -716,18 +742,35 @@ class GeoDitVlaSimPolicy:
                     ext_cam_mat = ext_cam["cam2base_cv"]
                     wri_cam_mat = wri_cam["cam2base_cv"]
                     ee_origin = ee_pose["pos"]
-                ext_items.append(
-                    transform_ext_geo_to_ee_plucker(
-                        ext_norm[i],
-                        ext_depth[i],
-                        bbox,
-                        cam2base_cv=ext_cam_mat,
-                        intrinsics=ext_cam["intrinsics"],
-                        calib_size=ext_cam["image_size"],
-                        ee_pos_base=ee_origin,
-                        augment=False,
+                if self.ext_mode == "plucker_moge":
+                    ext_items.append(
+                        transform_ext_geo_to_ee_plucker(
+                            ext_norm[i],
+                            ext_depth[i],
+                            bbox,
+                            cam2base_cv=ext_cam_mat,
+                            intrinsics=ext_cam["intrinsics"],
+                            calib_size=ext_cam["image_size"],
+                            ee_pos_base=ee_origin,
+                            augment=False,
+                        )
                     )
-                )
+                else:
+                    ext_items.append(
+                        build_ext_plucker_channels(
+                            bbox,
+                            self.geo_hw,
+                            cam2base_cv=ext_cam_mat,
+                            intrinsics=ext_cam["intrinsics"],
+                            calib_size=ext_cam["image_size"],
+                            ee_pos_base=ee_origin,
+                            ext_rgb=(
+                                ext_rgbs[i] if self.ext_mode == "plucker_rgb" else None
+                            ),
+                            augment=False,
+                            device=self.device,
+                        )
+                    )
                 wri_items.append(
                     transform_wri_geo_to_ee_plucker(
                         wri_norm[i],

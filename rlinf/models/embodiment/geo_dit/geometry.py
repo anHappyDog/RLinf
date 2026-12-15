@@ -225,6 +225,63 @@ def _resolve_scale_bounds(
     return DEFAULT_SCALE_JITTER if augment else None
 
 
+def _resolve_bbox_pixels(
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    h: int,
+    w: int,
+    *,
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> tuple[float, float, float, float, float] | None:
+    """Resolve (possibly augmented) bbox to ``(px1, py1, px2, py2, sigma)`` or ``None``."""
+    if bbox_xyxy is None:
+        return None
+    box = np.asarray(bbox_xyxy, dtype=np.float64).reshape(-1)
+    if box.shape != (4,) or not np.isfinite(box).all():
+        return None
+    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    eff_jitter = (
+        DEFAULT_JITTER_PX if (augment and jitter_px == 0.0) else float(jitter_px)
+    )
+    eff_scale = _resolve_scale_bounds(scale_jitter, augment)
+    eff_blur = DEFAULT_BLUR_PROB if (augment and blur_prob == 0.0) else float(blur_prob)
+    eff_drop = DEFAULT_DROP_PROB if (augment and drop_prob == 0.0) else float(drop_prob)
+    gen = rng if rng is not None else np.random.default_rng()
+
+    if eff_drop > 0.0 and float(gen.random()) < eff_drop:
+        return None
+
+    cx = 0.5 * (x1 + x2) * w
+    cy = 0.5 * (y1 + y2) * h
+    bw = (x2 - x1) * w
+    bh = (y2 - y1) * h
+
+    if eff_jitter > 0.0:
+        cx += float(gen.uniform(-eff_jitter, eff_jitter)) * (w / _REF_WIDTH)
+        cy += float(gen.uniform(-eff_jitter, eff_jitter)) * (h / _REF_HEIGHT)
+    if eff_scale is not None:
+        bw = max(bw * float(gen.uniform(eff_scale[0], eff_scale[1])), 1.0)
+        bh = max(bh * float(gen.uniform(eff_scale[0], eff_scale[1])), 1.0)
+
+    px1 = max(0.0, cx - 0.5 * bw)
+    px2 = min(float(w), cx + 0.5 * bw)
+    py1 = max(0.0, cy - 0.5 * bh)
+    py2 = min(float(h), cy + 0.5 * bh)
+    if px2 <= px1 + 1e-4 or py2 <= py1 + 1e-4:
+        return None
+
+    soft = eff_blur > 0.0 and float(gen.random()) < eff_blur
+    sigma = max(3.0, 0.08 * min(h, w)) if soft else max(1.0, 0.02 * min(h, w))
+    return (px1, py1, px2, py2, sigma)
+
+
 def build_ext_target_channels(
     normal: torch.Tensor | np.ndarray,
     rel_depth: torch.Tensor | np.ndarray,
@@ -264,53 +321,26 @@ def build_ext_target_channels(
     def _assemble(diff: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         return torch.cat((norm_t, depth_t, diff, mask), dim=0)
 
-    if bbox_xyxy is None:
-        return _assemble(zeros, zeros)
-    box = np.asarray(bbox_xyxy, dtype=np.float64).reshape(-1)
-    if box.shape != (4,) or not np.isfinite(box).all():
-        return _assemble(zeros, zeros)
-    x1, y1, x2, y2 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-    if x2 <= x1 or y2 <= y1:
-        return _assemble(zeros, zeros)
-
-    eff_jitter = (
-        DEFAULT_JITTER_PX if (augment and jitter_px == 0.0) else float(jitter_px)
+    resolved = _resolve_bbox_pixels(
+        bbox_xyxy,
+        h,
+        w,
+        augment=augment,
+        jitter_px=jitter_px,
+        scale_jitter=scale_jitter,
+        blur_prob=blur_prob,
+        drop_prob=drop_prob,
+        rng=rng,
     )
-    eff_scale = _resolve_scale_bounds(scale_jitter, augment)
-    eff_blur = DEFAULT_BLUR_PROB if (augment and blur_prob == 0.0) else float(blur_prob)
-    eff_drop = DEFAULT_DROP_PROB if (augment and drop_prob == 0.0) else float(drop_prob)
-    gen = rng if rng is not None else np.random.default_rng()
-
-    if eff_drop > 0.0 and float(gen.random()) < eff_drop:
+    if resolved is None:
         return _assemble(zeros, zeros)
 
-    cx = 0.5 * (x1 + x2) * w
-    cy = 0.5 * (y1 + y2) * h
-    bw = (x2 - x1) * w
-    bh = (y2 - y1) * h
-
-    if eff_jitter > 0.0:
-        cx += float(gen.uniform(-eff_jitter, eff_jitter)) * (w / _REF_WIDTH)
-        cy += float(gen.uniform(-eff_jitter, eff_jitter)) * (h / _REF_HEIGHT)
-    if eff_scale is not None:
-        bw = max(bw * float(gen.uniform(eff_scale[0], eff_scale[1])), 1.0)
-        bh = max(bh * float(gen.uniform(eff_scale[0], eff_scale[1])), 1.0)
-
-    px1 = max(0.0, cx - 0.5 * bw)
-    px2 = min(float(w), cx + 0.5 * bw)
-    py1 = max(0.0, cy - 0.5 * bh)
-    py2 = min(float(h), cy + 0.5 * bh)
-    if px2 <= px1 + 1e-4 or py2 <= py1 + 1e-4:
-        return _assemble(zeros, zeros)
-
+    px1, py1, px2, py2, sigma = resolved
     ys = torch.arange(h, device=depth_t.device, dtype=torch.float32).view(h, 1) + 0.5
     xs = torch.arange(w, device=depth_t.device, dtype=torch.float32).view(1, w) + 0.5
     dx_out = (px1 - xs).clamp_min(0.0) + (xs - px2).clamp_min(0.0)
     dy_out = (py1 - ys).clamp_min(0.0) + (ys - py2).clamp_min(0.0)
     dist = torch.sqrt(dx_out * dx_out + dy_out * dy_out)
-
-    soft = eff_blur > 0.0 and float(gen.random()) < eff_blur
-    sigma = max(3.0, 0.08 * min(h, w)) if soft else max(1.0, 0.02 * min(h, w))
     target_mask = torch.exp(-0.5 * (dist / sigma).pow(2)).unsqueeze(0)
 
     inside = target_mask > 0.5
@@ -319,6 +349,104 @@ def build_ext_target_channels(
     target_med = depth_t[inside].median()
     depth_diff = (depth_t - target_med).clamp(-REL_DEPTH_CLIP, REL_DEPTH_CLIP)
     return _assemble(depth_diff, target_mask)
+
+
+def normalize_ext_rgb_to_geo(
+    rgb: torch.Tensor | np.ndarray,
+    out_hw: tuple[int, int],
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Normalize uint8 RGB ``[3, H, W]`` or ``[H, W, 3]`` into ``[-1, 1]`` float32 at ``out_hw``."""
+    if isinstance(rgb, np.ndarray):
+        if rgb.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 RGB array, got dtype={rgb.dtype}")
+        t = torch.from_numpy(np.ascontiguousarray(rgb))
+    elif isinstance(rgb, torch.Tensor):
+        if rgb.dtype != torch.uint8:
+            raise ValueError(f"Expected uint8 RGB tensor, got dtype={rgb.dtype}")
+        t = rgb
+    else:
+        raise ValueError(f"Expected uint8 ndarray or Tensor, got {type(rgb).__name__}")
+    if device is not None:
+        t = t.to(device=device)
+    if t.ndim != 3:
+        raise ValueError(
+            f"Expected 3D RGB [3, H, W] or [H, W, 3], got {tuple(t.shape)}"
+        )
+    if t.shape[0] == 3 and t.shape[2] != 3:
+        chw = t
+    elif t.shape[2] == 3 and t.shape[0] != 3:
+        chw = t.permute(2, 0, 1)
+    elif t.shape[0] == 3:
+        chw = t
+    else:
+        raise ValueError(f"Expected 3 RGB channels in dim 0 or 2, got {tuple(t.shape)}")
+    target_hw = (int(out_hw[0]), int(out_hw[1]))
+    if target_hw[0] <= 0 or target_hw[1] <= 0:
+        raise ValueError(f"Expected positive out_hw (H, W), got {target_hw}")
+    x = chw.to(dtype=torch.float32) / 127.5 - 1.0
+    if tuple(x.shape[-2:]) != target_hw:
+        x = F.interpolate(
+            x.unsqueeze(0),
+            size=target_hw,
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        ).squeeze(0)
+    return x.clamp(-1.0, 1.0)
+
+
+def render_target_mask_channels(
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    out_hw: tuple[int, int],
+    *,
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Render 2ch pure-2D target bbox mask ``[2, H, W]`` without depth.
+
+    Channel 0 is the soft-edge box support mask (matching ``build_ext_target_channels``);
+    channel 1 is an anisotropic Gaussian centered at the box centroid. Both channels
+    are zero when ``bbox_xyxy`` is missing, invalid, or dropped.
+    """
+    h, w = int(out_hw[0]), int(out_hw[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"Expected positive out_hw (H, W), got {(h, w)}")
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    resolved = _resolve_bbox_pixels(
+        bbox_xyxy,
+        h,
+        w,
+        augment=augment,
+        jitter_px=jitter_px,
+        scale_jitter=scale_jitter,
+        blur_prob=blur_prob,
+        drop_prob=drop_prob,
+        rng=rng,
+    )
+    if resolved is None:
+        return torch.zeros((2, h, w), device=dev, dtype=torch.float32)
+
+    px1, py1, px2, py2, sigma = resolved
+    ys = torch.arange(h, device=dev, dtype=torch.float32).view(h, 1) + 0.5
+    xs = torch.arange(w, device=dev, dtype=torch.float32).view(1, w) + 0.5
+    dx_out = (px1 - xs).clamp_min(0.0) + (xs - px2).clamp_min(0.0)
+    dy_out = (py1 - ys).clamp_min(0.0) + (ys - py2).clamp_min(0.0)
+    dist = torch.sqrt(dx_out * dx_out + dy_out * dy_out)
+    box_mask = torch.exp(-0.5 * (dist / sigma).pow(2))
+
+    cx = 0.5 * (px1 + px2)
+    cy = 0.5 * (py1 + py2)
+    sx = max(0.25 * (px2 - px1), 1.0)
+    sy = max(0.25 * (py2 - py1), 1.0)
+    center_gauss = torch.exp(-0.5 * (((xs - cx) / sx).pow(2) + ((ys - cy) / sy).pow(2)))
+    return torch.stack((box_mask, center_gauss), dim=0)
 
 
 def _extract_rot3x3(
@@ -533,6 +661,51 @@ def transform_ext_geo_to_ee_plucker(
         cam2base_cv, intrinsics, calib_size, (h, w), ee_pos_base, device=depth_t.device
     )
     return torch.cat((ext6, ray_base, d_perp_ee), dim=0)
+
+
+def build_ext_plucker_channels(
+    bbox_xyxy: Sequence[float] | np.ndarray | torch.Tensor | None,
+    out_hw: tuple[int, int],
+    *,
+    cam2base_cv: torch.Tensor | np.ndarray | Sequence[Sequence[float]],
+    intrinsics: Sequence[float] | np.ndarray | torch.Tensor,
+    calib_size: tuple[int, int] | Sequence[int],
+    ee_pos_base: Sequence[float] | np.ndarray | torch.Tensor,
+    ext_rgb: torch.Tensor | np.ndarray | None = None,
+    augment: bool = False,
+    jitter_px: float = 0.0,
+    scale_jitter: float | tuple[float, float] = 0.0,
+    blur_prob: float = 0.0,
+    drop_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Build MoGe-free EE-centric Plucker ``ext_geo`` (8ch or 11ch with RGB).
+
+    Channel layout:
+    - ``ext_rgb is None`` (``plucker_only``, ``[8, H, W]``):
+      ``[ray_ee(0:3), d_perp_ee(3:6), target_mask(6:8)]``.
+    - ``ext_rgb is not None`` (``plucker_rgb``, ``[11, H, W]``):
+      ``[rgb_norm(0:3), ray_ee(3:6), d_perp_ee(6:9), target_mask(9:11)]``.
+    """
+    ray_ee, d_perp_ee = compute_ee_plucker_rays(
+        cam2base_cv, intrinsics, calib_size, out_hw, ee_pos_base, device=device
+    )
+    target_mask = render_target_mask_channels(
+        bbox_xyxy,
+        out_hw,
+        augment=augment,
+        jitter_px=jitter_px,
+        scale_jitter=scale_jitter,
+        blur_prob=blur_prob,
+        drop_prob=drop_prob,
+        rng=rng,
+        device=ray_ee.device,
+    )
+    if ext_rgb is not None:
+        rgb_norm = normalize_ext_rgb_to_geo(ext_rgb, out_hw, device=ray_ee.device)
+        return torch.cat((rgb_norm, ray_ee, d_perp_ee, target_mask), dim=0)
+    return torch.cat((ray_ee, d_perp_ee, target_mask), dim=0)
 
 
 def transform_wri_geo_to_ee_plucker(

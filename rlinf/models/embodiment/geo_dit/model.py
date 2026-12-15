@@ -31,6 +31,11 @@ _TIME_EMBED_DIM = 256
 _ROPE_SPAN = 16.0
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
+_EXT_MODE_CHANNELS = {
+    "plucker_moge": 12,
+    "plucker_only": 8,
+    "plucker_rgb": 11,
+}
 
 
 @dataclass
@@ -50,6 +55,7 @@ class GeoDitConfig:
     use_robot_frame: bool = False
     use_ee_plucker: bool = False
     plucker_frame: str = "base"
+    ext_mode: str = "plucker_moge"
     use_wrist_edge: bool = False
     use_qk_norm: bool = False
     state_representation: str = "qpos8"
@@ -77,6 +83,12 @@ class GeoDitConfig:
             )
         if self.plucker_frame == "ee_local" and not self.use_ee_plucker:
             raise ValueError("plucker_frame='ee_local' requires use_ee_plucker=True")
+        if self.ext_mode not in _EXT_MODE_CHANNELS:
+            raise ValueError(
+                f"Expected ext_mode in {tuple(_EXT_MODE_CHANNELS)}, got {self.ext_mode!r}"
+            )
+        if self.ext_mode != "plucker_moge" and not self.use_ee_plucker:
+            raise ValueError(f"ext_mode={self.ext_mode!r} requires use_ee_plucker=True")
         if self.use_ee_plucker and self.use_robot_frame:
             raise ValueError(
                 "use_ee_plucker and use_robot_frame are mutually exclusive"
@@ -84,10 +96,20 @@ class GeoDitConfig:
         if self.use_ee_plucker and self.use_wrist_edge:
             raise ValueError("use_ee_plucker and use_wrist_edge are mutually exclusive")
         if self.use_ee_plucker:
+            expected_ext = _EXT_MODE_CHANNELS[self.ext_mode]
             if self.ext_channels == 6:
-                self.ext_channels = 12
+                self.ext_channels = expected_ext
+            elif self.ext_channels != expected_ext:
+                raise ValueError(
+                    f"ext_mode={self.ext_mode!r} with use_ee_plucker=True requires "
+                    f"ext_channels={expected_ext}, got {self.ext_channels}"
+                )
             if self.wri_channels == 4:
                 self.wri_channels = 10
+            elif self.wri_channels != 10:
+                raise ValueError(
+                    f"use_ee_plucker=True requires wri_channels=10, got {self.wri_channels}"
+                )
         else:
             if self.use_robot_frame and self.ext_channels == 6:
                 self.ext_channels = 9
