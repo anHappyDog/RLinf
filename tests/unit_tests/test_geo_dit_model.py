@@ -28,9 +28,11 @@ import torch
 from evaluations.vla_sim.policy import load_policy_metadata
 from examples.sft.train_geo_dit import (
     GeoCacheDataset,
+    WeightEma,
     augment_rgb_photometric,
     build_optimizer_param_groups,
     cosine_warmup_lr,
+    parse_args,
     save_geo_dit_checkpoint,
 )
 from rlinf.data.datasets.openpi_official.qtarget import RECIPE
@@ -1057,3 +1059,298 @@ def test_geo_cache_dataset_v3_robot_frame_and_missing_cameras(tmp_path: Path):
         bbox_augment=False,
     )
     assert torch.equal(ds_inline[1]["ext_geo"], sample_p["ext_geo"])
+
+
+@pytest.mark.parametrize(
+    "hw,expected_grid",
+    [
+        ((108, 192), (14, 24)),
+        ((144, 144), (18, 18)),
+        ((96, 128), (12, 16)),
+    ],
+)
+def test_conv_patch_stem_arbitrary_resolutions_and_validation(
+    hw: tuple[int, int], expected_grid: tuple[int, int]
+):
+    with pytest.raises(ValueError, match="divisible by 4"):
+        GeoDitConfig(patch_size=10, use_conv_stem=True, use_rgb=False)
+
+    torch.manual_seed(21)
+    cfg = GeoDitConfig(
+        geo_hw=hw,
+        patch_size=8,
+        dim=128,
+        enc_layers=2,
+        dec_layers=2,
+        heads=4,
+        use_rgb=False,
+        use_robot_frame=True,
+        use_wrist_edge=True,
+        use_conv_stem=True,
+    )
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    b = 2
+    ext_geo = torch.randn(b, 9, hw[0], hw[1])
+    wri_geo = torch.randn(b, 5, hw[0], hw[1])
+    state = torch.randn(b, 8)
+    state_mask = torch.ones(b, 8, dtype=torch.bool)
+    actions = torch.randn(b, 8, 10)
+
+    mem = model.encode_condition(ext_geo, wri_geo, state, state_mask)
+    expected_tokens = 2 * (expected_grid[0] * expected_grid[1]) + 1
+    assert mem.shape == (b, expected_tokens, cfg.dim)
+    assert torch.isfinite(mem).all()
+
+    loss, _ = model.compute_loss(ext_geo, wri_geo, state, state_mask, actions)
+    assert torch.isfinite(loss)
+    pred = model.sample_actions(ext_geo, wri_geo, state, state_mask, num_steps=3)
+    assert pred.shape == (b, 8, 10) and torch.isfinite(pred).all()
+
+
+def test_time_view_bias_zero_init_grad_flow_and_round_trip(tmp_path: Path):
+    torch.manual_seed(22)
+    base_cfg = _small_config(use_rgb=False)
+    bias_cfg = GeoDitConfig.from_dict(
+        {**base_cfg.to_dict(), "use_time_view_bias": True}
+    )
+    base = GeoDitPolicy(base_cfg, load_pretrained=False)
+    with_bias = GeoDitPolicy(bias_cfg, load_pretrained=False)
+
+    # Give all shared parameters identical non-zero weights while keeping time_view_bias zero.
+    with torch.no_grad():
+        for p in base.parameters():
+            p.uniform_(-0.05, 0.05)
+    missing, unexpected = with_bias.load_state_dict(base.state_dict(), strict=False)
+    assert not unexpected
+    assert len(missing) == 2 * bias_cfg.dec_layers
+    for block in with_bias.decoder_blocks:
+        assert block.time_view_bias is not None
+        assert torch.equal(
+            block.time_view_bias.weight, torch.zeros_like(block.time_view_bias.weight)
+        )
+        assert torch.equal(
+            block.time_view_bias.bias, torch.zeros_like(block.time_view_bias.bias)
+        )
+
+    base.eval()
+    with_bias.eval()
+    ext_geo = torch.randn(2, 6, 36, 48)
+    wri_geo = torch.randn(2, 4, 36, 48)
+    state = torch.randn(2, 8)
+    state_mask = torch.ones(2, 8, dtype=torch.bool)
+    noise = torch.randn(2, 8, 10)
+    out_base = base.sample_actions(
+        ext_geo, wri_geo, state, state_mask, num_steps=4, noise=noise
+    )
+    out_bias = with_bias.sample_actions(
+        ext_geo, wri_geo, state, state_mask, num_steps=4, noise=noise
+    )
+    assert torch.allclose(out_base, out_bias, atol=1e-5)
+
+    # Verify non-zero gradients flow into time_view_bias.weight and .bias.
+    with_bias.train()
+    actions = torch.randn(2, 8, 10)
+    loss, _ = with_bias.compute_loss(ext_geo, wri_geo, state, state_mask, actions)
+    loss.backward()
+    for block in with_bias.decoder_blocks:
+        assert block.time_view_bias is not None
+        assert block.time_view_bias.weight.grad is not None
+        assert torch.isfinite(block.time_view_bias.weight.grad).all()
+        assert block.time_view_bias.weight.grad.abs().sum().item() > 0.0
+        assert block.time_view_bias.bias.grad.abs().sum().item() > 0.0
+
+    # Non-zero time_view_bias modulates predictions and survives checkpoint round-trip.
+    with torch.no_grad():
+        for block in with_bias.decoder_blocks:
+            block.time_view_bias.weight.uniform_(-0.2, 0.2)
+    with_bias.eval()
+    out_mod = with_bias.sample_actions(
+        ext_geo, wri_geo, state, state_mask, num_steps=4, noise=noise
+    )
+    assert not torch.allclose(out_base, out_mod)
+
+    assets = {
+        "version": 1,
+        "recipe": dict(RECIPE),
+        "normalization": _sample_normalization_json(),
+    }
+    ckpt_dir = save_geo_dit_checkpoint(tmp_path, 250, with_bias, bias_cfg, assets)
+    reloaded = GeoDitPolicy.from_checkpoint(ckpt_dir, device="cpu").eval()
+    assert reloaded.config.use_time_view_bias is True
+    out_reload = reloaded.sample_actions(
+        ext_geo, wri_geo, state, state_mask, num_steps=4, noise=noise
+    )
+    assert torch.equal(out_mod, out_reload)
+
+
+def test_multi_t_stratified_fm_and_subspace_loss_balance():
+    torch.manual_seed(23)
+    k = 8
+    cfg = GeoDitConfig(
+        geo_hw=(32, 32),
+        patch_size=8,
+        dim=128,
+        enc_layers=2,
+        dec_layers=2,
+        heads=4,
+        use_rgb=False,
+        use_conv_stem=True,
+        use_time_view_bias=True,
+        time_sampling="uniform_stratified",
+        num_t_samples=k,
+        loss_balance="subspace",
+    )
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+    b = 3
+    ext_geo = torch.randn(b, 6, 32, 32)
+    wri_geo = torch.randn(b, 4, 32, 32)
+    state = torch.randn(b, 8)
+    state_mask = torch.ones(b, 8, dtype=torch.bool)
+    actions = torch.randn(b, 8, 10)
+    action_mask = torch.ones(b, 8, 10, dtype=torch.bool)
+    action_mask[0, 6:] = False
+
+    seen: dict[str, object] = {"enc": 0, "dec": 0, "t": None, "mem_shape": None}
+    orig_enc = model.encode_condition
+    orig_dec = model.decode_velocity
+
+    def _spy_enc(*args, **kwargs):
+        seen["enc"] = int(seen["enc"]) + 1
+        return orig_enc(*args, **kwargs)
+
+    def _spy_dec(x_t, t, mem, **kwargs):
+        seen["dec"] = int(seen["dec"]) + 1
+        seen["t"] = t.detach().clone()
+        seen["mem_shape"] = tuple(mem.shape)
+        return orig_dec(x_t, t, mem, **kwargs)
+
+    model.encode_condition = _spy_enc
+    model.decode_velocity = _spy_dec
+
+    loss, metrics = model.compute_loss(
+        ext_geo, wri_geo, state, state_mask, actions, action_mask
+    )
+    assert seen["enc"] == 1
+    assert seen["dec"] == 1
+    assert seen["mem_shape"][0] == b * k
+    t_bk = seen["t"].view(b, k)
+    for j in range(k):
+        lo = max(1e-4, j / float(k)) - 1e-6
+        hi = min(1.0 - 1e-4, (j + 1) / float(k)) + 1e-6
+        assert bool(((t_bk[:, j] >= lo) & (t_bk[:, j] <= hi)).all())
+
+    # Subspace-balanced loss equals exact (pos3 + rot6 + grip1) / 3.
+    expected_sub = (
+        metrics["position3"] + metrics["rotation6"] + metrics["gripper1"]
+    ) / 3.0
+    assert torch.allclose(loss.detach(), expected_sub, atol=1e-6)
+
+    loss.backward()
+    for name, param in model.named_parameters():
+        if param.grad is not None:
+            assert torch.isfinite(param.grad).all(), f"Non-finite grad on {name}"
+
+    # Partial empty subspace mask (gripper masked out -> average over pos3 & rot6 only).
+    no_grip_mask = torch.ones(b, 8, 10, dtype=torch.bool)
+    no_grip_mask[:, :, 9:10] = False
+    loss_ng, metrics_ng = model.compute_loss(
+        ext_geo, wri_geo, state, state_mask, actions, no_grip_mask
+    )
+    expected_ng = 0.5 * (metrics_ng["position3"] + metrics_ng["rotation6"])
+    assert torch.allclose(loss_ng.detach(), expected_ng, atol=1e-6)
+
+    # Stratified logit_normal also covers ordered quantiles with finite loss.
+    cfg_ln = GeoDitConfig.from_dict({**cfg.to_dict(), "time_sampling": "logit_normal"})
+    model_ln = GeoDitPolicy(cfg_ln, load_pretrained=False)
+    loss_ln, _ = model_ln.compute_loss(ext_geo, wri_geo, state, state_mask, actions)
+    assert torch.isfinite(loss_ln)
+
+
+def test_ema_update_checkpoint_round_trip_and_legacy_compat(tmp_path: Path):
+    # Legacy v2/v3 config without v3.5 keys deserializes to exact defaults.
+    legacy = GeoDitConfig().to_dict()
+    for key in ("use_conv_stem", "use_time_view_bias", "num_t_samples", "loss_balance"):
+        legacy.pop(key)
+    restored = GeoDitConfig.from_dict(legacy)
+    assert restored.use_conv_stem is False
+    assert restored.use_time_view_bias is False
+    assert restored.num_t_samples == 1
+    assert restored.loss_balance == "element"
+
+    # CLI parser accepts all v3.5 flags with expected defaults & overrides.
+    args_default = parse_args(
+        ["--cache-dir", "/tmp/c", "--dataset-dir", "/tmp/d", "--output-dir", "/tmp/o"]
+    )
+    assert args_default.use_conv_stem is False
+    assert args_default.use_time_view_bias is False
+    assert args_default.num_t_samples == 1
+    assert args_default.loss_balance == "element"
+    assert args_default.ema_decay == 0.0
+    assert args_default.adam_beta2 == pytest.approx(0.95)
+
+    args_v35 = parse_args(
+        [
+            "--cache-dir",
+            "/tmp/c",
+            "--dataset-dir",
+            "/tmp/d",
+            "--output-dir",
+            "/tmp/o",
+            "--use-conv-stem",
+            "--use-time-view-bias",
+            "--num-t-samples",
+            "8",
+            "--loss-balance",
+            "subspace",
+            "--time-sampling",
+            "uniform_stratified",
+            "--ema-decay",
+            "0.999",
+            "--adam-beta2",
+            "0.995",
+        ]
+    )
+    assert args_v35.use_conv_stem is True
+    assert args_v35.use_time_view_bias is True
+    assert args_v35.num_t_samples == 8
+    assert args_v35.loss_balance == "subspace"
+    assert args_v35.time_sampling == "uniform_stratified"
+    assert args_v35.ema_decay == pytest.approx(0.999)
+    assert args_v35.adam_beta2 == pytest.approx(0.995)
+
+    # WeightEma warmup math + _orig_mod unwrapping + EMA primary checkpoint save/load.
+    torch.manual_seed(24)
+    cfg = _small_config(use_rgb=False)
+    model = GeoDitPolicy(cfg, load_pretrained=False)
+
+    class _CompileStub(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module) -> None:
+            super().__init__()
+            self._orig_mod = inner
+
+    wrapped = _CompileStub(model)
+    ema = WeightEma(wrapped, decay=0.999)
+    init_view = model.view_emb.detach().clone()
+
+    with torch.no_grad():
+        model.view_emb.fill_(2.0)
+    d1 = ema.update(wrapped, step=1)
+    assert d1 == pytest.approx(2.0 / 11.0)
+    expected_step1 = d1 * init_view + (1.0 - d1) * torch.full_like(init_view, 2.0)
+    assert torch.allclose(ema.shadow["view_emb"], expected_step1, atol=1e-6)
+
+    # Saving with ema writes EMA weights (not live model weights) as full_weights.pt.
+    assets = {
+        "version": 1,
+        "recipe": dict(RECIPE),
+        "normalization": _sample_normalization_json(),
+    }
+    ckpt_dir = save_geo_dit_checkpoint(tmp_path, 500, wrapped, cfg, assets, ema=ema)
+    marker = json.loads(
+        (ckpt_dir / "CHECKPOINT_COMPLETE.json").read_text(encoding="utf-8")
+    )
+    assert marker["ema_decay"] == pytest.approx(0.999)
+
+    reloaded = GeoDitPolicy.from_checkpoint(ckpt_dir, device="cpu")
+    assert torch.allclose(reloaded.view_emb, expected_step1, atol=1e-6)
+    assert not torch.allclose(reloaded.view_emb, model.view_emb)

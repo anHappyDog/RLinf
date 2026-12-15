@@ -58,6 +58,10 @@ class GeoDitConfig:
     action_horizon: int = 8
     action_dim: int = 10
     time_sampling: str = "logit_normal"
+    use_conv_stem: bool = False
+    use_time_view_bias: bool = False
+    num_t_samples: int = 1
+    loss_balance: str = "element"
 
     def __post_init__(self) -> None:
         self.geo_hw = (int(self.geo_hw[0]), int(self.geo_hw[1]))
@@ -68,6 +72,16 @@ class GeoDitConfig:
             self.wri_channels = 5
         if self.patch_size <= 0:
             raise ValueError(f"Expected positive patch_size, got {self.patch_size}")
+        if self.use_conv_stem:
+            if self.patch_size % 4 != 0:
+                raise ValueError(
+                    f"use_conv_stem=True requires patch_size divisible by 4, got {self.patch_size}"
+                )
+            mid = min(self.dim // 2, 256)
+            if mid <= 0 or mid % 8 != 0:
+                raise ValueError(
+                    f"use_conv_stem=True requires min(dim // 2, 256) divisible by 8, got {mid}"
+                )
         if self.dim % self.heads != 0:
             raise ValueError(
                 f"Expected dim ({self.dim}) divisible by heads ({self.heads})"
@@ -79,9 +93,18 @@ class GeoDitConfig:
             raise ValueError(
                 f"Expected rgb_drop_prob in [0, 1], got {self.rgb_drop_prob}"
             )
-        if self.time_sampling not in ("logit_normal", "uniform"):
+        if self.time_sampling not in ("logit_normal", "uniform", "uniform_stratified"):
             raise ValueError(
-                f"Expected time_sampling in ('logit_normal', 'uniform'), got {self.time_sampling!r}"
+                "Expected time_sampling in ('logit_normal', 'uniform', "
+                f"'uniform_stratified'), got {self.time_sampling!r}"
+            )
+        if self.num_t_samples <= 0:
+            raise ValueError(
+                f"Expected positive num_t_samples, got {self.num_t_samples}"
+            )
+        if self.loss_balance not in ("element", "subspace"):
+            raise ValueError(
+                f"Expected loss_balance in ('element', 'subspace'), got {self.loss_balance!r}"
             )
 
     @property
@@ -194,6 +217,27 @@ def _build_dinov2(cfg: GeoDitConfig, *, load_pretrained: bool) -> nn.Module:
     return Dinov2Model(dino_cfg)
 
 
+class _ConvPatchStem(nn.Module):
+    """Residual convolutional patch stem preserving exact ``(H // p, W // p)`` grid."""
+
+    def __init__(self, in_ch: int, dim: int, patch_size: int) -> None:
+        super().__init__()
+        mid = min(dim // 2, 256)
+        self.in_channels = in_ch
+        self.conv1 = nn.Conv2d(in_ch, mid, kernel_size=3, stride=2, padding=1)
+        self.norm1 = nn.GroupNorm(8, mid)
+        self.conv2 = nn.Conv2d(mid, mid, kernel_size=3, stride=1, padding=1)
+        self.norm2 = nn.GroupNorm(8, mid)
+        self.proj = nn.Conv2d(
+            mid, dim, kernel_size=patch_size // 2, stride=patch_size // 2
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.silu(self.norm1(self.conv1(x)))
+        h = h + F.silu(self.norm2(self.conv2(h)))
+        return self.proj(h)
+
+
 class _Mlp(nn.Module):
     def __init__(self, dim: int, mlp_ratio: float) -> None:
         super().__init__()
@@ -233,7 +277,14 @@ class _EncoderBlock(nn.Module):
 
 
 class _DecoderBlock(nn.Module):
-    def __init__(self, dim: int, heads: int, mlp_ratio: float) -> None:
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        mlp_ratio: float,
+        *,
+        use_time_view_bias: bool = False,
+    ) -> None:
         super().__init__()
         self.heads = heads
         self.head_dim = dim // heads
@@ -246,11 +297,40 @@ class _DecoderBlock(nn.Module):
         self.ca_q = nn.Linear(dim, dim)
         self.ca_kv = nn.Linear(dim, 2 * dim)
         self.ca_proj = nn.Linear(dim, dim)
+        self.time_view_bias: nn.Linear | None = None
+        if use_time_view_bias:
+            self.time_view_bias = nn.Linear(_TIME_EMBED_DIM, heads * 3)
+            nn.init.zeros_(self.time_view_bias.weight)
+            nn.init.zeros_(self.time_view_bias.bias)
         self.norm_mlp = nn.LayerNorm(dim, elementwise_affine=False)
         self.mlp = _Mlp(dim, mlp_ratio)
 
+    def build_view_bias(
+        self,
+        t_act: torch.Tensor,
+        view_counts: tuple[int, int, int],
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Build additive ``[B, heads, 1, N_mem]`` cross-attention view bias."""
+        assert self.time_view_bias is not None
+        n_ext, n_wri, n_state = view_counts
+        raw = self.time_view_bias(t_act).view(t_act.shape[0], self.heads, 1, 3)
+        return torch.cat(
+            (
+                raw[..., 0:1].expand(-1, -1, -1, n_ext),
+                raw[..., 1:2].expand(-1, -1, -1, n_wri),
+                raw[..., 2:3].expand(-1, -1, -1, n_state),
+            ),
+            dim=-1,
+        ).to(dtype=dtype)
+
     def forward(
-        self, x: torch.Tensor, mem: torch.Tensor, t_mod: torch.Tensor
+        self,
+        x: torch.Tensor,
+        mem: torch.Tensor,
+        t_mod: torch.Tensor,
+        view_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, h_len, d = x.shape
         n_mem = mem.shape[1]
@@ -285,8 +365,9 @@ class _DecoderBlock(nn.Module):
             b, n_mem, 2, self.heads, self.head_dim
         )
         k_ca, v_ca = kv_ca.permute(2, 0, 3, 1, 4).unbind(0)
+        attn_bias = view_bias.to(dtype=q_ca.dtype) if view_bias is not None else None
         ca = (
-            F.scaled_dot_product_attention(q_ca, k_ca, v_ca)
+            F.scaled_dot_product_attention(q_ca, k_ca, v_ca, attn_mask=attn_bias)
             .transpose(1, 2)
             .reshape(b, h_len, d)
         )
@@ -312,8 +393,18 @@ class GeoDitPolicy(nn.Module):
         c = self.config
         p = c.patch_size
 
-        self.ext_patch_embed = nn.Conv2d(c.ext_channels, c.dim, kernel_size=p, stride=p)
-        self.wri_patch_embed = nn.Conv2d(c.wri_channels, c.dim, kernel_size=p, stride=p)
+        self.ext_patch_embed: nn.Module
+        self.wri_patch_embed: nn.Module
+        if c.use_conv_stem:
+            self.ext_patch_embed = _ConvPatchStem(c.ext_channels, c.dim, p)
+            self.wri_patch_embed = _ConvPatchStem(c.wri_channels, c.dim, p)
+        else:
+            self.ext_patch_embed = nn.Conv2d(
+                c.ext_channels, c.dim, kernel_size=p, stride=p
+            )
+            self.wri_patch_embed = nn.Conv2d(
+                c.wri_channels, c.dim, kernel_size=p, stride=p
+            )
         self.view_emb = nn.Parameter(torch.randn(3, c.dim) * 0.02)
         self.state_proj = nn.Sequential(
             nn.Linear(2 * c.state_dim, c.dim),
@@ -369,7 +460,15 @@ class GeoDitPolicy(nn.Module):
             torch.randn(1, c.action_horizon, c.dim) * 0.02
         )
         self.decoder_blocks = nn.ModuleList(
-            [_DecoderBlock(c.dim, c.heads, c.mlp_ratio) for _ in range(c.dec_layers)]
+            [
+                _DecoderBlock(
+                    c.dim,
+                    c.heads,
+                    c.mlp_ratio,
+                    use_time_view_bias=c.use_time_view_bias,
+                )
+                for _ in range(c.dec_layers)
+            ]
         )
         self.final_norm = nn.LayerNorm(c.dim, elementwise_affine=False)
         self.final_ada = nn.Linear(_TIME_EMBED_DIM, 2 * c.dim)
@@ -386,7 +485,7 @@ class GeoDitPolicy(nn.Module):
         return self
 
     def _patchify(
-        self, x: torch.Tensor, embed: nn.Conv2d, expected_channels: int, name: str
+        self, x: torch.Tensor, embed: nn.Module, expected_channels: int, name: str
     ) -> tuple[torch.Tensor, int, int]:
         p = self.config.patch_size
         if x.ndim != 4 or x.shape[1] != expected_channels:
@@ -519,8 +618,46 @@ class GeoDitPolicy(nn.Module):
             tokens = block(tokens, rope)
         return self.encoder_norm(tokens)
 
+    def _view_token_counts(
+        self, ext_geo: torch.Tensor, wri_geo: torch.Tensor
+    ) -> tuple[int, int, int]:
+        p = self.config.patch_size
+        n_ext = ((ext_geo.shape[-2] + p - 1) // p) * ((ext_geo.shape[-1] + p - 1) // p)
+        n_wri = ((wri_geo.shape[-2] + p - 1) // p) * ((wri_geo.shape[-1] + p - 1) // p)
+        return (n_ext, n_wri, 1)
+
+    def _sample_times(self, b: int, k: int, device: torch.device) -> torch.Tensor:
+        mode = self.config.time_sampling
+        if mode == "uniform_stratified":
+            strata = torch.arange(k, device=device, dtype=torch.float32).unsqueeze(0)
+            t = (
+                strata + torch.rand((b, k), device=device, dtype=torch.float32)
+            ) / float(k)
+            return t.clamp(1e-4, 1.0 - 1e-4)
+        if mode == "logit_normal":
+            if k > 1:
+                strata = torch.arange(k, device=device, dtype=torch.float32).unsqueeze(
+                    0
+                )
+                u = (
+                    (strata + torch.rand((b, k), device=device, dtype=torch.float32))
+                    / float(k)
+                ).clamp(1e-5, 1.0 - 1e-5)
+                z = math.sqrt(2.0) * torch.erfinv(2.0 * u - 1.0)
+            else:
+                z = torch.randn((b, k), device=device, dtype=torch.float32)
+            return torch.sigmoid(z).clamp(1e-4, 1.0 - 1e-4)
+        return torch.rand((b, k), device=device, dtype=torch.float32).clamp(
+            1e-4, 1.0 - 1e-4
+        )
+
     def decode_velocity(
-        self, x_t: torch.Tensor, t: torch.Tensor, mem: torch.Tensor
+        self,
+        x_t: torch.Tensor,
+        t: torch.Tensor,
+        mem: torch.Tensor,
+        *,
+        view_counts: tuple[int, int, int] | None = None,
     ) -> torch.Tensor:
         """Predict rectified-flow velocity ``v_hat: [B, H, action_dim]`` from cached ``mem``."""
         b, h_len, _ = x_t.shape
@@ -528,22 +665,32 @@ class GeoDitPolicy(nn.Module):
             raise ValueError(
                 f"Expected horizon <= {self.config.action_horizon}, got {h_len}"
             )
+        if view_counts is not None and sum(view_counts) != mem.shape[1]:
+            raise ValueError(
+                f"Expected sum(view_counts) == mem tokens ({mem.shape[1]}), got {view_counts}"
+            )
         t_flat = t.reshape(-1)
         if t_flat.numel() == 1 and b > 1:
             t_flat = t_flat.expand(b)
         t_feat = self.time_mlp(
             _sinusoidal_time_embedding(t_flat, _TIME_EMBED_DIM).to(dtype=mem.dtype)
         )
-        t_mod = self.ada_proj(F.silu(t_feat)).view(b, 9, self.config.dim)
+        t_act = F.silu(t_feat)
+        t_mod = self.ada_proj(t_act).view(b, 9, self.config.dim)
 
         h = (
             self.action_in_proj(x_t.to(dtype=mem.dtype))
             + self.action_pos_emb[:, :h_len]
         )
         for block in self.decoder_blocks:
-            h = block(h, mem, t_mod)
+            view_bias = (
+                block.build_view_bias(t_act, view_counts, dtype=mem.dtype)
+                if block.time_view_bias is not None and view_counts is not None
+                else None
+            )
+            h = block(h, mem, t_mod, view_bias=view_bias)
 
-        final_shift, final_scale = self.final_ada(F.silu(t_feat)).chunk(2, dim=-1)
+        final_shift, final_scale = self.final_ada(t_act).chunk(2, dim=-1)
         h = _modulate(self.final_norm(h), final_shift, final_scale)
         return self.action_out_proj(h)
 
@@ -562,31 +709,51 @@ class GeoDitPolicy(nn.Module):
         noise: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute masked Rectified Flow Matching MSE loss and per-group diagnostics."""
-        b = actions.shape[0]
-        if noise is None:
-            noise = torch.randn_like(actions, dtype=torch.float32)
-        else:
-            noise = noise.to(device=actions.device, dtype=torch.float32)
-        if t is None:
-            if self.config.time_sampling == "logit_normal":
-                t = torch.sigmoid(
-                    torch.randn((b,), device=actions.device, dtype=torch.float32)
-                )
-            else:
-                t = torch.rand((b,), device=actions.device, dtype=torch.float32)
-            t = t.clamp(1e-4, 1.0 - 1e-4)
-        else:
-            t = t.to(device=actions.device, dtype=torch.float32).reshape(b)
-
+        b, h_len, d_act = actions.shape
+        k = self.config.num_t_samples if (t is None and noise is None) else 1
         actions_f = actions.float()
-        t_view = t.view(b, 1, 1)
-        x_t = (1.0 - t_view) * noise + t_view * actions_f
-        target_v = actions_f - noise
+
+        if k > 1:
+            noise_bk = torch.randn(
+                (b, k, h_len, d_act), device=actions.device, dtype=torch.float32
+            )
+            t_bk = self._sample_times(b, k, actions.device)
+            actions_exp = actions_f.unsqueeze(1).expand(-1, k, -1, -1)
+            t_view = t_bk.view(b, k, 1, 1)
+            x_t = ((1.0 - t_view) * noise_bk + t_view * actions_exp).reshape(
+                b * k, h_len, d_act
+            )
+            target_v = (actions_exp - noise_bk).reshape(b * k, h_len, d_act)
+            t_in = t_bk.reshape(b * k)
+        else:
+            if noise is None:
+                noise_f = torch.randn_like(actions, dtype=torch.float32)
+            else:
+                noise_f = noise.to(device=actions.device, dtype=torch.float32)
+            if t is None:
+                t_in = self._sample_times(b, 1, actions.device).squeeze(1)
+            else:
+                t_in = t.to(device=actions.device, dtype=torch.float32).reshape(b)
+            t_view = t_in.view(b, 1, 1)
+            x_t = (1.0 - t_view) * noise_f + t_view * actions_f
+            target_v = actions_f - noise_f
 
         mem = self.encode_condition(
             ext_geo, wri_geo, state, state_mask, ext_rgb=ext_rgb, wri_rgb=wri_rgb
         )
-        v_hat = self.decode_velocity(x_t, t, mem)
+        mem_in = (
+            mem.unsqueeze(1)
+            .expand(-1, k, -1, -1)
+            .reshape(b * k, mem.shape[1], mem.shape[2])
+            if k > 1
+            else mem
+        )
+        if self.config.use_time_view_bias:
+            v_hat = self.decode_velocity(
+                x_t, t_in, mem_in, view_counts=self._view_token_counts(ext_geo, wri_geo)
+            )
+        else:
+            v_hat = self.decode_velocity(x_t, t_in, mem_in)
 
         sq_err = (v_hat.float() - target_v).pow(2)
         if action_mask is None:
@@ -594,17 +761,35 @@ class GeoDitPolicy(nn.Module):
         else:
             mask_f = action_mask.to(device=sq_err.device, dtype=torch.float32)
             if mask_f.ndim == 2:
-                mask_f = mask_f.unsqueeze(-1).expand_as(sq_err)
+                mask_f = mask_f.unsqueeze(-1).expand(b, h_len, d_act)
+            if k > 1:
+                mask_f = (
+                    mask_f.unsqueeze(1)
+                    .expand(-1, k, -1, -1)
+                    .reshape(b * k, h_len, d_act)
+                )
 
         def _masked_mean(err: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
             return (err * m).sum() / m.sum().clamp_min(1.0)
 
-        loss = _masked_mean(sq_err, mask_f)
+        pos3_loss = _masked_mean(sq_err[:, :, :3], mask_f[:, :, :3])
+        rot6_loss = _masked_mean(sq_err[:, :, 3:9], mask_f[:, :, 3:9])
+        grip1_loss = _masked_mean(sq_err[:, :, 9:10], mask_f[:, :, 9:10])
+        if self.config.loss_balance == "subspace":
+            pos_on = (mask_f[:, :, :3].sum() > 0).to(dtype=sq_err.dtype)
+            rot_on = (mask_f[:, :, 3:9].sum() > 0).to(dtype=sq_err.dtype)
+            grip_on = (mask_f[:, :, 9:10].sum() > 0).to(dtype=sq_err.dtype)
+            denom = (pos_on + rot_on + grip_on).clamp_min(1.0)
+            loss = (
+                pos3_loss * pos_on + rot6_loss * rot_on + grip1_loss * grip_on
+            ) / denom
+        else:
+            loss = _masked_mean(sq_err, mask_f)
         metrics = {
             "loss": loss.detach(),
-            "position3": _masked_mean(sq_err[:, :, :3], mask_f[:, :, :3]).detach(),
-            "rotation6": _masked_mean(sq_err[:, :, 3:9], mask_f[:, :, 3:9]).detach(),
-            "gripper1": _masked_mean(sq_err[:, :, 9:10], mask_f[:, :, 9:10]).detach(),
+            "position3": pos3_loss.detach(),
+            "rotation6": rot6_loss.detach(),
+            "gripper1": grip1_loss.detach(),
         }
         return loss, metrics
 
@@ -627,6 +812,11 @@ class GeoDitPolicy(nn.Module):
         mem = self.encode_condition(
             ext_geo, wri_geo, state, state_mask, ext_rgb=ext_rgb, wri_rgb=wri_rgb
         )
+        view_counts = (
+            self._view_token_counts(ext_geo, wri_geo)
+            if self.config.use_time_view_bias
+            else None
+        )
         b = mem.shape[0]
         if noise is None:
             x = torch.randn(
@@ -640,7 +830,10 @@ class GeoDitPolicy(nn.Module):
         dt = 1.0 / float(num_steps)
         for step in range(num_steps):
             t = torch.full((b,), step * dt, device=mem.device, dtype=torch.float32)
-            v = self.decode_velocity(x, t, mem).float()
+            if view_counts is not None:
+                v = self.decode_velocity(x, t, mem, view_counts=view_counts).float()
+            else:
+                v = self.decode_velocity(x, t, mem).float()
             x = x + dt * v
         return x
 

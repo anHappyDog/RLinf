@@ -75,9 +75,53 @@ def _strip_key(key: str) -> str:
     return clean
 
 
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    raw = model
+    while isinstance(raw, DDP) or hasattr(raw, "_orig_mod"):
+        raw = raw.module if isinstance(raw, DDP) else raw._orig_mod
+    return raw
+
+
 def _clean_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
-    raw = model.module if isinstance(model, DDP) else model
+    raw = _unwrap_model(model)
     return {_strip_key(k): v.detach().cpu() for k, v in raw.state_dict().items()}
+
+
+class WeightEma:
+    """Exponential moving average of model weights with standard step warmup."""
+
+    def __init__(self, model: torch.nn.Module, decay: float) -> None:
+        if not (0.0 < decay < 1.0):
+            raise ValueError(f"Expected ema_decay in (0, 1), got {decay}")
+        self.decay = float(decay)
+        raw = _unwrap_model(model)
+        self.shadow: dict[str, torch.Tensor] = {
+            _strip_key(k): v.detach().clone() for k, v in raw.state_dict().items()
+        }
+
+    def effective_decay(self, step: int) -> float:
+        """Return warmed-up decay ``min(decay, (1 + step) / (10 + step))``."""
+        return min(self.decay, float(1 + step) / float(10 + step))
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module, step: int) -> float:
+        """Update EMA shadow weights from ``model`` after optimizer step ``step``."""
+        decay = self.effective_decay(step)
+        one_minus_decay = 1.0 - decay
+        raw = _unwrap_model(model)
+        for key, value in raw.state_dict().items():
+            clean = _strip_key(key)
+            dst = self.shadow[clean]
+            src = value.detach().to(device=dst.device, dtype=dst.dtype)
+            if dst.is_floating_point():
+                dst.lerp_(src, one_minus_decay)
+            else:
+                dst.copy_(src)
+        return decay
+
+    def cpu_state_dict(self) -> dict[str, torch.Tensor]:
+        """Return a clean CPU state_dict suitable for ``torch.save``."""
+        return {k: v.detach().cpu() for k, v in self.shadow.items()}
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -93,6 +137,8 @@ def save_geo_dit_checkpoint(
     model: torch.nn.Module,
     model_cfg: GeoDitConfig,
     assets: dict[str, Any],
+    *,
+    ema: WeightEma | None = None,
 ) -> Path:
     """Save a Geo-DiT checkpoint matching the RLinf + ``load_policy_metadata`` contract."""
     step_dir = Path(output_dir) / f"global_step_{int(global_step)}"
@@ -112,7 +158,8 @@ def save_geo_dit_checkpoint(
 
     weights_path = weights_dir / "full_weights.pt"
     tmp_weights = weights_path.with_name(f"full_weights.pt.tmp.{os.getpid()}")
-    torch.save(_clean_state_dict(model), tmp_weights)
+    state_dict = ema.cpu_state_dict() if ema is not None else _clean_state_dict(model)
+    torch.save(state_dict, tmp_weights)
     os.replace(tmp_weights, weights_path)
 
     marker = {
@@ -120,6 +167,7 @@ def save_geo_dit_checkpoint(
         "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "actor_path": str(actor_dir.resolve()),
         "model_type": "GeoDitPolicy",
+        "ema_decay": float(ema.decay) if ema is not None else 0.0,
     }
     _atomic_write_text(
         step_dir / "CHECKPOINT_COMPLETE.json",
@@ -608,9 +656,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dec-layers", type=int, default=8)
     ap.add_argument("--heads", type=int, default=12)
     ap.add_argument("--mlp-ratio", type=float, default=4.0)
+    ap.add_argument("--use-conv-stem", action="store_true")
+    ap.add_argument("--use-time-view-bias", action="store_true")
+    ap.add_argument("--num-t-samples", type=int, default=1)
     ap.add_argument(
-        "--time-sampling", choices=["logit_normal", "uniform"], default="logit_normal"
+        "--loss-balance", choices=["element", "subspace"], default="element"
     )
+    ap.add_argument(
+        "--time-sampling",
+        choices=["logit_normal", "uniform", "uniform_stratified"],
+        default="logit_normal",
+    )
+    ap.add_argument("--ema-decay", type=float, default=0.0)
+    ap.add_argument("--adam-beta2", type=float, default=0.95)
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--log-interval", type=int, default=50)
     ap.add_argument("--save-at-steps", type=str, default="1063,2125,4250")
@@ -669,6 +727,8 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
     )
     norm = dataset.assets["normalization"]
+    if not (0.0 <= args.ema_decay < 1.0):
+        raise ValueError(f"Expected ema_decay in [0, 1), got {args.ema_decay}")
     model_cfg = GeoDitConfig(
         geo_hw=dataset.geo_hw,
         patch_size=args.patch_size,
@@ -689,6 +749,10 @@ def main(argv: list[str] | None = None) -> None:
         action_horizon=int(norm["action_horizon"]),
         action_dim=int(norm["action_dim"]),
         time_sampling=args.time_sampling,
+        use_conv_stem=args.use_conv_stem,
+        use_time_view_bias=args.use_time_view_bias,
+        num_t_samples=args.num_t_samples,
+        loss_balance=args.loss_balance,
     )
 
     model: torch.nn.Module = GeoDitPolicy(model_cfg).to(device)
@@ -698,16 +762,27 @@ def main(argv: list[str] | None = None) -> None:
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         model = DDP(model, **ddp_kwargs)
 
+    ema: WeightEma | None = (
+        WeightEma(model, args.ema_decay) if is_main and args.ema_decay > 0.0 else None
+    )
+
     n_params = sum(p.numel() for p in model.parameters())
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if is_main:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info(
-            "GeoDitPolicy v2 ready: params=%.2fM (trainable=%.2fM), use_rgb=%s, "
+            "GeoDitPolicy ready: params=%.2fM (trainable=%.2fM), use_rgb=%s, "
+            "conv_stem=%s, view_bias=%s, num_t=%d, loss=%s, ema=%.4f, beta2=%.3f, "
             "world=%d, gbs=%d, mbs=%d, accum=%d, samples=%d",
             n_params / 1e6,
             n_trainable / 1e6,
             args.use_rgb,
+            args.use_conv_stem,
+            args.use_time_view_bias,
+            args.num_t_samples,
+            args.loss_balance,
+            args.ema_decay,
+            args.adam_beta2,
             world_size,
             args.global_batch_size,
             args.micro_batch_size,
@@ -723,7 +798,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     optimizer = torch.optim.AdamW(
         param_groups,
-        betas=(0.9, 0.95),
+        betas=(0.9, args.adam_beta2),
         eps=1e-8,
         fused=(device.type == "cuda"),
     )
@@ -827,6 +902,8 @@ def main(argv: list[str] | None = None) -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
         )
         optimizer.step()
+        if ema is not None:
+            ema.update(model, step)
 
         should_log = step in (1, 50, 500, args.max_steps) or (
             args.log_interval > 0 and step % args.log_interval == 0
@@ -883,7 +960,7 @@ def main(argv: list[str] | None = None) -> None:
         if should_save:
             if is_main:
                 ckpt_dir = save_geo_dit_checkpoint(
-                    args.output_dir, step, model, model_cfg, dataset.assets
+                    args.output_dir, step, model, model_cfg, dataset.assets, ema=ema
                 )
                 LOGGER.info("Saved Geo-DiT checkpoint to %s", ckpt_dir)
             if world_size > 1:
