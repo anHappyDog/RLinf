@@ -41,9 +41,14 @@ from rlinf.models.embodiment.geo_action import (
     OCC_SURFACE,
     OCC_UNKNOWN,
     POINT_FEATURE_DIM,
+    RAY_FEATURE_DIM,
+    V2_STATE_DIM,
+    CalibratedRayEncoder,
     GeoActionConfig,
     GeoActionPolicy,
     compute_surface_goal_flow,
+    extract_calibrated_ray_tokens,
+    transform_plucker_rays_rigid,
 )
 
 
@@ -782,3 +787,409 @@ def test_interface_ablation_flags_masking_and_legacy_ckpt_compat(
     assert loaded_ablate.config.ablate_zero_occ is True
     assert loaded_ablate.config.ablate_zero_normal is True
     assert loaded_ablate.config.ablate_zero_contact_mode is True
+
+
+def test_extract_calibrated_ray_tokens_plucker_geometry_and_determinism() -> None:
+    h_img, w_img = 32, 40
+    intrinsics = np.array(
+        [
+            [50.0, 52.0, 20.0, 16.0],
+            [45.0, 48.0, 18.0, 14.0],
+        ],
+        dtype=np.float64,
+    )
+    rot0 = _rot_axis_angle(np.array([0.4, -0.6, 0.7]), 0.65)
+    t0 = np.array([0.12, -0.08, 0.35], dtype=np.float64)
+    rot1 = _rot_axis_angle(np.array([-0.3, 0.8, 0.2]), 1.05)
+    t1 = np.array([-0.05, 0.04, 0.14], dtype=np.float64)
+    ee2cam = np.stack((_make_se3(rot0, t0), _make_se3(rot1, t1)), axis=0)
+
+    # Place one exact 3D target point per view at known pixel center (u+0.5, v+0.5).
+    pixels = [(11, 25), (20, 9)]  # (v_row, u_col)
+    depths = [0.65, 0.28]
+    active_masks = np.zeros((2, h_img, w_img), dtype=bool)
+    p_ee_targets: list[np.ndarray] = []
+    for v_idx, ((v_row, u_col), z_c) in enumerate(zip(pixels, depths, strict=True)):
+        active_masks[v_idx, v_row, u_col] = True
+        fx, fy, cx, cy = intrinsics[v_idx]
+        p_cam = np.array(
+            [(u_col + 0.5 - cx) * z_c / fx, (v_row + 0.5 - cy) * z_c / fy, z_c],
+            dtype=np.float64,
+        )
+        r_e2c = ee2cam[v_idx, :3, :3]
+        t_e2c = ee2cam[v_idx, :3, 3]
+        p_ee_targets.append(r_e2c.T @ (p_cam - t_e2c))
+
+    tokens, valid = extract_calibrated_ray_tokens(
+        active_masks,
+        intrinsics,
+        ee2cam,
+        num_rays=8,
+        view_ages=[0.0, 0.25],
+    )
+    assert tokens.shape == (8, RAY_FEATURE_DIM)
+    assert tokens.dtype == np.float32
+    assert valid.shape == (8,)
+    assert valid.dtype == np.bool_
+    assert int(valid.sum()) == 2
+    assert np.all(valid[:2]) and not np.any(valid[2:])
+    assert np.all(tokens[~valid] == 0.0)
+
+    for idx, p_ee in enumerate(p_ee_targets):
+        d_ee = tokens[idx, 0:3].astype(np.float64)
+        m_ee = tokens[idx, 3:6].astype(np.float64)
+        assert np.isclose(np.linalg.norm(d_ee), 1.0, atol=1e-6)
+        assert np.isclose(float(np.dot(d_ee, m_ee)), 0.0, atol=1e-6)
+        assert np.allclose(np.cross(p_ee, d_ee), m_ee, atol=1e-5)
+
+    # Check default is_wrist_flags (view 0 -> 0.0, view >= 1 -> 1.0) and metadata flags.
+    assert np.allclose(tokens[0, 6:10], [0.0, 1.0, 0.0, 0.0])
+    assert np.allclose(tokens[1, 6:10], [1.0, 1.0, 0.0, 0.25])
+
+    # Determinism & 3/4 target + 1/4 dest allocation across dense masks.
+    dense_active = np.zeros((2, h_img, w_img), dtype=np.float32)
+    dense_active[0, 4:24, 5:35] = 1.0
+    dense_active[1, 6:22, 10:30] = 1.0
+    dense_dest = np.zeros((2, h_img, w_img), dtype=np.float32)
+    dense_dest[0, 10:28, 8:28] = (
+        1.0  # View 0 has both target and dest; view 1 target only.
+    )
+
+    tok_a, val_a = extract_calibrated_ray_tokens(
+        dense_active, intrinsics, ee2cam, num_rays=32, dest_masks=dense_dest
+    )
+    tok_b, val_b = extract_calibrated_ray_tokens(
+        dense_active, intrinsics, ee2cam, num_rays=32, dest_masks=dense_dest
+    )
+    assert np.array_equal(tok_a, tok_b)
+    assert np.array_equal(val_a, val_b)
+    assert bool(val_a.all())
+
+    # View 0 quota=16 -> 12 target + 4 dest; View 1 quota=16 -> 16 target + 0 dest.
+    v0_mask = tok_a[:, 6] < 0.5
+    v1_mask = tok_a[:, 6] > 0.5
+    assert int(v0_mask.sum()) == 16 and int(v1_mask.sum()) == 16
+    assert int((tok_a[v0_mask, 7] > 0.5).sum()) == 12
+    assert int((tok_a[v0_mask, 8] > 0.5).sum()) == 4
+    assert int((tok_a[v1_mask, 7] > 0.5).sum()) == 16
+    assert int((tok_a[v1_mask, 8] > 0.5).sum()) == 0
+
+    # Remainder goes to earlier views (V=3, num_rays=10 -> 4, 3, 3).
+    act3 = np.ones((3, 8, 8), dtype=bool)
+    intr3 = np.repeat(intrinsics[:1], 3, axis=0)
+    ee2cam3 = np.repeat(ee2cam[:1], 3, axis=0)
+    tok3, val3 = extract_calibrated_ray_tokens(
+        act3,
+        intr3,
+        ee2cam3,
+        num_rays=10,
+        is_wrist_flags=[False, True, True],
+        view_ages=[1.0, 2.0, 3.0],
+    )
+    assert bool(val3.all())
+    assert int(np.sum(np.isclose(tok3[:, 9], 1.0))) == 4
+    assert int(np.sum(np.isclose(tok3[:, 9], 2.0))) == 3
+    assert int(np.sum(np.isclose(tok3[:, 9], 3.0))) == 3
+
+    # Negative validation checks.
+    with pytest.raises(ValueError, match="non-negative num_rays"):
+        extract_calibrated_ray_tokens(active_masks, intrinsics, ee2cam, num_rays=-1)
+    bad_intr = intrinsics.copy()
+    bad_intr[0, 0] = 0.0
+    with pytest.raises(ValueError, match="non-zero focal lengths"):
+        extract_calibrated_ray_tokens(active_masks, bad_intr, ee2cam, num_rays=8)
+
+
+def test_transform_plucker_rays_rigid_matches_camera_pose() -> None:
+    h_img, w_img = 24, 32
+    intrinsics = np.array(
+        [
+            [42.0, 44.0, 16.0, 12.0],
+            [38.0, 40.0, 15.0, 11.0],
+        ],
+        dtype=np.float64,
+    )
+    ee2cam = np.stack(
+        (
+            _make_se3(
+                _rot_axis_angle(np.array([0.2, 0.9, -0.3]), 0.7),
+                np.array([0.18, -0.11, 0.42]),
+            ),
+            _make_se3(
+                _rot_axis_angle(np.array([-0.5, 0.3, 0.8]), 1.2),
+                np.array([-0.04, 0.07, 0.16]),
+            ),
+        ),
+        axis=0,
+    )
+    active = np.zeros((2, h_img, w_img), dtype=bool)
+    active[0, 5:15, 6:20] = True
+    active[1, 10:12, 12:14] = True  # Only 4 pixels -> leaves padded invalid slots.
+    dest = np.zeros((2, h_img, w_img), dtype=bool)
+    dest[0, 14:20, 18:28] = True
+
+    tokens, valid = extract_calibrated_ray_tokens(
+        active,
+        intrinsics,
+        ee2cam,
+        num_rays=20,
+        dest_masks=dest,
+        view_ages=[0.1, 0.4],
+    )
+    assert not bool(valid.all()) and int(valid.sum()) == 14
+
+    rot = _rot_axis_angle(np.array([0.6, -0.4, 0.7]), 0.45)
+    trans = np.array([0.07, -0.05, 0.12], dtype=np.float64)
+    transformed = transform_plucker_rays_rigid(tokens, valid, rot, trans)
+
+    # Equivalent camera pose under p' = rot @ p + trans -> ee2cam' = ee2cam @ inv(T_aug).
+    t_aug_inv = np.eye(4, dtype=np.float64)
+    t_aug_inv[:3, :3] = rot.T
+    t_aug_inv[:3, 3] = -(rot.T @ trans)
+    ee2cam_transformed = np.einsum("vij,jk->vik", ee2cam, t_aug_inv)
+    expected, valid_exp = extract_calibrated_ray_tokens(
+        active,
+        intrinsics,
+        ee2cam_transformed,
+        num_rays=20,
+        dest_masks=dest,
+        view_ages=[0.1, 0.4],
+    )
+
+    assert np.array_equal(valid, valid_exp)
+    assert transformed.dtype == np.float32
+    assert np.allclose(transformed[valid], expected[valid], atol=1e-5)
+    assert np.all(transformed[~valid] == 0.0)
+    assert np.allclose(transformed[valid, 6:10], tokens[valid, 6:10])
+    dots = np.sum(transformed[valid, 0:3] * transformed[valid, 3:6], axis=-1)
+    assert np.allclose(dots, 0.0, atol=1e-5)
+
+
+def test_geo_action_v2_rays_empty_fine_box_and_roundtrip(tmp_path: Path) -> None:
+    torch.manual_seed(23)
+    cfg = _tiny_config(
+        num_rays=32,
+        state_dim=V2_STATE_DIM,
+        ablate_zero_contact_mode=True,
+        ablate_zero_unc=True,
+    )
+    assert cfg.num_scene_tokens == cfg.num_anchors + cfg.num_grid_tokens + 32
+    policy = GeoActionPolicy(cfg)
+    assert isinstance(policy.ray_encoder, CalibratedRayEncoder)
+    assert policy.ray_type_emb is not None
+
+    batch = _make_random_batch(batch_size=2, num_points=48, grid_size=16, seed=41)
+    gen = torch.Generator().manual_seed(42)
+    state_v2 = torch.randn((2, V2_STATE_DIM), generator=gen)
+    ray_tokens = torch.zeros((2, 32, RAY_FEATURE_DIM), dtype=torch.float32)
+    ray_dir = torch.randn((2, 32, 3), generator=gen)
+    ray_dir = ray_dir / ray_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    ray_orig = torch.randn((2, 32, 3), generator=gen) * 0.3
+    ray_tokens[..., 0:3] = ray_dir
+    ray_tokens[..., 3:6] = torch.cross(ray_orig, ray_dir, dim=-1)
+    ray_tokens[..., 6] = 1.0
+    ray_tokens[..., 7] = 1.0
+    ray_valid = torch.ones((2, 32), dtype=torch.bool)
+    ray_valid[:, 24:] = False
+    # Inject NaNs in invalid ray slots to verify masking cleanliness.
+    ray_tokens[:, 24:, :] = float("nan")
+
+    # 1. ablate_zero_unc makes scene encoding invariant to points[..., 6:7].
+    policy.eval()
+    pts_unc_pert = batch["points"].clone()
+    pts_unc_pert[..., 6:7] = pts_unc_pert[..., 6:7] * 5.0 + 1.0
+    with torch.no_grad():
+        mem_a, mval_a = policy.encode_scene(
+            batch["points"],
+            batch["valid_mask"],
+            batch["occ_grid"],
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+        )
+        mem_b, _ = policy.encode_scene(
+            pts_unc_pert,
+            batch["valid_mask"],
+            batch["occ_grid"],
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+        )
+        # ray_tokens=None allocates zero tokens with all-False ray_valid.
+        mem_none, mval_none = policy.encode_scene(
+            batch["points"], batch["valid_mask"], batch["occ_grid"]
+        )
+    assert mem_a.shape == (2, cfg.num_scene_tokens, cfg.dim)
+    assert mval_a.shape == (2, cfg.num_scene_tokens)
+    assert torch.equal(mem_a, mem_b)
+    assert mem_none.shape == (2, cfg.num_scene_tokens, cfg.dim)
+    assert not bool(mval_none[:, -32:].any())
+
+    # 2. forward (loss + sample) and sample_actions work with v2 ray inputs.
+    noise = torch.randn((2, 8, 10), generator=torch.Generator().manual_seed(77))
+    loss_fwd, metrics_fwd = policy(
+        batch["points"],
+        batch["valid_mask"],
+        batch["occ_grid"],
+        state_v2,
+        batch["actions"],
+        ray_tokens=ray_tokens,
+        ray_valid=ray_valid,
+        noise=noise,
+    )
+    assert torch.isfinite(loss_fwd)
+    assert all(torch.isfinite(v) for v in metrics_fwd.values())
+
+    with torch.no_grad():
+        act_fwd = policy(
+            batch["points"],
+            batch["valid_mask"],
+            batch["occ_grid"],
+            state_v2,
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+            num_steps=4,
+            noise=noise,
+        )
+        act_sample = policy.sample_actions(
+            batch["points"],
+            batch["valid_mask"],
+            batch["occ_grid"],
+            state_v2,
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+            num_steps=4,
+            noise=noise,
+        )
+    assert act_sample.shape == (2, 8, 10)
+    assert torch.isfinite(act_sample).all()
+    assert torch.equal(act_fwd, act_sample)
+
+    # 3. CRITICAL: All-empty fine-box (valid_mask=False, occ_grid=OCC_UNKNOWN) + valid rays
+    # produces finite actions and non-zero gradients into ray_encoder.
+    empty_valid = torch.zeros_like(batch["valid_mask"])
+    nan_points = torch.full_like(batch["points"], float("nan"))
+    unknown_occ = torch.full_like(batch["occ_grid"], OCC_UNKNOWN)
+
+    policy.train()
+    optimizer = torch.optim.AdamW(policy.parameters(), lr=3e-3)
+    fixed_t = torch.tensor([0.3, 0.7], dtype=torch.float32)
+    # Run 4 steps so AdaLN-Zero output/gate projections become non-zero and route grads to rays.
+    for _ in range(4):
+        optimizer.zero_grad(set_to_none=True)
+        loss_empty, _ = policy.compute_loss(
+            nan_points,
+            empty_valid,
+            unknown_occ,
+            state_v2,
+            batch["actions"],
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+            t=fixed_t,
+            noise=noise,
+        )
+        assert torch.isfinite(loss_empty)
+        loss_empty.backward()
+        for name, param in policy.named_parameters():
+            if param.grad is not None:
+                assert torch.isfinite(param.grad).all(), f"Non-finite grad in {name}"
+        optimizer.step()
+
+    ray_grad_norms = [
+        float(p.grad.abs().max().item())
+        for p in policy.ray_encoder.parameters()
+        if p.grad is not None
+    ]
+    assert ray_grad_norms and max(ray_grad_norms) > 0.0
+
+    policy.eval()
+    with torch.no_grad():
+        act_empty = policy.sample_actions(
+            nan_points,
+            empty_valid,
+            unknown_occ,
+            state_v2,
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+            num_steps=4,
+            noise=noise,
+        )
+        ray_tokens_alt = ray_tokens.clone()
+        ray_tokens_alt[:, :24, 3:6] = -ray_tokens_alt[:, :24, 3:6]
+        act_empty_alt = policy.sample_actions(
+            nan_points,
+            empty_valid,
+            unknown_occ,
+            state_v2,
+            ray_tokens=ray_tokens_alt,
+            ray_valid=ray_valid,
+            num_steps=4,
+            noise=noise,
+        )
+    assert act_empty.shape == (2, 8, 10)
+    assert torch.isfinite(act_empty).all()
+    assert not torch.allclose(act_empty, act_empty_alt, atol=1e-6)
+
+    # 4. Checkpoint save/load round-trip preserves v2 config and exact outputs.
+    ckpt_dir = save_geo_action_checkpoint(tmp_path, 4, policy, cfg, phase=1)
+    reloaded = GeoActionPolicy.from_checkpoint(ckpt_dir).eval()
+    assert reloaded.config.num_rays == 32
+    assert reloaded.config.state_dim == V2_STATE_DIM
+    assert reloaded.config.ablate_zero_unc is True
+    assert reloaded.config.ablate_zero_contact_mode is True
+    with torch.no_grad():
+        act_reloaded = reloaded.sample_actions(
+            nan_points,
+            empty_valid,
+            unknown_occ,
+            state_v2,
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+            num_steps=4,
+            noise=noise,
+        )
+    assert torch.allclose(act_empty, act_reloaded, atol=1e-6)
+
+
+def test_geo_action_v1_backwards_compatibility(tmp_path: Path) -> None:
+    v1_cfg = _tiny_config(num_rays=0, state_dim=5)
+    assert v1_cfg.num_rays == 0
+    assert v1_cfg.ablate_zero_unc is False
+    assert v1_cfg.num_scene_tokens == v1_cfg.num_anchors + v1_cfg.num_grid_tokens
+
+    v1_policy = GeoActionPolicy(v1_cfg).eval()
+    assert v1_policy.ray_encoder is None
+    assert v1_policy.ray_type_emb is None
+    assert not any("ray" in key for key in v1_policy.state_dict())
+
+    # Legacy config.json without num_rays / ablate_zero_unc loads with strict=True.
+    ckpt_dir = save_geo_action_checkpoint(tmp_path, 1, v1_policy, v1_cfg, phase=1)
+    cfg_path = ckpt_dir / "actor/config.json"
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg.pop("num_rays", None)
+    raw_cfg.pop("ablate_zero_unc", None)
+    cfg_path.write_text(json.dumps(raw_cfg, indent=2) + "\n", encoding="utf-8")
+
+    reloaded = GeoActionPolicy.from_checkpoint(ckpt_dir).eval()
+    assert reloaded.config.num_rays == 0
+    assert reloaded.config.ablate_zero_unc is False
+    assert reloaded.ray_encoder is None
+
+    batch = _make_random_batch(batch_size=2, num_points=32, grid_size=16, seed=19)
+    noise = torch.randn((2, 8, 10), generator=torch.Generator().manual_seed(19))
+    with torch.no_grad():
+        act_orig = v1_policy.predict_action(
+            batch["points"],
+            batch["valid_mask"],
+            batch["occ_grid"],
+            batch["state"],
+            num_steps=4,
+            noise=noise,
+        )
+        act_load = reloaded.sample_actions(
+            batch["points"],
+            batch["valid_mask"],
+            batch["occ_grid"],
+            batch["state"],
+            num_steps=4,
+            noise=noise,
+        )
+    assert torch.allclose(act_orig, act_load, atol=1e-6)

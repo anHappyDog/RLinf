@@ -29,6 +29,8 @@ import torch.nn.functional as F
 from .point_encoder import (
     OCC_UNKNOWN,
     POINT_FEATURE_DIM,
+    RAY_FEATURE_DIM,
+    CalibratedRayEncoder,
     Local3DPointEncoder,
     OccupancyGridEncoder,
 )
@@ -50,6 +52,7 @@ class GeoActionConfig:
     scene_fusion_layers: int = 3
     dec_layers: int = 8
     grid_out_size: tuple[int, int, int] = (4, 4, 4)
+    num_rays: int = 0
     state_dim: int = 5
     action_horizon: int = 8
     action_dim: int = 10
@@ -59,6 +62,7 @@ class GeoActionConfig:
     loss_balance: str = "subspace"
     ablate_zero_occ: bool = False
     ablate_zero_normal: bool = False
+    ablate_zero_unc: bool = False
     ablate_zero_contact_mode: bool = False
 
     def __post_init__(self) -> None:
@@ -75,6 +79,8 @@ class GeoActionConfig:
             raise ValueError(
                 f"Expected positive num_anchors and knn_k, got {(self.num_anchors, self.knn_k)}"
             )
+        if self.num_rays < 0:
+            raise ValueError(f"Expected non-negative num_rays, got {self.num_rays}")
         if (
             self.point_layers <= 0
             or self.dec_layers <= 0
@@ -111,7 +117,7 @@ class GeoActionConfig:
 
     @property
     def num_scene_tokens(self) -> int:
-        return self.num_anchors + self.num_grid_tokens
+        return self.num_anchors + self.num_grid_tokens + self.num_rays
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
@@ -319,6 +325,16 @@ class GeoActionPolicy(nn.Module):
         )
         self.grid_encoder = OccupancyGridEncoder(dim=c.dim, out_grid=c.grid_out_size)
         self.modality_emb = nn.Parameter(torch.randn(2, c.dim) * 0.02)
+        if c.num_rays > 0:
+            self.ray_encoder: CalibratedRayEncoder | None = CalibratedRayEncoder(
+                dim=c.dim
+            )
+            self.ray_type_emb: nn.Parameter | None = nn.Parameter(
+                torch.zeros(1, 1, c.dim)
+            )
+        else:
+            self.ray_encoder = None
+            self.ray_type_emb = None
         self.scene_fusion_blocks = nn.ModuleList(
             [
                 _SceneFusionBlock(
@@ -367,9 +383,15 @@ class GeoActionPolicy(nn.Module):
         points: torch.Tensor,
         valid_mask: torch.Tensor,
         occ_grid: torch.Tensor,
+        ray_tokens: torch.Tensor | None = None,
+        ray_valid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode ``(S, valid_mask, G)`` once into ``320`` pure-3D scene tokens."""
-        if self.config.ablate_zero_normal or self.config.ablate_zero_contact_mode:
+        """Encode ``(S, valid_mask, G[, rays])`` once into pure-3D scene tokens."""
+        if (
+            self.config.ablate_zero_normal
+            or self.config.ablate_zero_unc
+            or self.config.ablate_zero_contact_mode
+        ):
             if points.ndim != 3 or points.shape[-1] != POINT_FEATURE_DIM:
                 raise ValueError(
                     f"Expected points [B, N, {POINT_FEATURE_DIM}], got {tuple(points.shape)}"
@@ -377,6 +399,8 @@ class GeoActionPolicy(nn.Module):
             points = points.clone()
             if self.config.ablate_zero_normal:
                 points[..., 3:6] = 0.0
+            if self.config.ablate_zero_unc:
+                points[..., 6:7] = 0.0
             if self.config.ablate_zero_contact_mode:
                 points[..., 11] = 0.0
         if self.config.ablate_zero_occ:
@@ -394,8 +418,45 @@ class GeoActionPolicy(nn.Module):
         )
         grid_tokens = grid_tokens + self.modality_emb[1]
 
-        scene = torch.cat((pt_tokens, grid_tokens), dim=1)
-        scene_valid = torch.cat((pt_valid, grid_valid), dim=1)
+        if self.ray_encoder is not None:
+            b = pt_tokens.shape[0]
+            if ray_tokens is None:
+                ray_tokens_in = torch.zeros(
+                    (b, self.config.num_rays, RAY_FEATURE_DIM),
+                    device=pt_tokens.device,
+                    dtype=torch.float32,
+                )
+                ray_valid_in = torch.zeros(
+                    (b, self.config.num_rays),
+                    device=pt_tokens.device,
+                    dtype=torch.bool,
+                )
+            else:
+                if ray_tokens.shape[0] != b:
+                    raise ValueError(
+                        f"Expected ray_tokens batch {b}, got {tuple(ray_tokens.shape)}"
+                    )
+                ray_tokens_in = ray_tokens
+                ray_valid_in = (
+                    torch.ones(
+                        ray_tokens.shape[:2],
+                        device=ray_tokens.device,
+                        dtype=torch.bool,
+                    )
+                    if ray_valid is None
+                    else ray_valid
+                )
+            r_tokens, r_valid = self.ray_encoder(ray_tokens_in, ray_valid_in)
+            assert self.ray_type_emb is not None
+            r_tokens = (r_tokens + self.ray_type_emb) * r_valid.unsqueeze(-1).to(
+                dtype=r_tokens.dtype
+            )
+            scene = torch.cat((pt_tokens, grid_tokens, r_tokens), dim=1)
+            scene_valid = torch.cat((pt_valid, grid_valid, r_valid), dim=1)
+        else:
+            scene = torch.cat((pt_tokens, grid_tokens), dim=1)
+            scene_valid = torch.cat((pt_valid, grid_valid), dim=1)
+
         for block in self.scene_fusion_blocks:
             scene = block(scene, scene_valid)
         scene = self.scene_norm(scene) * scene_valid.unsqueeze(-1).to(dtype=scene.dtype)
@@ -488,6 +549,8 @@ class GeoActionPolicy(nn.Module):
         *,
         state_mask: torch.Tensor | None = None,
         action_mask: torch.Tensor | None = None,
+        ray_tokens: torch.Tensor | None = None,
+        ray_valid: torch.Tensor | None = None,
         t: torch.Tensor | None = None,
         noise: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -523,7 +586,9 @@ class GeoActionPolicy(nn.Module):
             x_t = (1.0 - t_view) * noise_f + t_view * actions_f
             target_v = actions_f - noise_f
 
-        mem, mem_valid = self.encode_scene(points, valid_mask, occ_grid)
+        mem, mem_valid = self.encode_scene(
+            points, valid_mask, occ_grid, ray_tokens=ray_tokens, ray_valid=ray_valid
+        )
         if k > 1:
             mem_in = (
                 mem.unsqueeze(1)
@@ -600,13 +665,17 @@ class GeoActionPolicy(nn.Module):
         state: torch.Tensor,
         *,
         state_mask: torch.Tensor | None = None,
+        ray_tokens: torch.Tensor | None = None,
+        ray_valid: torch.Tensor | None = None,
         num_steps: int = 10,
         noise: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Integrate the learned flow field via ``num_steps`` Euler ODE steps."""
         if num_steps <= 0:
             raise ValueError(f"Expected positive num_steps, got {num_steps}")
-        mem, mem_valid = self.encode_scene(points, valid_mask, occ_grid)
+        mem, mem_valid = self.encode_scene(
+            points, valid_mask, occ_grid, ray_tokens=ray_tokens, ray_valid=ray_valid
+        )
         b = mem.shape[0]
         if noise is None:
             x = torch.randn(
@@ -626,6 +695,8 @@ class GeoActionPolicy(nn.Module):
             x = x + dt * v
         return x
 
+    sample_actions = predict_action
+
     def forward(
         self,
         points: torch.Tensor,
@@ -636,6 +707,8 @@ class GeoActionPolicy(nn.Module):
         *,
         state_mask: torch.Tensor | None = None,
         action_mask: torch.Tensor | None = None,
+        ray_tokens: torch.Tensor | None = None,
+        ray_valid: torch.Tensor | None = None,
         t: torch.Tensor | None = None,
         noise: torch.Tensor | None = None,
         num_steps: int = 10,
@@ -650,6 +723,8 @@ class GeoActionPolicy(nn.Module):
                 actions,
                 state_mask=state_mask,
                 action_mask=action_mask,
+                ray_tokens=ray_tokens,
+                ray_valid=ray_valid,
                 t=t,
                 noise=noise,
             )
@@ -659,6 +734,8 @@ class GeoActionPolicy(nn.Module):
             occ_grid,
             state,
             state_mask=state_mask,
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
             num_steps=num_steps,
             noise=noise,
         )

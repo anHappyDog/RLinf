@@ -26,10 +26,15 @@ from .point_encoder import (
     OCC_SURFACE,
     OCC_UNKNOWN,
     POINT_FEATURE_DIM,
+    RAY_FEATURE_DIM,
+    V2_STATE_DIM,
+    CalibratedRayEncoder,
     Local3DPointEncoder,
     OccupancyGridEncoder,
     compute_surface_goal_flow,
+    extract_calibrated_ray_tokens,
     stratified_fps_anchors,
+    transform_plucker_rays_rigid,
 )
 
 __all__ = [
@@ -43,10 +48,15 @@ __all__ = [
     "OCC_SURFACE",
     "OCC_UNKNOWN",
     "POINT_FEATURE_DIM",
+    "RAY_FEATURE_DIM",
+    "V2_STATE_DIM",
+    "CalibratedRayEncoder",
     "GeoActionConfig",
     "GeoActionPolicy",
     "Local3DPointEncoder",
     "OccupancyGridEncoder",
     "compute_surface_goal_flow",
+    "extract_calibrated_ray_tokens",
     "stratified_fps_anchors",
+    "transform_plucker_rays_rigid",
 ]

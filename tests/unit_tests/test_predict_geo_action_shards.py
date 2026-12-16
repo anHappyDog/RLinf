@@ -28,7 +28,12 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from examples.sft.build_geo_action_shards import POS_QUANTUM_M, pose7_to_se3, se3_inv
+from examples.sft.build_geo_action_shards import (
+    POS_QUANTUM_M,
+    build_v2_causal_state,
+    pose7_to_se3,
+    se3_inv,
+)
 from examples.sft.predict_geo_action_shards import (
     _merge_stagec_shard_manifests,
     _prepare_stagec_episode,
@@ -48,6 +53,8 @@ from examples.sft.train_geo_action import GeoActionShardDataset
 from rlinf.data.datasets.openpi_official.action_space import fr3_fk
 from rlinf.models.embodiment.geo_action import (
     POINT_FEATURE_DIM,
+    RAY_FEATURE_DIM,
+    V2_STATE_DIM,
     GeoActionConfig,
     GeoActionPolicy,
     compute_surface_goal_flow,
@@ -936,3 +943,185 @@ def test_merge_stagec_shard_manifests_rejects_mismatched_metadata(
     )
     with pytest.raises(ValueError, match="Shard manifest mismatch on 'seed'"):
         _merge_stagec_shard_manifests(tmp_path, 2)
+
+
+def test_predict_stagec_v2_interface_parity_and_far_field_retention(
+    tmp_path: Path,
+) -> None:
+    """``predict-stagec --v2-interface`` emits 15-dim causal state, rays, zero unc/cm, and keeps ray-only far-field frames."""
+    t_probe = 4
+    ds_clean = tmp_path / "ds_v2_clean"
+    ds_mut = tmp_path / "ds_v2_mut"
+    ep_clean = _write_mock_datagen_episode(
+        ds_clean,
+        "ep_v2",
+        num_steps=12,
+        num_hold_steps=0,
+        geo_hw=(48, 64),
+        rgb_hw=(48, 64),
+        preset_name="pnp_general",
+        has_dest=True,
+        seed=61,
+        mutate_after_step=None,
+    )
+    _write_mock_datagen_episode(
+        ds_mut,
+        "ep_v2",
+        num_steps=12,
+        num_hold_steps=0,
+        geo_hw=(48, 64),
+        rgb_hw=(48, 64),
+        preset_name="pnp_general",
+        has_dest=True,
+        seed=61,
+        mutate_after_step=t_probe,
+    )
+
+    ckpt_dir = _build_tiny_geo_expert_ckpt(tmp_path / "ckpt_v2")
+    out_clean = tmp_path / "out_v2_clean"
+    out_mut = tmp_path / "out_v2_mut"
+
+    rc = main(
+        [
+            "predict-stagec",
+            "--dataset-dirs",
+            str(ds_clean),
+            "--output-dir",
+            str(out_clean),
+            "--geo-expert-ckpt",
+            str(ckpt_dir),
+            "--hw",
+            "56",
+            "56",
+            "--wrist-parallax-dt",
+            "3",
+            "--sample-stride",
+            "2",
+            "--max-points",
+            "256",
+            "--min-active-points",
+            "999999",  # Forces ray-only retention path (int(ray_valid.sum()) >= 2)!
+            "--batch-size",
+            "4",
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--num-io-workers",
+            "0",
+            "--v2-interface",
+            "--num-rays",
+            "24",
+            "--seed",
+            "42",
+        ]
+    )
+    assert rc == 0
+
+    predict_stagec_shards(
+        [ds_mut],
+        out_mut,
+        ckpt_dir,
+        hw=(56, 56),
+        wrist_parallax_dt=3,
+        sample_stride=2,
+        max_points=256,
+        min_active_points=999999,
+        batch_size=4,
+        device_str="cpu",
+        precision="fp32",
+        num_io_workers=0,
+        seed=42,
+        v2_interface=True,
+        num_rays=24,
+    )
+
+    manifest = json.loads((out_clean / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["v2_interface"] is True
+    assert manifest["num_rays"] == 24
+    assert manifest["state_dim"] == V2_STATE_DIM
+    assert manifest["total_samples"] == 6
+
+    # Check exact parity with build_v2_causal_state, zeroed unc/cm, ray shapes, and causality.
+    with np.load(ep_clean / "geometry_gt.npz") as geo:
+        ee_p7 = np.asarray(geo["ee_pose_base"], dtype=np.float64)
+    tbl = pq.read_table(ep_clean / "episode.parquet")
+    s_raw = np.asarray(tbl["observation.state"].to_pylist(), dtype=np.float64)
+    sm_raw = np.asarray(tbl["observation.state_mask"].to_pylist(), dtype=np.float64)
+    a_raw = np.asarray(tbl["action"].to_pylist(), dtype=np.float64)
+
+    for step in (0, 2, t_probe):
+        f0 = next(out_clean.rglob(f"*_t{step:04d}.npz"))
+        f1 = next(out_mut.rglob(f"*_t{step:04d}.npz"))
+        with np.load(f0) as z0, np.load(f1) as z1:
+            for k in (
+                "occ_grid",
+                "points",
+                "valid_mask",
+                "ray_tokens",
+                "ray_valid",
+                "state",
+                "state_mask",
+            ):
+                assert np.array_equal(z0[k], z1[k]), f"v2 pred leak on {k} at t={step}"
+            assert z0["ray_tokens"].shape == (24, RAY_FEATURE_DIM)
+            assert z0["ray_valid"].shape == (24,)
+            assert int(z0["ray_valid"].sum()) >= 2
+            assert np.all(z0["points"][:, 6] == 0.0)
+            assert np.all(z0["points"][:, 11] == 0.0)
+            exp_s, exp_sm = build_v2_causal_state(
+                step,
+                pose7_to_se3(ee_p7[step]),
+                ee_p7[:, :3],
+                s_raw[:, -1],
+                sm_raw,
+                a_raw,
+                has_dest=True,
+                is_push=False,
+            )
+            assert np.allclose(z0["state"], exp_s, atol=1e-6)
+            assert np.allclose(z0["state_mask"], exp_sm, atol=1e-6)
+
+    # Roundtrip in GeoActionShardDataset + GeoActionPolicy with v2 rays and 15-dim state.
+    ds = GeoActionShardDataset(
+        out_clean,
+        pred_data_dir=out_clean,
+        pred_mix_ratio=1.0,
+        max_points=256,
+        num_rays=24,
+        task_balanced=True,
+        empty_fine_box_prob=0.5,
+        single_view_ray_drop_prob=0.5,
+        seed=7,
+    )
+    batch = next(iter(DataLoader(ds, batch_size=2, shuffle=False)))
+    assert batch["state"].shape == (2, V2_STATE_DIM)
+    assert batch["ray_tokens"].shape == (2, 24, RAY_FEATURE_DIM)
+    assert batch["ray_valid"].shape == (2, 24)
+    policy = GeoActionPolicy(
+        GeoActionConfig(
+            dim=64,
+            heads=4,
+            num_anchors=16,
+            knn_k=8,
+            point_layers=1,
+            scene_fusion_layers=1,
+            dec_layers=1,
+            num_rays=24,
+            state_dim=V2_STATE_DIM,
+            num_t_samples=2,
+        )
+    )
+    loss, metrics = policy.compute_loss(
+        batch["points"],
+        batch["valid_mask"],
+        batch["occ_grid"],
+        batch["state"],
+        batch["actions"],
+        state_mask=batch["state_mask"],
+        action_mask=batch["action_mask"],
+        ray_tokens=batch["ray_tokens"],
+        ray_valid=batch["ray_valid"],
+    )
+    assert torch.isfinite(loss)
+    assert all(torch.isfinite(v) for v in metrics.values())

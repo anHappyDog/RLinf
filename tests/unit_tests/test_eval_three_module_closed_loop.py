@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -33,6 +34,7 @@ from evaluations.cross_sim.eval_three_module_closed_loop import (
     GeoExpertRunner,
     MultiModalFrame,
     OnlineCausalContactModeTracker,
+    OnlineV2ProprioHistory,
     ThreeModuleBundle,
     ThreeModuleEvalConfig,
     VlmGrounder,
@@ -54,7 +56,10 @@ from evaluations.cross_sim.eval_three_module_closed_loop import (
     save_strict_json,
     summarize_episodes,
 )
-from examples.sft.build_geo_action_shards import derive_causal_contact_modes
+from examples.sft.build_geo_action_shards import (
+    build_v2_causal_state,
+    derive_causal_contact_modes,
+)
 from examples.sft.train_3d_expert import save_checkpoint as save_geo_expert_checkpoint
 from examples.sft.train_geo_action import WeightEma, save_geo_action_checkpoint
 from rlinf.models.embodiment.geo_action import (
@@ -62,6 +67,8 @@ from rlinf.models.embodiment.geo_action import (
     CONTACT_GRASP_CARRY,
     CONTACT_PUSH_PRESS,
     CONTACT_RELEASE,
+    RAY_FEATURE_DIM,
+    V2_STATE_DIM,
     GeoActionConfig,
     GeoActionPolicy,
 )
@@ -129,7 +136,16 @@ def _tiny_geo_expert_ckpt(tmp_path: Path, step: int = 2000) -> Path:
     return save_geo_expert_checkpoint(tmp_path / "geo_expert_run", step, model, cfg)
 
 
-def _tiny_geo_action_ckpt(tmp_path: Path, step: int = 5000) -> Path:
+def _tiny_geo_action_ckpt(
+    tmp_path: Path,
+    step: int = 5000,
+    *,
+    num_rays: int = 0,
+    state_dim: int = 5,
+    ablate_zero_contact_mode: bool = False,
+    ablate_zero_unc: bool = False,
+    run_name: str = "geo_action_run",
+) -> Path:
     cfg = GeoActionConfig(
         dim=64,
         heads=4,
@@ -140,7 +156,11 @@ def _tiny_geo_action_ckpt(tmp_path: Path, step: int = 5000) -> Path:
         scene_fusion_layers=1,
         dec_layers=2,
         grid_out_size=(2, 2, 2),
+        num_rays=num_rays,
+        state_dim=state_dim,
         num_t_samples=4,
+        ablate_zero_contact_mode=ablate_zero_contact_mode,
+        ablate_zero_unc=ablate_zero_unc,
     )
     torch.manual_seed(19)
     model = GeoActionPolicy(cfg)
@@ -152,7 +172,7 @@ def _tiny_geo_action_ckpt(tmp_path: Path, step: int = 5000) -> Path:
         )
     ema = WeightEma(model, decay=0.99)
     return save_geo_action_checkpoint(
-        tmp_path / "geo_action_run", step, model, cfg, ema=ema, phase=2
+        tmp_path / run_name, step, model, cfg, ema=ema, phase=2
     )
 
 
@@ -1330,3 +1350,534 @@ def test_coarse_hover_on_empty_triggers_once_and_logs_counts() -> None:
     assert diag["coarse_hover_source"] == "two_ray_triangulation"
     assert diag["active_surfels_before_hover"] == 2
     assert diag["active_surfels_after_hover"] == 120
+
+
+def test_online_v2_proprio_history_parity_and_causality() -> None:
+    """OnlineV2ProprioHistory matches build_v2_causal_state bit-for-bit across all 15 dims."""
+    max_w = 0.0868
+    ee_rots = [
+        np.diag([1.0, -1.0, -1.0]),
+        np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]),
+        np.diag([1.0, -1.0, -1.0]),
+        np.eye(3, dtype=np.float64),
+        np.diag([-1.0, 1.0, -1.0]),
+    ]
+    ee_pos = np.array(
+        [
+            [0.40, 0.00, 0.30],
+            [0.45, 0.02, 0.25],
+            [0.65, -0.05, 0.10],  # >0.15 m jump from t=0 to test [-0.15, 0.15] clip
+            [0.66, -0.04, 0.11],
+            [0.66, -0.04, 0.22],
+        ],
+        dtype=np.float64,
+    )
+    widths = np.array([0.0868, 0.0700, 0.0434, 0.0400, 0.0820], dtype=np.float64)
+    state_masks_raw = np.ones((len(widths), 8), dtype=np.float32)
+    actions_raw = np.zeros((len(widths), 8), dtype=np.float64)
+    actions_raw[:, -1] = [0.15, 0.55, 0.90, 0.85, 0.05]
+
+    tracker = OnlineV2ProprioHistory(
+        task_intent="pnp_general", max_gripper_width_m=max_w
+    )
+    for t in range(len(widths)):
+        t_ee = np.eye(4, dtype=np.float64)
+        t_ee[:3, :3] = ee_rots[t]
+        t_ee[:3, 3] = ee_pos[t]
+        ref_s, ref_m = build_v2_causal_state(
+            t,
+            t_ee,
+            ee_pos,
+            widths,
+            state_masks_raw,
+            actions_raw,
+            max_gripper_width_m=max_w,
+            upright_lock=0.0,
+            has_dest=True,
+            is_push=False,
+        )
+        got_s, got_m = tracker.update(ee_rots[t], ee_pos[t], float(widths[t]))
+        assert got_s.shape == (V2_STATE_DIM,) and got_s.dtype == np.float32
+        assert got_m.shape == (V2_STATE_DIM,) and got_m.dtype == np.float32
+        assert np.array_equal(got_s, ref_s), f"Mismatch at t={t}: {got_s} vs {ref_s}"
+        assert np.array_equal(got_m, ref_m), f"Mask mismatch at t={t}"
+        tracker.record_grip_cmd(float(actions_raw[t, -1]))
+
+    # Verify static task-intent flags and NaN gripper width masking.
+    rim_s, rim_m = OnlineV2ProprioHistory(task_intent="rim_grasp_pick").update(
+        np.diag([1.0, -1.0, -1.0]), ee_pos[0], float("nan")
+    )
+    assert rim_s[12] == 1.0 and rim_s[13] == 0.0 and rim_s[14] == 0.0
+    assert np.all(rim_m[3:7] == 0.0) and rim_m[10] == 0.0
+    assert np.all(rim_m[0:3] == 1.0) and np.all(rim_m[12:15] == 1.0)
+
+    push_s, _ = OnlineV2ProprioHistory(task_intent="push_to_target").update(
+        np.diag([1.0, -1.0, -1.0]), ee_pos[0], 0.02
+    )
+    assert push_s[12] == 0.0 and push_s[13] == 1.0 and push_s[14] == 1.0
+
+    close_s, _ = OnlineV2ProprioHistory(task_intent="drawer_close").update(
+        np.diag([1.0, -1.0, -1.0]), ee_pos[0], 0.02
+    )
+    assert close_s[13] == 1.0 and close_s[14] == 1.0
+
+    pick_s, _ = OnlineV2ProprioHistory(task_intent="pick_d16").update(
+        np.diag([1.0, -1.0, -1.0]), ee_pos[0], 0.08
+    )
+    assert pick_s[12] == 0.0 and pick_s[13] == 0.0 and pick_s[14] == 0.0
+
+
+def test_v2_geo_action_closed_loop_rays_empty_box_and_zero_vllm_leakage(
+    tmp_path: Path,
+) -> None:
+    """v2 loop emits calibrated rays when fine box is empty, never leaks om_arr under vllm, and keeps v1 intact."""
+    # 1) Verify _build_oracle_firewall_from_frames clip_to_grid drops out-of-box targets for v2 while keeping v1.
+    grid = VoxelGrid(origin=(-0.10, -0.10, 0.02), voxel_size=0.01, dims=(20, 20, 20))
+    ec0 = _make_lookat_ee2cam([0.0, 0.0, -0.20], [0.0, 0.0, 0.65])
+    ec1 = _make_lookat_ee2cam([0.04, 0.0, -0.18], [0.0, 0.0, 0.65])
+    h, w = 32, 32
+    far_depth = np.full(
+        (h, w), 0.85, dtype=np.float64
+    )  # z_ee ~ 0.65 m > grid max 0.22 m
+    f_ext = MultiModalFrame(
+        rgb=np.full((h, w, 3), 100, dtype=np.uint8),
+        depth_m=far_depth,
+        target_mask=np.ones((h, w), dtype=bool),
+        dest_mask=np.ones((h, w), dtype=bool),
+        robot_mask=np.zeros((h, w), dtype=bool),
+        intrinsics=(32.0, 32.0, 16.0, 16.0),
+        cam2base_cv=np.linalg.inv(ec0.astype(np.float64)),
+    )
+    f_wri = MultiModalFrame(
+        rgb=np.full((h, w, 3), 100, dtype=np.uint8),
+        depth_m=far_depth,
+        target_mask=np.ones((h, w), dtype=bool),
+        dest_mask=np.ones((h, w), dtype=bool),
+        robot_mask=np.zeros((h, w), dtype=bool),
+        intrinsics=(32.0, 32.0, 16.0, 16.0),
+        cam2base_cv=np.linalg.inv(ec1.astype(np.float64)),
+    )
+    codebook = get_normal_codebook(torch.device("cpu")).numpy().astype(np.float64)
+    intr_pair = np.tile(np.array([32.0, 32.0, 16.0, 16.0], dtype=np.float32), (2, 1))
+    ec_pair = np.stack((ec0, ec1), axis=0)
+    full_masks = np.ones((2, h, w), dtype=bool)
+
+    fw_v1 = _build_oracle_firewall_from_frames(
+        [f_ext, f_wri],
+        ee2cam=ec_pair,
+        intrinsics=intr_pair,
+        active_masks=full_masks,
+        dest_masks=None,
+        grid=grid,
+        max_points=128,
+        codebook=codebook,
+        clip_to_grid=False,
+    )
+    fw_v2 = _build_oracle_firewall_from_frames(
+        [f_ext, f_wri],
+        ee2cam=ec_pair,
+        intrinsics=intr_pair,
+        active_masks=full_masks,
+        dest_masks=None,
+        grid=grid,
+        max_points=128,
+        codebook=codebook,
+        clip_to_grid=True,
+    )
+    assert fw_v1.n_active_surfels > 0
+    assert fw_v2.n_active_surfels == 0
+
+    # 2) End-to-end v2 chunk loop: empty fine box + vllm ext_only + event_uncertainty refresh.
+    v2_ckpt = _tiny_geo_action_ckpt(
+        tmp_path,
+        step=7000,
+        num_rays=32,
+        state_dim=V2_STATE_DIM,
+        ablate_zero_contact_mode=True,
+        ablate_zero_unc=True,
+        run_name="geo_action_v2_run",
+    )
+    v2_runner = GeoActionRunner(v2_ckpt, device="cpu", precision="fp32")
+    assert v2_runner.num_rays == 32
+    assert v2_runner.state_dim == V2_STATE_DIM
+
+    cfg_v2 = ThreeModuleEvalConfig(
+        env="mujoco_dp",
+        suite="pnp_general",
+        task_suite="pnp_general",
+        geo_source="oracle",
+        vlm_source="vllm",
+        vlm_url="http://127.0.0.1:9999/v1",
+        vlm_model="qwen3.5",
+        vlm_protocol="ext_only",
+        vlm_trigger="event_uncertainty",
+        vlm_var_thresh=0.0,
+        uncertainty_samples=4,
+        action_source="geo_action",
+        geo_action_ckpt=v2_ckpt,
+        exec_horizon=4,
+        ode_steps=2,
+        max_points=64,
+        max_steps=8,
+        coarse_hover_on_empty=False,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle_v2 = ThreeModuleBundle(
+        cfg=cfg_v2,
+        vlm=VlmGrounder(
+            source="vllm",
+            vlm_url="http://127.0.0.1:9999/v1",
+            vlm_model="qwen3.5",
+            protocol="ext_only",
+        ),
+        geo_expert=None,
+        geo_action=v2_runner,
+        grid=grid,
+        codebook=codebook,
+    )
+
+    ee_p = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    ee_r = np.eye(3, dtype=np.float64)
+    seen_calls: list[dict[str, object]] = []
+    orig_predict = v2_runner.predict_action_with_uncertainty
+
+    def _spy_predict(
+        *args: object, **kwargs: object
+    ) -> tuple[np.ndarray, float, float]:
+        rt = kwargs.get("ray_tokens")
+        rv = kwargs.get("ray_valid")
+        seen_calls.append(
+            {
+                "state": np.array(args[3], copy=True),
+                "ray_tokens": np.array(rt, copy=True) if rt is not None else None,
+                "ray_valid": np.array(rv, copy=True) if rv is not None else None,
+            }
+        )
+        return orig_predict(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _forbid_gt_target() -> np.ndarray:
+        raise AssertionError("GT target pose leaked under vllm!")
+
+    def _forbid_gt_dest() -> np.ndarray | None:
+        raise AssertionError("GT dest pose leaked under vllm!")
+
+    # Chunk 0: VLM returns valid ext bbox -> rays emitted on view 0 only (0 surfels in fine box).
+    # Chunk 1: VLM returns invalid JSON -> proves ZERO om_arr leakage (0 valid rays!).
+    responses = [
+        ('{"bbox_2d": [200, 200, 500, 500]}', 5.0, None),
+        ("not valid json", 5.0, None),
+    ]
+    executed_chunks: list[np.ndarray] = []
+
+    def _exec_rec(raw: np.ndarray, h_exec: int) -> tuple[int, bool]:
+        executed_chunks.append(np.array(raw, copy=True))
+        return h_exec, False
+
+    trigger = VlmTriggerController(mode="event_uncertainty", var_thresh=0.0)
+    latencies: dict[str, list[float]] = {"geo_ms": [], "vlm_ms": [], "action_ms": []}
+
+    with (
+        mock.patch.object(vsp, "_post_chat", side_effect=responses),
+        mock.patch.object(
+            v2_runner, "predict_action_with_uncertainty", side_effect=_spy_predict
+        ),
+    ):
+        diag_v2 = _run_geo_action_chunk_loop(
+            bundle=bundle_v2,
+            trigger=trigger,
+            prompt="Pick up the red mug and place in basket.",
+            case_id="v2_empty_box_test",
+            task_intent="pnp_general",
+            max_steps=8,
+            max_gripper_width_m=0.0868,
+            capture_views_fn=lambda need_depth: (f_ext, f_wri),
+            get_d18_ee_pose_base_fn=lambda: (ee_p, ee_r),
+            get_gripper_width_fn=lambda: 0.0434,
+            get_fallback_target_base_fn=_forbid_gt_target,
+            get_dest_pos_base_fn=_forbid_gt_dest,
+            execute_chunk_fn=_exec_rec,
+            latencies=latencies,
+        )
+
+    assert diag_v2["chunks_executed"] == 2
+    assert diag_v2["min_active_surfels"] == 0
+    assert diag_v2["coarse_hover_used"] is False
+    assert diag_v2["mean_valid_rays"] > 0.0
+    assert len(seen_calls) == 2
+
+    # Chunk 0: valid rays from ext view ONLY (zero wrist mask & zero dest mask leakage).
+    c0_state = seen_calls[0]["state"]
+    c0_rt = seen_calls[0]["ray_tokens"]
+    c0_rv = seen_calls[0]["ray_valid"]
+    assert isinstance(c0_state, np.ndarray) and c0_state.shape == (V2_STATE_DIM,)
+    assert math.isclose(float(c0_state[6]), 0.5, abs_tol=1e-5)  # 1 - 0.0434/0.0868
+    assert c0_state[13] == 1.0  # static pnp_general has_dest without peeking GT dest
+    assert isinstance(c0_rt, np.ndarray) and c0_rt.shape == (32, RAY_FEATURE_DIM)
+    assert isinstance(c0_rv, np.ndarray) and c0_rv.shape == (32,)
+    assert int(c0_rv.sum()) > 0
+    assert np.all(c0_rt[c0_rv, 6] == 0.0)  # is_wrist == 0 (ext_only)
+    assert np.all(c0_rt[c0_rv, 7] == 1.0)  # is_target == 1
+    assert np.all(c0_rt[c0_rv, 8] == 0.0)  # is_dest == 0 (zero dest_mask leak)
+
+    # Chunk 1: VLM failed -> ray_valid MUST be all-False despite full-True om_arr!
+    c1_rv = seen_calls[1]["ray_valid"]
+    assert isinstance(c1_rv, np.ndarray) and int(c1_rv.sum()) == 0
+    # Chunk 1 last_grip_cmd matches exact clipped final gripper command from chunk 0.
+    c1_state = seen_calls[1]["state"]
+    expected_cmd0 = float(np.clip(executed_chunks[0][3, -1], 0.0, 1.0))
+    assert isinstance(c1_state, np.ndarray)
+    assert math.isclose(float(c1_state[6]), expected_cmd0, abs_tol=1e-6)
+
+    # 2b) Verify soft action-variance VLM refresh recomputes ray_tokens within the same chunk.
+    near_depth = np.full(
+        (h, w), 0.32, dtype=np.float64
+    )  # z_ee ~ 0.12 m inside fine box
+    f_ext_near = MultiModalFrame(
+        rgb=f_ext.rgb,
+        depth_m=near_depth,
+        target_mask=np.ones((h, w), dtype=bool),
+        dest_mask=np.zeros((h, w), dtype=bool),
+        robot_mask=np.zeros((h, w), dtype=bool),
+        intrinsics=f_ext.intrinsics,
+        cam2base_cv=f_ext.cam2base_cv,
+    )
+    f_wri_near = MultiModalFrame(
+        rgb=f_wri.rgb,
+        depth_m=near_depth,
+        target_mask=np.ones((h, w), dtype=bool),
+        dest_mask=np.zeros((h, w), dtype=bool),
+        robot_mask=np.zeros((h, w), dtype=bool),
+        intrinsics=f_wri.intrinsics,
+        cam2base_cv=f_wri.cam2base_cv,
+    )
+    refresh_calls: list[np.ndarray] = []
+
+    def _spy_refresh(
+        *args: object, **kwargs: object
+    ) -> tuple[np.ndarray, float, float]:
+        rt = kwargs.get("ray_tokens")
+        assert isinstance(rt, np.ndarray)
+        refresh_calls.append(np.array(rt, copy=True))
+        chunk_out, _, ms_out = orig_predict(*args, **kwargs)  # type: ignore[arg-type]
+        # Low var on chunk 0 so chunk 1 starts without querying VLM; high var on chunk 1 first pass -> refresh!
+        forced_var = 0.0 if len(refresh_calls) == 1 else 0.5
+        return chunk_out, forced_var, ms_out
+
+    cfg_ref = dataclasses.replace(cfg_v2, vlm_var_thresh=0.1)
+    bundle_ref = dataclasses.replace(bundle_v2, cfg=cfg_ref)
+    ref_responses = [
+        ('{"bbox_2d": [100, 100, 350, 350]}', 5.0, None),
+        ('{"bbox_2d": [650, 650, 900, 900]}', 5.0, None),
+    ]
+    ref_trigger = VlmTriggerController(mode="event_uncertainty", var_thresh=0.1)
+    with (
+        mock.patch.object(vsp, "_post_chat", side_effect=ref_responses),
+        mock.patch.object(
+            v2_runner, "predict_action_with_uncertainty", side_effect=_spy_refresh
+        ),
+    ):
+        _run_geo_action_chunk_loop(
+            bundle=bundle_ref,
+            trigger=ref_trigger,
+            prompt="Pick up the mug.",
+            case_id="v2_refresh_rays_test",
+            task_intent="pnp_general",
+            max_steps=8,
+            max_gripper_width_m=0.0868,
+            capture_views_fn=lambda need_depth: (f_ext_near, f_wri_near),
+            get_d18_ee_pose_base_fn=lambda: (ee_p, ee_r),
+            get_gripper_width_fn=lambda: 0.085,
+            get_fallback_target_base_fn=_forbid_gt_target,
+            get_dest_pos_base_fn=_forbid_gt_dest,
+            execute_chunk_fn=lambda raw, h_exec: (h_exec, False),
+            latencies={"geo_ms": [], "vlm_ms": [], "action_ms": []},
+        )
+    assert len(refresh_calls) == 3  # chunk 0, chunk 1 pre-refresh, chunk 1 post-refresh
+    assert "action_variance" in ref_trigger.event_trigger_counts
+    assert np.allclose(refresh_calls[0], refresh_calls[1])  # static ext reuse
+    assert not np.allclose(
+        refresh_calls[1], refresh_calls[2]
+    )  # recomputed after VLM refresh
+
+    # 3) Verify v1 checkpoint (num_rays=0, state_dim=5) still works identically with zero rays.
+    v1_ckpt = _tiny_geo_action_ckpt(tmp_path, step=5000, run_name="geo_action_v1_run")
+    v1_runner = GeoActionRunner(v1_ckpt, device="cpu", precision="fp32")
+    assert v1_runner.num_rays == 0
+    assert v1_runner.state_dim == 5
+
+    v1_kwargs_seen: list[dict[str, object]] = []
+    orig_v1_pred = v1_runner.predict_action_with_uncertainty
+
+    def _spy_v1(*args: object, **kwargs: object) -> tuple[np.ndarray, float, float]:
+        v1_kwargs_seen.append(dict(kwargs))
+        return orig_v1_pred(*args, **kwargs)  # type: ignore[arg-type]
+
+    cfg_v1 = ThreeModuleEvalConfig(
+        env="libero",
+        suite="libero_spatial",
+        task_suite="libero_spatial",
+        geo_source="oracle",
+        vlm_source="oracle_mask",
+        action_source="geo_action",
+        geo_action_ckpt=v1_ckpt,
+        exec_horizon=4,
+        ode_steps=2,
+        max_points=64,
+        max_steps=4,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle_v1 = ThreeModuleBundle(
+        cfg=cfg_v1,
+        vlm=VlmGrounder(source="oracle_mask"),
+        geo_expert=None,
+        geo_action=v1_runner,
+        grid=grid,
+        codebook=codebook,
+    )
+    with mock.patch.object(
+        v1_runner, "predict_action_with_uncertainty", side_effect=_spy_v1
+    ):
+        diag_v1 = _run_geo_action_chunk_loop(
+            bundle=bundle_v1,
+            trigger=VlmTriggerController(mode="initial_only"),
+            prompt="Pick up the mug.",
+            case_id="v1_compat_test",
+            task_intent="pick_d16",
+            max_steps=4,
+            max_gripper_width_m=0.0868,
+            capture_views_fn=lambda need_depth: (f_ext, f_wri),
+            get_d18_ee_pose_base_fn=lambda: (ee_p, ee_r),
+            get_gripper_width_fn=lambda: 0.085,
+            get_fallback_target_base_fn=lambda: np.array([0.0, 0.0, 0.65]),
+            get_dest_pos_base_fn=lambda: None,
+            execute_chunk_fn=lambda raw, h_exec: (h_exec, False),
+            latencies={"geo_ms": [], "vlm_ms": [], "action_ms": []},
+        )
+    assert diag_v1["chunks_executed"] == 1
+    assert diag_v1["mean_valid_rays"] == 0.0
+    assert diag_v1["mean_active_surfels"] > 0.0  # v1 keeps out-of-box target surfels
+    assert len(v1_kwargs_seen) == 1
+    assert "ray_tokens" not in v1_kwargs_seen[0]
+    assert "ray_valid" not in v1_kwargs_seen[0]
+
+    # 4) Regression test for P1/P2 fixes:
+    #    - v2 ckpt saved with ablate_zero_unc=False & ablate_zero_contact_mode=False STILL zeroes
+    #      pts_ready[:, 6] (unc) and pts_ready[:, 11] (contact_mode) in live eval.
+    #    - step_obs_buffer keeps OnlineV2ProprioHistory at exact 15 Hz single-step cadence under exec_horizon=4.
+    #    - oracle_mask with dest_pos_b=None sets has_dest=0.0 even for _DEST_INTENTS.
+    v2_no_ablate_ckpt = _tiny_geo_action_ckpt(
+        tmp_path,
+        step=7100,
+        num_rays=16,
+        state_dim=V2_STATE_DIM,
+        ablate_zero_contact_mode=False,
+        ablate_zero_unc=False,
+        run_name="geo_action_v2_no_ablate",
+    )
+    v2_na_runner = GeoActionRunner(v2_no_ablate_ckpt, device="cpu", precision="fp32")
+    cfg_p1 = ThreeModuleEvalConfig(
+        env="mujoco_dp",
+        suite="pnp_general",
+        task_suite="pnp_general",
+        geo_source="oracle",
+        vlm_source="oracle_mask",
+        action_source="geo_action",
+        geo_action_ckpt=v2_no_ablate_ckpt,
+        exec_horizon=4,
+        ode_steps=2,
+        max_points=64,
+        max_steps=8,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle_p1 = ThreeModuleBundle(
+        cfg=cfg_p1,
+        vlm=VlmGrounder(source="oracle_mask"),
+        geo_expert=None,
+        geo_action=v2_na_runner,
+        grid=grid,
+        codebook=codebook,
+    )
+    ee_traj = np.array(
+        [[0.40 + 0.01 * t, -0.05 + 0.005 * t, 0.25 - 0.004 * t] for t in range(9)],
+        dtype=np.float64,
+    )
+    grip_traj = np.array(
+        [0.086, 0.080, 0.070, 0.055, 0.042, 0.040, 0.039, 0.038, 0.038],
+        dtype=np.float64,
+    )
+    rot_fixed = np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+    sim_t = [0]
+    buf: list[tuple[np.ndarray, float, float | None]] = []
+    seen_p1: list[tuple[np.ndarray, np.ndarray]] = []
+    orig_na_pred = v2_na_runner.predict_action_with_uncertainty
+
+    def _spy_p1(*args: object, **kwargs: object) -> tuple[np.ndarray, float, float]:
+        seen_p1.append((np.array(args[0], copy=True), np.array(args[3], copy=True)))
+        return orig_na_pred(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _exec_p1(raw: np.ndarray, h_exec: int) -> tuple[int, bool]:
+        for k in range(h_exec):
+            sim_t[0] += 1
+            if k < h_exec - 1:
+                buf.append(
+                    (
+                        ee_traj[sim_t[0]].copy(),
+                        float(grip_traj[sim_t[0]]),
+                        float(np.clip(raw[k, -1], 0.0, 1.0)),
+                    )
+                )
+        return h_exec, False
+
+    orig_oracle_builder = _build_oracle_firewall_from_frames
+
+    def _build_with_nonzero_unc(*args: object, **kwargs: object) -> object:
+        fw_out = orig_oracle_builder(*args, **kwargs)  # type: ignore[arg-type]
+        fw_out.points[fw_out.valid_mask, 6] = 0.6667  # simulate GeoExpert unc_bin
+        return fw_out
+
+    with (
+        mock.patch(
+            "evaluations.cross_sim.eval_three_module_closed_loop._build_oracle_firewall_from_frames",
+            side_effect=_build_with_nonzero_unc,
+        ),
+        mock.patch.object(
+            v2_na_runner, "predict_action_with_uncertainty", side_effect=_spy_p1
+        ),
+    ):
+        _run_geo_action_chunk_loop(
+            bundle=bundle_p1,
+            trigger=VlmTriggerController(mode="initial_only"),
+            prompt="Pick up mug and place in basket.",
+            case_id="v2_p1_parity_test",
+            task_intent="pnp_general",
+            max_steps=8,
+            max_gripper_width_m=0.0868,
+            capture_views_fn=lambda need_depth: (f_ext_near, f_wri_near),
+            get_d18_ee_pose_base_fn=lambda: (ee_traj[sim_t[0]], rot_fixed),
+            get_gripper_width_fn=lambda: float(grip_traj[sim_t[0]]),
+            get_fallback_target_base_fn=lambda: np.array([0.0, 0.0, 0.12]),
+            get_dest_pos_base_fn=lambda: None,
+            execute_chunk_fn=_exec_p1,
+            latencies={"geo_ms": [], "vlm_ms": [], "action_ms": []},
+            step_obs_buffer=buf,
+        )
+    assert len(seen_p1) == 2
+    for pts_in, st_in in seen_p1:
+        assert np.all(pts_in[:, 6] == 0.0)  # unc zeroed even when ablate_zero_unc=False
+        assert np.all(
+            pts_in[:, 11] == 0.0
+        )  # contact_mode zeroed even when ablate_zero_contact_mode=False
+        assert st_in[13] == 0.0  # oracle_mask + dest_pos_b=None -> has_dest=0.0
+    # Chunk 1 (sim_t=4): state MUST match exact 15 Hz single-step history [t=2, t=3, t=4], NOT [0, 0, 4]!
+    st_c1 = seen_p1[1][1]
+    exp_w = np.clip(grip_traj[[2, 3, 4]] / 0.0868, 0.0, 1.0).astype(np.float32)
+    assert np.allclose(st_c1[3:6], exp_w, atol=1e-6)
+    assert math.isclose(float(st_c1[10]), float(exp_w[2] - exp_w[1]), abs_tol=1e-6)
+    exp_delta = (rot_fixed.T @ (ee_traj[4] - ee_traj[2])).astype(np.float32)
+    assert np.allclose(st_c1[7:10], exp_delta, atol=1e-6)
+    assert math.isclose(
+        float(st_c1[11]), float(np.linalg.norm(exp_delta)), abs_tol=1e-6
+    )

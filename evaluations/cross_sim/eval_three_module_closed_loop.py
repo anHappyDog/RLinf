@@ -83,8 +83,10 @@ from rlinf.models.embodiment.geo_action import (  # noqa: E402
     CONTACT_GRASP_CARRY,
     CONTACT_PUSH_PRESS,
     CONTACT_RELEASE,
+    V2_STATE_DIM,
     GeoActionPolicy,
     compute_surface_goal_flow,
+    extract_calibrated_ray_tokens,
 )
 from rlinf.models.embodiment.geo_expert import (  # noqa: E402
     OCC_FREE as GEO_OCC_FREE,
@@ -122,6 +124,16 @@ _STRIP_PREFIXES = ("_orig_mod.", "module.", "_fsdp_wrapped_module.")
 _STEP_DIR_RE = re.compile(r"global_step_(\d+)$")
 _PUSH_INTENTS = frozenset({"push_to_target", "drawer_close"})
 _UPRIGHT_INTENTS = frozenset({"rim_grasp_pick"})
+_DEST_INTENTS = frozenset(
+    {
+        "pnp_general",
+        "stacking_blocks",
+        "push_to_target",
+        "drawer_open_close",
+        "drawer_open",
+        "drawer_close",
+    }
+)
 
 
 def _strip_key(key: str) -> str:
@@ -988,11 +1000,14 @@ def populate_causal_surfel_channels(
     target_pos_base: np.ndarray | None,
     goal_pos_base: np.ndarray | None,
     contact_mode: int,
+    zero_unc: bool = False,
 ) -> tuple[np.ndarray, float | None]:
     """Populate causal ``goal_delta_p_ee`` (ch 8:11) & ``contact_mode`` (ch 11) matching shards."""
     pts = np.array(points, dtype=np.float32, copy=True)
     valid = np.asarray(valid_mask, dtype=bool)
     act_valid = pts[:, 7] * valid.astype(np.float32)
+    if zero_unc:
+        pts[:, 6] = 0.0
 
     if target_pos_base is None or goal_pos_base is None:
         pts[:, 8:11] = 0.0
@@ -1055,6 +1070,127 @@ def build_geo_action_state(
     return state, state_mask
 
 
+class OnlineV2ProprioHistory:
+    """Strictly causal 15D proprioception tracker matching ``build_v2_causal_state``."""
+
+    def __init__(
+        self,
+        *,
+        task_intent: str,
+        max_gripper_width_m: float = DEFAULT_MAX_GRIPPER_WIDTH_M,
+        has_dest: bool | None = None,
+    ) -> None:
+        self.task_intent = canonicalize_task_mode(task_intent)
+        self.max_gripper_width_m = float(max_gripper_width_m)
+        self._upright_lock = 1.0 if self.task_intent in _UPRIGHT_INTENTS else 0.0
+        self._default_has_dest = (
+            (self.task_intent in _DEST_INTENTS) if has_dest is None else bool(has_dest)
+        )
+        self._is_push = self.task_intent in _PUSH_INTENTS
+        self._grip_hist: list[float] = []
+        self._grip_valid_hist: list[bool] = []
+        self._ee_pos_hist: list[np.ndarray] = []
+        self.last_grip_cmd: float | None = None
+        self._step_count: int = 0
+
+    def record_grip_cmd(self, grip_cmd: float) -> None:
+        """Record the previous executed step's gripper closedness command."""
+        val = float(grip_cmd)
+        if math.isfinite(val):
+            self.last_grip_cmd = float(np.clip(val, 0.0, 1.0))
+        else:
+            self.last_grip_cmd = float("nan")
+
+    def _push_obs(self, ee_pos_base: np.ndarray, grip_width_m: float) -> None:
+        grip_valid = bool(
+            math.isfinite(float(grip_width_m)) and self.max_gripper_width_m > 0.0
+        )
+        w_norm = (
+            float(np.clip(float(grip_width_m) / self.max_gripper_width_m, 0.0, 1.0))
+            if grip_valid
+            else 0.0
+        )
+        ee_p = np.asarray(ee_pos_base, dtype=np.float64).reshape(3)
+
+        if self._step_count == 0:
+            self._grip_hist = [w_norm, w_norm, w_norm]
+            self._grip_valid_hist = [grip_valid, grip_valid, grip_valid]
+            self._ee_pos_hist = [ee_p.copy(), ee_p.copy(), ee_p.copy()]
+            if self.last_grip_cmd is None and grip_valid:
+                self.last_grip_cmd = float(np.clip(1.0 - w_norm, 0.0, 1.0))
+        else:
+            self._grip_hist = [self._grip_hist[1], self._grip_hist[2], w_norm]
+            self._grip_valid_hist = [
+                self._grip_valid_hist[1],
+                self._grip_valid_hist[2],
+                grip_valid,
+            ]
+            self._ee_pos_hist = [
+                self._ee_pos_hist[1],
+                self._ee_pos_hist[2],
+                ee_p.copy(),
+            ]
+        self._step_count += 1
+
+    def observe_intermediate_step(
+        self,
+        ee_pos_base: np.ndarray,
+        grip_width_m: float,
+        grip_cmd: float | None = None,
+    ) -> None:
+        """Advance rolling 15 Hz proprioception history for an intermediate chunk step."""
+        self._push_obs(ee_pos_base, grip_width_m)
+        if grip_cmd is not None:
+            self.record_grip_cmd(grip_cmd)
+
+    def update(
+        self,
+        ee_rot_d18_base: np.ndarray,
+        ee_pos_base: np.ndarray,
+        grip_width_m: float,
+        *,
+        has_dest: bool | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Update rolling history with current ``<= t`` obs and return ``(state[15], mask[15])``."""
+        self._push_obs(ee_pos_base, grip_width_m)
+
+        state = np.zeros((V2_STATE_DIM,), dtype=np.float32)
+        state_mask = np.zeros((V2_STATE_DIM,), dtype=np.float32)
+
+        rot_ee = np.asarray(ee_rot_d18_base, dtype=np.float64).reshape(3, 3)
+        state[0:3] = (-rot_ee[2, :]).astype(np.float32)
+        state_mask[0:3] = 1.0
+
+        for i in range(3):
+            if self._grip_valid_hist[i]:
+                state[3 + i] = np.float32(self._grip_hist[i])
+                state_mask[3 + i] = 1.0
+
+        if self.last_grip_cmd is not None and math.isfinite(self.last_grip_cmd):
+            state[6] = np.float32(np.clip(self.last_grip_cmd, 0.0, 1.0))
+            state_mask[6] = 1.0
+
+        p_cur = self._ee_pos_hist[2]
+        p_prev = self._ee_pos_hist[0]
+        if np.isfinite(p_cur).all() and np.isfinite(p_prev).all():
+            ee_delta = np.clip(rot_ee.T @ (p_cur - p_prev), -0.15, 0.15)
+            state[7:10] = ee_delta.astype(np.float32)
+            state_mask[7:10] = 1.0
+            state[11] = np.float32(np.linalg.norm(ee_delta))
+            state_mask[11] = 1.0
+
+        if self._grip_valid_hist[2] and self._grip_valid_hist[1]:
+            state[10] = np.float32(self._grip_hist[2] - self._grip_hist[1])
+            state_mask[10] = 1.0
+
+        dest_flag = self._default_has_dest if has_dest is None else bool(has_dest)
+        state[12] = np.float32(self._upright_lock)
+        state[13] = np.float32(1.0 if dest_flag else 0.0)
+        state[14] = np.float32(1.0 if self._is_push else 0.0)
+        state_mask[12:15] = 1.0
+        return state, state_mask
+
+
 class GeoActionRunner:
     """Loader and multi-sample BF16 Flow-Matching runner for Stage C ``GeoActionPolicy``."""
 
@@ -1090,6 +1226,8 @@ class GeoActionRunner:
                 break
         self.model.eval()
         self.config = self.model.config
+        self.num_rays = int(getattr(self.model.config, "num_rays", 0))
+        self.state_dim = int(getattr(self.model.config, "state_dim", 5))
 
     @torch.no_grad()
     def predict_action_with_uncertainty(
@@ -1100,6 +1238,8 @@ class GeoActionRunner:
         state: np.ndarray,
         *,
         state_mask: np.ndarray | None = None,
+        ray_tokens: np.ndarray | None = None,
+        ray_valid: np.ndarray | None = None,
         num_samples: int = 4,
         ode_steps: int = 10,
         exec_horizon: int = 4,
@@ -1134,6 +1274,20 @@ class GeoActionRunner:
             if state_mask is not None
             else None
         )
+        rt_t = (
+            torch.from_numpy(np.ascontiguousarray(ray_tokens, dtype=np.float32))
+            .unsqueeze(0)
+            .to(self.device, non_blocking=True)
+            if (self.num_rays > 0 and ray_tokens is not None)
+            else None
+        )
+        rv_t = (
+            torch.from_numpy(np.ascontiguousarray(ray_valid, dtype=bool))
+            .unsqueeze(0)
+            .to(self.device, non_blocking=True)
+            if (self.num_rays > 0 and ray_valid is not None)
+            else None
+        )
 
         gen = torch.Generator(device="cpu")
         if seed is not None:
@@ -1150,7 +1304,12 @@ class GeoActionRunner:
         with torch.autocast(
             device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp
         ):
-            mem, mem_valid = self.model.encode_scene(pts_t, val_t, occ_t)
+            if self.num_rays > 0:
+                mem, mem_valid = self.model.encode_scene(
+                    pts_t, val_t, occ_t, ray_tokens=rt_t, ray_valid=rv_t
+                )
+            else:
+                mem, mem_valid = self.model.encode_scene(pts_t, val_t, occ_t)
             mem_k = mem.expand(k, -1, -1)
             valid_k = mem_valid.expand(k, -1)
             st_k = st_t.expand(k, -1)
@@ -1318,6 +1477,7 @@ def _build_oracle_firewall_from_frames(
     max_points: int,
     codebook: np.ndarray,
     masked_view_indices: tuple[int, ...] | None = None,
+    clip_to_grid: bool = False,
 ) -> GeoFirewallOutput:
     """Build exact visible-only EE-local ``(G, S)`` from simulator depth matching shard builder."""
     t0 = time.perf_counter()
@@ -1342,6 +1502,7 @@ def _build_oracle_firewall_from_frames(
         ee2cam.astype(np.float64),
         grid,
         max_points=int(max_points),
+        clip_to_grid=bool(clip_to_grid),
         normal_codebook=codebook,
     )
     # Prevent unmasked views (all-False target mask) from outvoting VLM-masked views.
@@ -1354,6 +1515,7 @@ def _build_oracle_firewall_from_frames(
             ee2cam[sel].astype(np.float64),
             grid,
             max_points=int(max_points),
+            clip_to_grid=bool(clip_to_grid),
             normal_codebook=codebook,
         )
     elif masked_view_indices is not None and len(masked_view_indices) == 0:
@@ -1871,12 +2033,26 @@ def _run_geo_action_chunk_loop(
     latencies: dict[str, list[float]],
     move_ee_base_fn: Any | None = None,
     get_panda_ee_pose_base_fn: Any | None = None,
+    step_obs_buffer: list[tuple[np.ndarray, float, float | None]] | None = None,
 ) -> dict[str, Any]:
     """Run closed-loop Stage C ``GeoActionPolicy`` with composable Module 1 & Module 2."""
     assert bundle.geo_action is not None
     cfg = bundle.cfg
     use_oracle_gt = cfg.vlm_source == "oracle_mask"
+    geo_state_dim = int(getattr(bundle.geo_action, "state_dim", 5))
+    geo_num_rays = int(getattr(bundle.geo_action, "num_rays", 0))
+    use_v2_state = geo_state_dim == V2_STATE_DIM
+    use_rays = geo_num_rays > 0
+    v2_zero_channels = bool(use_v2_state or use_rays)
     mode_tracker = OnlineCausalContactModeTracker(task_intent=task_intent)
+    v2_proprio = (
+        OnlineV2ProprioHistory(
+            task_intent=task_intent,
+            max_gripper_width_m=max_gripper_width_m,
+        )
+        if use_v2_state
+        else None
+    )
 
     # Zero GT leakage under vllm: never read simulator target/dest poses; seed strictly from
     # first predicted active surfel cloud.
@@ -1898,6 +2074,7 @@ def _run_geo_action_chunk_loop(
     steps_done = 0
     chunks_run = 0
     active_counts: list[int] = []
+    valid_ray_counts: list[int] = []
     mode_counts: Counter[int] = Counter()
     hover_attempted = False
     coarse_hover_used = False
@@ -1987,6 +2164,7 @@ def _run_geo_action_chunk_loop(
                 max_points=cfg.max_points,
                 codebook=bundle.codebook,
                 masked_view_indices=masked_views,
+                clip_to_grid=use_rays,
             )
         else:
             assert bundle.geo_expert is not None
@@ -2043,6 +2221,7 @@ def _run_geo_action_chunk_loop(
                     max_points=cfg.max_points,
                     codebook=bundle.codebook,
                     masked_view_indices=masked_views,
+                    clip_to_grid=use_rays,
                 )
 
         last_n_active = fw.n_active_surfels
@@ -2122,21 +2301,47 @@ def _run_geo_action_chunk_loop(
             t_ee_base=t_ee_d18,
             target_pos_base=tgt_b,
             goal_pos_base=goal_b,
-            contact_mode=c_mode,
+            contact_mode=0 if v2_zero_channels else c_mode,
+            zero_unc=v2_zero_channels,
         )
         last_goal_delta_norm = goal_norm_m
-        state, state_mask = build_geo_action_state(
-            ee_r_d18_b,
-            grip_w,
-            task_intent=task_intent,
-            max_gripper_width_m=max_gripper_width_m,
-        )
+        if v2_proprio is not None:
+            has_dest_override = (dest_pos_b is not None) if use_oracle_gt else None
+            state, state_mask = v2_proprio.update(
+                ee_r_d18_b,
+                ee_p_b,
+                grip_w,
+                has_dest=has_dest_override,
+            )
+        else:
+            state, state_mask = build_geo_action_state(
+                ee_r_d18_b,
+                grip_w,
+                task_intent=task_intent,
+                max_gripper_width_m=max_gripper_width_m,
+            )
+
+        ray_tokens: np.ndarray | None = None
+        ray_valid: np.ndarray | None = None
+        if use_rays:
+            ray_tokens, ray_valid = extract_calibrated_ray_tokens(
+                active_masks[:2],
+                intr_arr[:2],
+                ee2cam_arr[:2],
+                num_rays=geo_num_rays,
+                is_wrist_flags=(False, True),
+                dest_masks=dest_masks_in[:2] if dest_masks_in is not None else None,
+            )
+            valid_ray_counts.append(int(np.sum(ray_valid)))
 
         # Module 3: Pure-3D Flow-Matching Action Expert + multi-sample variance.
         k_samples = (
             cfg.uncertainty_samples
             if (cfg.vlm_trigger == "event_uncertainty" or cfg.uncertainty_samples > 1)
             else 1
+        )
+        ray_kwargs: dict[str, Any] = (
+            {"ray_tokens": ray_tokens, "ray_valid": ray_valid} if use_rays else {}
         )
         raw_chunk, action_var, act_ms = (
             bundle.geo_action.predict_action_with_uncertainty(
@@ -2149,6 +2354,7 @@ def _run_geo_action_chunk_loop(
                 ode_steps=cfg.ode_steps,
                 exec_horizon=cfg.exec_horizon,
                 seed=cfg.seed + chunks_run * 997,
+                **ray_kwargs,
             )
         )
         latencies["action_ms"].append(act_ms)
@@ -2172,15 +2378,17 @@ def _run_geo_action_chunk_loop(
             trigger.record_query("action_variance", cached_vlm)
             latencies["vlm_ms"].append(cached_vlm.latency_ms)
             last_abstained = cached_vlm.abstained
+            active_masks = cached_vlm.active_masks
+            masked_views = cached_vlm.masked_view_indices
             if cfg.geo_source == "geo_expert" and fw._raw_preds is not None:
                 assert bundle.geo_expert is not None
                 fw = bundle.geo_expert.lift_and_export(
                     fw._raw_preds,
                     intr_arr,
                     ee2cam_arr,
-                    cached_vlm.active_masks,
+                    active_masks,
                     dest_masks=None,
-                    masked_view_indices=cached_vlm.masked_view_indices,
+                    masked_view_indices=masked_views,
                     num_surfels=cfg.max_points,
                     latency_ms=fw.latency_ms,
                 )
@@ -2189,12 +2397,13 @@ def _run_geo_action_chunk_loop(
                     frames,
                     ee2cam=ee2cam_arr,
                     intrinsics=intr_arr,
-                    active_masks=cached_vlm.active_masks,
+                    active_masks=active_masks,
                     dest_masks=None,
                     grid=bundle.grid,
                     max_points=cfg.max_points,
                     codebook=bundle.codebook,
-                    masked_view_indices=cached_vlm.masked_view_indices,
+                    masked_view_indices=masked_views,
+                    clip_to_grid=use_rays,
                 )
             last_n_active = fw.n_active_surfels
             active_counts[-1] = fw.n_active_surfels
@@ -2215,9 +2424,21 @@ def _run_geo_action_chunk_loop(
                 t_ee_base=t_ee_d18,
                 target_pos_base=tgt_b,
                 goal_pos_base=goal_b,
-                contact_mode=c_mode,
+                contact_mode=0 if v2_zero_channels else c_mode,
+                zero_unc=v2_zero_channels,
             )
             last_goal_delta_norm = goal_norm_ref
+            if use_rays:
+                ray_tokens, ray_valid = extract_calibrated_ray_tokens(
+                    active_masks[:2],
+                    intr_arr[:2],
+                    ee2cam_arr[:2],
+                    num_rays=geo_num_rays,
+                    is_wrist_flags=(False, True),
+                    dest_masks=None,
+                )
+                valid_ray_counts[-1] = int(np.sum(ray_valid))
+                ray_kwargs = {"ray_tokens": ray_tokens, "ray_valid": ray_valid}
             raw_chunk, action_var_ref, act_ms_ref = (
                 bundle.geo_action.predict_action_with_uncertainty(
                     pts_ready,
@@ -2229,13 +2450,30 @@ def _run_geo_action_chunk_loop(
                     ode_steps=cfg.ode_steps,
                     exec_horizon=cfg.exec_horizon,
                     seed=cfg.seed + chunks_run * 997 + 1,
+                    **ray_kwargs,
                 )
             )
             latencies["action_ms"].append(act_ms_ref)
             trigger.record_action_var(action_var_ref)
             last_action_var = action_var_ref
 
+        if step_obs_buffer is not None:
+            step_obs_buffer.clear()
         executed, done = execute_chunk_fn(raw_chunk, cfg.exec_horizon)
+        if v2_proprio is not None:
+            if step_obs_buffer is not None:
+                for p_mid, gw_mid, gcmd_mid in step_obs_buffer:
+                    v2_proprio.observe_intermediate_step(
+                        p_mid, gw_mid, grip_cmd=gcmd_mid
+                    )
+                step_obs_buffer.clear()
+            if raw_chunk.size > 0 and executed > 0:
+                last_idx = min(
+                    max(1, int(cfg.exec_horizon)) - 1, int(raw_chunk.shape[0]) - 1
+                )
+                v2_proprio.record_grip_cmd(
+                    float(np.clip(raw_chunk[last_idx, -1], 0.0, 1.0))
+                )
         steps_done += int(executed)
         chunks_run += 1
         if done or executed <= 0:
@@ -2248,6 +2486,9 @@ def _run_geo_action_chunk_loop(
         if active_counts
         else 0.0,
         "min_active_surfels": int(min(active_counts)) if active_counts else 0,
+        "mean_valid_rays": round(float(np.mean(valid_ray_counts)), 2)
+        if valid_ray_counts
+        else 0.0,
         "contact_mode_counts": {str(k): int(v) for k, v in mode_counts.items()},
         "coarse_hover_used": coarse_hover_used,
         "coarse_hover_source": coarse_hover_source,
@@ -2544,6 +2785,8 @@ def run_libero_episode(
                 p_b, r_p_b = _get_ee_pose_base()
                 return p_b, contract.panda_rot_to_d18_rot(r_p_b)
 
+            step_obs_buf: list[tuple[np.ndarray, float, float | None]] = []
+
             def _exec_libero_chunk(
                 raw_chunk: np.ndarray, exec_h: int
             ) -> tuple[int, bool]:
@@ -2577,6 +2820,17 @@ def run_libero_episode(
                     decoded.gripper_closedness[:h_src],
                     n_out=n_out,
                 )
+                sample_ks = (
+                    {
+                        min(
+                            n_out - 2,
+                            max(0, int(round(j * n_out / h_src)) - 1),
+                        )
+                        for j in range(1, h_src)
+                    }
+                    if n_out > 1 and h_src > 1
+                    else set()
+                )
                 ran = 0
                 for k in range(n_out):
                     if step >= max_steps:
@@ -2594,6 +2848,12 @@ def run_libero_episode(
                     obs, _, _, _ = env.step(act)
                     step += 1
                     ran += 1
+                    if k in sample_ks:
+                        p_mid_b, _ = _get_ee_pose_base()
+                        gw_mid = libero_robotiq_gripper.get_libero_gripper_width_m(
+                            env, obs, robot_uid=robot_uid, pad_geom_ids=pad_geom_ids
+                        )
+                        step_obs_buf.append((p_mid_b, float(gw_mid), float(grip_20[k])))
                     if _update_tracker():
                         return ran, True
                 return ran, False
@@ -2622,6 +2882,7 @@ def run_libero_episode(
                     base_pos_w + base_rot_w @ p_b, base_rot_w @ r_b, g, n, tol
                 ),
                 get_panda_ee_pose_base_fn=_get_ee_pose_base,
+                step_obs_buffer=step_obs_buf,
             )
     except Exception as exc:  # noqa: BLE001
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
@@ -2906,6 +3167,8 @@ def run_maniskill_episode(
                 p_b, r_p_b = _get_ee_pose_base()
                 return p_b, contract.panda_rot_to_d18_rot(r_p_b)
 
+            step_obs_buf: list[tuple[np.ndarray, float, float | None]] = []
+
             def _exec_ms_chunk(raw_chunk: np.ndarray, exec_h: int) -> tuple[int, bool]:
                 nonlocal obs, step
                 cur_p, cur_r, q_cur, _, rp_now, rr_now = maniskill_env._get_ms_state(
@@ -2927,16 +3190,21 @@ def run_maniskill_episode(
                 for k in range(h_eff):
                     if step >= max_steps:
                         return ran, True
+                    g_cmd_k = float(decoded.gripper_closedness[k])
                     act = maniskill_env._world_pose_to_ms_action(
                         decoded.target_positions[k],
                         decoded.target_rotations[k],
-                        float(decoded.gripper_closedness[k]),
+                        g_cmd_k,
                         rp_now,
                         rr_now,
                     )
                     obs, _, _, _, _ = env.step(act)
                     step += 1
                     ran += 1
+                    if k < h_eff - 1:
+                        p_mid_b, _ = _get_ee_pose_base()
+                        gw_mid = float(maniskill_env._get_ms_state(env)[3])
+                        step_obs_buf.append((p_mid_b, gw_mid, g_cmd_k))
                     if _update_tracker():
                         return ran, True
                 return ran, False
@@ -2963,6 +3231,7 @@ def run_maniskill_episode(
                     rp_w + rr_w @ p_b, rr_w @ r_b, g, n, tol
                 ),
                 get_panda_ee_pose_base_fn=_get_ee_pose_base,
+                step_obs_buffer=step_obs_buf,
             )
     except Exception as exc:  # noqa: BLE001
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
@@ -3313,6 +3582,7 @@ def run_mujoco_dp_episode(
                         lift_b, cand.tcp_rot_base, 1.0, max(25, max_steps - step), 0.0
                     )
             else:
+                step_obs_buf: list[tuple[np.ndarray, float, float | None]] = []
 
                 def _exec_dp_chunk(
                     raw_chunk: np.ndarray, exec_h: int
@@ -3339,12 +3609,17 @@ def run_mujoco_dp_episode(
                     for k in range(h_eff):
                         if step >= max_steps:
                             return ran, True
+                        g_cmd_k = float(decoded.gripper_closedness[k])
                         _step_ee_world(
                             decoded.target_positions[k],
                             decoded.target_rotations[k],
-                            float(decoded.gripper_closedness[k]),
+                            g_cmd_k,
                         )
                         ran += 1
+                        if k < h_eff - 1:
+                            p_mid_b, _ = _get_ee_base()
+                            gw_mid = float(emb.get_gripper_width(world))
+                            step_obs_buf.append((p_mid_b, gw_mid, g_cmd_k))
                     return ran, False
 
                 diag.update(
@@ -3365,6 +3640,7 @@ def run_mujoco_dp_episode(
                         get_dest_pos_base_fn=_get_dest_base,
                         execute_chunk_fn=_exec_dp_chunk,
                         latencies=latencies,
+                        step_obs_buffer=step_obs_buf,
                     )
                 )
 

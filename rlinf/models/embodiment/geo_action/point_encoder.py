@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -35,8 +36,205 @@ CONTACT_RELEASE: int = 3
 NUM_CONTACT_MODES: int = 4
 
 POINT_FEATURE_DIM: int = 12
+RAY_FEATURE_DIM: int = 10
+V2_STATE_DIM: int = 15
 _EDGE_FEATURE_DIM: int = 17
 _ANCHOR_FEATURE_DIM: int = 16
+
+
+def _sample_pixel_indices(num_pixels: int, count: int) -> np.ndarray:
+    """Deterministically select ``min(num_pixels, count)`` uniform-stride indices."""
+    k = min(num_pixels, count)
+    if k <= 0:
+        return np.empty((0,), dtype=np.int64)
+    idx = np.floor((np.arange(k, dtype=np.float64) + 0.5) * (num_pixels / float(k)))
+    return np.clip(idx.astype(np.int64), 0, num_pixels - 1)
+
+
+def extract_calibrated_ray_tokens(
+    active_masks: np.ndarray,
+    intrinsics: np.ndarray,
+    ee2cam: np.ndarray,
+    *,
+    num_rays: int = 32,
+    is_wrist_flags: Sequence[bool] | None = None,
+    dest_masks: np.ndarray | None = None,
+    view_ages: Sequence[float] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract deterministic EE-frame Plücker ray tokens from calibrated multi-view masks.
+
+    Each 10-dim token encodes ``[d_ee(3), m_ee(3), is_wrist, is_target, is_dest, view_age]``,
+    where ``d_ee`` is the unit ray direction and ``m_ee = c_ee x d_ee`` is the Plücker moment
+    in the end-effector frame.
+    """
+    if num_rays < 0:
+        raise ValueError(f"Expected non-negative num_rays, got {num_rays}")
+    active_arr = np.asarray(active_masks)
+    if active_arr.ndim != 3:
+        raise ValueError(
+            f"Expected active_masks [V, H, W], got {tuple(active_arr.shape)}"
+        )
+    v_cnt, h_img, w_img = active_arr.shape
+    active_bool = active_arr > 0.5
+
+    intr_arr = np.asarray(intrinsics, dtype=np.float64)
+    if intr_arr.shape != (v_cnt, 4):
+        raise ValueError(
+            f"Expected intrinsics ({v_cnt}, 4), got {tuple(intr_arr.shape)}"
+        )
+    ee2cam_arr = np.asarray(ee2cam, dtype=np.float64)
+    if ee2cam_arr.shape != (v_cnt, 4, 4):
+        raise ValueError(
+            f"Expected ee2cam ({v_cnt}, 4, 4), got {tuple(ee2cam_arr.shape)}"
+        )
+
+    dest_bool: np.ndarray | None = None
+    if dest_masks is not None:
+        dest_arr = np.asarray(dest_masks)
+        if dest_arr.shape != (v_cnt, h_img, w_img):
+            raise ValueError(
+                f"Expected dest_masks {(v_cnt, h_img, w_img)}, got {tuple(dest_arr.shape)}"
+            )
+        dest_bool = dest_arr > 0.5
+
+    if is_wrist_flags is None:
+        wrist_flags = [v >= 1 for v in range(v_cnt)]
+    else:
+        wrist_flags = [bool(flag) for flag in is_wrist_flags]
+        if len(wrist_flags) != v_cnt:
+            raise ValueError(
+                f"Expected is_wrist_flags length {v_cnt}, got {len(wrist_flags)}"
+            )
+
+    if view_ages is None:
+        ages = [0.0] * v_cnt
+    else:
+        ages = [float(age) for age in view_ages]
+        if len(ages) != v_cnt:
+            raise ValueError(f"Expected view_ages length {v_cnt}, got {len(ages)}")
+
+    ray_tokens = np.zeros((num_rays, RAY_FEATURE_DIM), dtype=np.float32)
+    ray_valid = np.zeros((num_rays,), dtype=bool)
+    if num_rays == 0 or v_cnt == 0:
+        return ray_tokens, ray_valid
+
+    base_quota = num_rays // v_cnt
+    remainder = num_rays % v_cnt
+    cursor = 0
+
+    for v in range(v_cnt):
+        q_v = base_quota + (1 if v < remainder else 0)
+        if q_v <= 0:
+            continue
+
+        tgt_rc = np.argwhere(active_bool[v])
+        dst_rc = (
+            np.argwhere(dest_bool[v])
+            if dest_bool is not None
+            else np.empty((0, 2), dtype=np.int64)
+        )
+        has_tgt = len(tgt_rc) > 0
+        has_dst = len(dst_rc) > 0
+        if not has_tgt and not has_dst:
+            continue
+
+        if has_tgt and has_dst:
+            if q_v == 1:
+                n_tgt, n_dst = 1, 0
+            else:
+                n_dst = max(1, q_v // 4)
+                n_tgt = q_v - n_dst
+        elif has_tgt:
+            n_tgt, n_dst = q_v, 0
+        else:
+            n_tgt, n_dst = 0, q_v
+
+        fx, fy, cx, cy = intr_arr[v]
+        if abs(fx) <= 0.0 or abs(fy) <= 0.0:
+            raise ValueError(
+                f"Expected non-zero focal lengths for view {v}, got fx={fx}, fy={fy}"
+            )
+        rot_e2c = ee2cam_arr[v, :3, :3]
+        trans_e2c = ee2cam_arr[v, :3, 3]
+        c_ee = -(rot_e2c.T @ trans_e2c)
+
+        is_wrist = 1.0 if wrist_flags[v] else 0.0
+        age_val = ages[v]
+
+        for rc_pool, n_req, is_target_val, is_dest_val in (
+            (tgt_rc, n_tgt, 1.0, 0.0),
+            (dst_rc, n_dst, 0.0, 1.0),
+        ):
+            if n_req <= 0 or len(rc_pool) == 0:
+                continue
+            sel = rc_pool[_sample_pixel_indices(len(rc_pool), n_req)]
+            v_rows = sel[:, 0].astype(np.float64)
+            u_cols = sel[:, 1].astype(np.float64)
+
+            d_cam = np.stack(
+                (
+                    (u_cols + 0.5 - cx) / fx,
+                    (v_rows + 0.5 - cy) / fy,
+                    np.ones_like(u_cols),
+                ),
+                axis=-1,
+            )
+            d_cam = d_cam / np.linalg.norm(d_cam, axis=-1, keepdims=True)
+            d_ee = d_cam @ rot_e2c
+            d_ee = d_ee / np.linalg.norm(d_ee, axis=-1, keepdims=True)
+            m_ee = np.cross(c_ee[None, :], d_ee)
+
+            k_emit = len(sel)
+            end = cursor + k_emit
+            ray_tokens[cursor:end, 0:3] = d_ee.astype(np.float32)
+            ray_tokens[cursor:end, 3:6] = m_ee.astype(np.float32)
+            ray_tokens[cursor:end, 6] = is_wrist
+            ray_tokens[cursor:end, 7] = is_target_val
+            ray_tokens[cursor:end, 8] = is_dest_val
+            ray_tokens[cursor:end, 9] = age_val
+            ray_valid[cursor:end] = True
+            cursor = end
+
+    return ray_tokens, ray_valid
+
+
+def transform_plucker_rays_rigid(
+    ray_tokens: np.ndarray,
+    ray_valid: np.ndarray,
+    rot: np.ndarray,
+    trans: np.ndarray,
+) -> np.ndarray:
+    """Apply an exact rigid SE(3) transform ``p' = rot @ p + trans`` to Plücker rays."""
+    rays_in = np.asarray(ray_tokens)
+    if rays_in.ndim != 2 or rays_in.shape[1] != RAY_FEATURE_DIM:
+        raise ValueError(
+            f"Expected ray_tokens [K, {RAY_FEATURE_DIM}], got {tuple(rays_in.shape)}"
+        )
+    valid = np.asarray(ray_valid, dtype=bool)
+    if valid.shape != (rays_in.shape[0],):
+        raise ValueError(
+            f"Expected ray_valid ({rays_in.shape[0]},), got {tuple(valid.shape)}"
+        )
+    rot_m = np.asarray(rot, dtype=np.float64)
+    trans_v = np.asarray(trans, dtype=np.float64)
+    if rot_m.shape != (3, 3):
+        raise ValueError(f"Expected rot (3, 3), got {tuple(rot_m.shape)}")
+    if trans_v.shape != (3,):
+        raise ValueError(f"Expected trans (3,), got {tuple(trans_v.shape)}")
+
+    rays = rays_in.astype(np.float64, copy=False)
+    out = np.zeros_like(rays, dtype=np.float64)
+    if np.any(valid):
+        d = rays[valid, 0:3]
+        m = rays[valid, 3:6]
+        d_new = d @ rot_m.T
+        d_norm = np.maximum(np.linalg.norm(d_new, axis=-1, keepdims=True), 1e-12)
+        d_new = d_new / d_norm
+        m_new = m @ rot_m.T + np.cross(trans_v[None, :], d_new)
+        out[valid, 0:3] = d_new
+        out[valid, 3:6] = m_new
+        out[valid, 6:10] = rays[valid, 6:10]
+    return out.astype(rays_in.dtype, copy=False)
 
 
 def compute_surface_goal_flow(
@@ -566,3 +764,43 @@ class OccupancyGridEncoder(nn.Module):
         tokens = self.proj(self.pool(h)).flatten(2).transpose(1, 2)
         tokens = tokens + self.pos_enc(self.out_coords).unsqueeze(0) + self.grid_pos_emb
         return self.out_norm(tokens)
+
+
+class CalibratedRayEncoder(nn.Module):
+    """Encode calibrated EE-frame Plücker ray tokens ``[B, K, 10]`` into scene tokens."""
+
+    def __init__(self, dim: int = 512) -> None:
+        super().__init__()
+        self.dim = dim
+        self.moment_pos_enc = _FourierPosEnc3D(dim)
+        self.ray_proj = nn.Sequential(
+            nn.Linear(RAY_FEATURE_DIM, dim),
+            nn.SiLU(),
+            nn.Linear(dim, dim),
+        )
+        self.out_norm = nn.LayerNorm(dim)
+
+    def forward(
+        self, ray_tokens: torch.Tensor, ray_valid: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode ``ray_tokens [B, K, 10]`` + ``ray_valid [B, K]`` -> ``([B, K, D], [B, K])``."""
+        if ray_tokens.ndim != 3 or ray_tokens.shape[-1] != RAY_FEATURE_DIM:
+            raise ValueError(
+                f"Expected ray_tokens [B, K, {RAY_FEATURE_DIM}], got {tuple(ray_tokens.shape)}"
+            )
+        if ray_valid.shape != ray_tokens.shape[:2]:
+            raise ValueError(
+                f"Expected ray_valid {tuple(ray_tokens.shape[:2])}, got {tuple(ray_valid.shape)}"
+            )
+        dtype = self.ray_proj[0].weight.dtype
+        valid = ray_valid.bool()
+        rays_clean = torch.where(
+            valid.unsqueeze(-1),
+            ray_tokens.float(),
+            torch.zeros_like(ray_tokens, dtype=torch.float32),
+        )
+        h = self.ray_proj(rays_clean.to(dtype=dtype)) + self.moment_pos_enc(
+            rays_clean[..., 3:6]
+        )
+        tokens = self.out_norm(h) * valid.unsqueeze(-1).to(dtype=h.dtype)
+        return tokens, valid

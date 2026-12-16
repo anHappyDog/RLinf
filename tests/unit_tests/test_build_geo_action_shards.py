@@ -32,6 +32,7 @@ from examples.sft.build_geo_action_shards import (
     DEFAULT_PICK_LIFT_GOAL_M,
     POS_QUANTUM_M,
     build_shards,
+    build_v2_causal_state,
     build_visible_occ_and_points,
     canonicalize_task_mode,
     compute_causal_goal_pose,
@@ -45,7 +46,12 @@ from examples.sft.build_geo_action_shards import (
     main as build_shards_main,
 )
 from examples.sft.collect_3d_expert_data import build_zbuffer_voxel_labels
-from examples.sft.train_geo_action import GeoActionShardDataset
+from examples.sft.train_geo_action import (
+    GeoActionShardDataset,
+    TaskBalancedSampler,
+    augment_3d_sample,
+)
+from examples.sft.train_geo_action import main as train_geo_action_main
 from rlinf.data.datasets.openpi_official.action_space import (
     EE_LOCAL_REPRESENTATION,
     encode_actions,
@@ -60,6 +66,8 @@ from rlinf.models.embodiment.geo_action import (
     OCC_SURFACE,
     OCC_UNKNOWN,
     POINT_FEATURE_DIM,
+    RAY_FEATURE_DIM,
+    V2_STATE_DIM,
     GeoActionConfig,
     GeoActionPolicy,
     compute_surface_goal_flow,
@@ -858,3 +866,401 @@ def test_validation_missing_keys_and_10d_passthrough(tmp_path: Path) -> None:
     empty_dir.mkdir()
     with pytest.raises(FileNotFoundError, match="No valid episodes"):
         build_shards([empty_dir], tmp_path / "out3", num_workers=1)
+
+
+def test_v2_interface_fields_grid_clip_and_strict_causality(tmp_path: Path) -> None:
+    """v2 shards emit 15-dim causal state, Plücker rays, grid-clipped points, and zero unc/cm."""
+    t_probe = 8
+    ds_pnp = tmp_path / "ds_v2_pnp"
+    ds_pnp_mut = tmp_path / "ds_v2_pnp_mut"
+    ds_push = tmp_path / "ds_v2_push"
+    _write_mock_episode(
+        ds_pnp,
+        "ep_v2",
+        num_steps=20,
+        num_hold_steps=0,
+        preset_name="pnp_general",
+        has_dest=True,
+    )
+    ep_mut = _write_mock_episode(
+        ds_pnp_mut,
+        "ep_v2",
+        num_steps=20,
+        num_hold_steps=0,
+        preset_name="pnp_general",
+        has_dest=True,
+    )
+    _write_mock_episode(
+        ds_push,
+        "ep_push",
+        num_steps=12,
+        num_hold_steps=0,
+        preset_name="push_to_target",
+        has_dest=True,
+    )
+
+    # Mutate ALL future frames t' > t_probe and ALL actions[t_probe:] (including t_probe!).
+    with np.load(ep_mut / "geometry_gt.npz") as g:
+        mut_geo = {k: np.array(g[k], copy=True) for k in g.files}
+    mut_geo["ee_pose_base"][t_probe + 1 :, :3] += 0.35
+    mut_geo["target_pose_base"][t_probe + 1 :, :3] -= 0.25
+    mut_geo["dest_pose_base"][t_probe + 1 :, :3] += 0.40
+    for cam in ("primary", "auxiliary", "wrist"):
+        mut_geo[f"{cam}_depth_mm"][t_probe + 1 :] = 0
+        mut_geo[f"{cam}_seg"][t_probe + 1 :] = 0
+    np.savez_compressed(ep_mut / "geometry_gt.npz", **mut_geo)
+
+    tbl = pq.read_table(ep_mut / "episode.parquet")
+    s_mut = np.asarray(tbl["observation.state"].to_pylist(), dtype=np.float32)
+    a_mut = np.asarray(tbl["action"].to_pylist(), dtype=np.float32)
+    a_mut[t_probe:, :7] += 0.30
+    a_mut[t_probe:, 7] = 1.0 - a_mut[t_probe:, 7]
+    s_mut[t_probe + 1 :, 7] = 0.002
+    pq.write_table(
+        pa.table(
+            {
+                "action": _fsl(a_mut),
+                "observation.state": _fsl(s_mut),
+                "observation.state_mask": _fsl(np.ones_like(s_mut)),
+                "source.timestamp": tbl["source.timestamp"],
+                "source.post_policy_hold": tbl["source.post_policy_hold"],
+            }
+        ),
+        ep_mut / "episode.parquet",
+    )
+
+    out_v2 = tmp_path / "out_v2"
+    out_v2_mut = tmp_path / "out_v2_mut"
+    rc = build_shards_main(
+        [
+            "--dataset-dirs",
+            str(ds_pnp),
+            str(ds_push),
+            "--output-dir",
+            str(out_v2),
+            "--max-points",
+            "512",
+            "--num-workers",
+            "1",
+            "--v2-interface",
+            "--num-rays",
+            "24",
+            "--seed",
+            "77",
+        ]
+    )
+    assert rc == 0
+    build_shards(
+        [ds_pnp_mut],
+        out_v2_mut,
+        max_points=512,
+        num_workers=1,
+        v2_interface=True,
+        num_rays=24,
+        seed=77,
+    )
+
+    manifest = json.loads((out_v2 / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["v2_interface"] is True
+    assert manifest["num_rays"] == 24
+    assert manifest["state_dim"] == V2_STATE_DIM
+
+    grid = VoxelGrid.fine_grasp()
+    bmin = np.asarray(grid.bounds_min, dtype=np.float32) - 1e-5
+    bmax = np.asarray(grid.bounds_max, dtype=np.float32) + 1e-5
+
+    f_orig = next(out_v2.rglob(f"ep_v2_t{t_probe:04d}.npz"))
+    f_mut = next(out_v2_mut.rglob(f"ep_v2_t{t_probe:04d}.npz"))
+    with np.load(f_orig) as z0, np.load(f_mut) as z1:
+        for key in (
+            "points",
+            "valid_mask",
+            "occ_grid",
+            "ray_tokens",
+            "ray_valid",
+            "state",
+            "state_mask",
+        ):
+            assert np.array_equal(z0[key], z1[key]), f"v2 causality leak on {key}!"
+        assert z0["state"].shape == (V2_STATE_DIM,)
+        assert z0["state_mask"].shape == (V2_STATE_DIM,)
+        assert np.all(z0["state_mask"] == 1.0)
+        assert z0["ray_tokens"].shape == (24, RAY_FEATURE_DIM)
+        assert z0["ray_valid"].shape == (24,)
+        assert int(z0["ray_valid"].sum()) >= 2
+        # Zero unc (ch 6) and contact_mode (ch 11) in v2.
+        assert np.all(z0["points"][:, 6] == 0.0)
+        assert np.all(z0["points"][:, 11] == 0.0)
+        # All valid points strictly inside the 5mm fine_grasp grid box.
+        vpts = z0["points"][z0["valid_mask"], 0:3]
+        assert vpts.shape[0] > 0
+        assert np.all(vpts >= bmin) and np.all(vpts <= bmax)
+
+    # Verify exact 15-dim causal state values against raw parquet + geometry_gt at t=0 and t=8.
+    with np.load(ds_pnp / "episodes/ep_v2/geometry_gt.npz") as g:
+        ee_p7 = np.asarray(g["ee_pose_base"], dtype=np.float64)
+    tbl_orig = pq.read_table(ds_pnp / "episodes/ep_v2/episode.parquet")
+    s_raw = np.asarray(tbl_orig["observation.state"].to_pylist(), dtype=np.float64)
+    a_raw = np.asarray(tbl_orig["action"].to_pylist(), dtype=np.float64)
+    sm_raw = np.asarray(
+        tbl_orig["observation.state_mask"].to_pylist(), dtype=np.float64
+    )
+
+    for step_t in (0, t_probe):
+        expected_s, expected_sm = build_v2_causal_state(
+            step_t,
+            pose7_to_se3(ee_p7[step_t]),
+            ee_p7[:, :3],
+            s_raw[:, -1],
+            sm_raw,
+            a_raw,
+            has_dest=True,
+            is_push=False,
+        )
+        with np.load(next(out_v2.rglob(f"ep_v2_t{step_t:04d}.npz"))) as zt:
+            assert np.allclose(zt["state"], expected_s, atol=1e-6)
+            assert np.allclose(zt["state_mask"], expected_sm, atol=1e-6)
+            assert float(zt["state"][12]) == 0.0  # upright_lock
+            assert float(zt["state"][13]) == 1.0  # has_dest
+            assert float(zt["state"][14]) == 0.0  # is_push
+            if step_t == 0:
+                assert float(zt["state"][6]) == pytest.approx(
+                    1.0 - float(zt["state"][5]), abs=1e-6
+                )
+                assert np.allclose(zt["state"][7:10], 0.0)
+                assert float(zt["state"][11]) == 0.0
+            else:
+                assert float(zt["state"][6]) == pytest.approx(
+                    float(np.clip(a_raw[step_t - 1, -1], 0.0, 1.0)), abs=1e-6
+                )
+
+    with np.load(next(out_v2.rglob("ep_push_t0004.npz"))) as zp:
+        assert float(zp["state"][14]) == 1.0  # is_push
+
+    # End-to-end train_geo_action CLI run on v2 shards (auto-infers state_dim=15 + task_balanced).
+    ckpt_out = tmp_path / "train_v2_out"
+    train_geo_action_main(
+        [
+            "--output-dir",
+            str(ckpt_out),
+            "--oracle-data-dir",
+            str(out_v2),
+            "--dim",
+            "64",
+            "--heads",
+            "4",
+            "--num-anchors",
+            "16",
+            "--knn-k",
+            "8",
+            "--point-layers",
+            "1",
+            "--scene-fusion-layers",
+            "1",
+            "--dec-layers",
+            "1",
+            "--max-points",
+            "128",
+            "--num-rays",
+            "24",
+            "--num-t-samples",
+            "2",
+            "--ablate-zero-unc",
+            "--task-balanced",
+            "--empty-fine-box-prob",
+            "0.5",
+            "--single-view-ray-drop-prob",
+            "0.5",
+            "--max-steps",
+            "2",
+            "--global-batch-size",
+            "4",
+            "--micro-batch-size",
+            "4",
+            "--num-workers",
+            "0",
+            "--precision",
+            "fp32",
+            "--save-at-steps",
+            "2",
+        ]
+    )
+    saved_cfg = json.loads(
+        (ckpt_out / "global_step_2/actor/config.json").read_text(encoding="utf-8")
+    )
+    assert saved_cfg["state_dim"] == V2_STATE_DIM
+    assert saved_cfg["num_rays"] == 24
+    assert saved_cfg["ablate_zero_unc"] is True
+
+
+def test_v2_far_field_ray_only_frame_retention(tmp_path: Path) -> None:
+    """Far-field target outside 5 mm fine grid has 0 active points yet is kept via >= 2 rays."""
+    ds_far = tmp_path / "ds_far_field"
+    ep_dir = _write_mock_episode(
+        ds_far, "ep_far", num_steps=4, num_hold_steps=0, preset_name="pnp_general"
+    )
+    # Re-render geometry_gt with the target placed 0.45 m away (outside 5 mm fine_grasp box).
+    with np.load(ep_dir / "geometry_gt.npz") as g:
+        geo = {k: np.array(g[k], copy=True) for k in g.files}
+    hw = tuple(int(v) for v in geo["primary_depth_mm"].shape[1:])
+    intr = geo["primary_intrinsics"]
+    for t in range(4):
+        p_ee = geo["ee_pose_base"][t, :3].astype(np.float64)
+        far_tgt = p_ee + np.array([0.45, 0.0, -0.05], dtype=np.float64)
+        geo["target_pose_base"][t, :3] = far_tgt.astype(np.float32)
+        c2b_ext = _look_at_cv(p_ee + np.array([0.20, 0.35, 0.25]), far_tgt)
+        c2b_w = _look_at_cv(p_ee + np.array([0.0, -0.04, -0.05]), far_tgt)
+        for cam, mat in (
+            ("primary", c2b_ext),
+            ("auxiliary", c2b_ext),
+            ("wrist", c2b_w),
+        ):
+            d_t, s_t = _render_analytic_view(
+                mat,
+                intr,
+                hw,
+                table_z=float(p_ee[2]) - 0.14,
+                target_center=far_tgt,
+                target_half=0.04,
+                dest_center=None,
+                dest_half=0.02,
+            )
+            geo[f"{cam}_cam2base_cv"][t] = mat.astype(np.float32)
+            geo[f"{cam}_depth_mm"][t] = d_t
+            geo[f"{cam}_seg"][t] = s_t
+    np.savez_compressed(ep_dir / "geometry_gt.npz", **geo)
+
+    out_v2 = tmp_path / "out_far_v2"
+    manifest = build_shards(
+        [ds_far],
+        out_v2,
+        max_points=256,
+        min_active_points=10,
+        num_workers=1,
+        v2_interface=True,
+        num_rays=16,
+    )
+    assert manifest["total_samples"] == 4
+    assert manifest["active_points_stats"]["zero_active_samples"] == 4
+    grid = VoxelGrid.fine_grasp()
+    bmin = np.asarray(grid.bounds_min, dtype=np.float32) - 1e-5
+    bmax = np.asarray(grid.bounds_max, dtype=np.float32) + 1e-5
+    for npz_path in sorted(out_v2.rglob("*.npz")):
+        with np.load(npz_path) as z:
+            n_act = int(np.sum(z["valid_mask"] & (z["points"][:, 7] > 0.5)))
+            assert n_act == 0
+            assert int(z["ray_valid"].sum()) >= 2
+            if bool(z["valid_mask"].any()):
+                vpts = z["points"][z["valid_mask"], 0:3]
+                assert np.all(vpts >= bmin) and np.all(vpts <= bmax)
+
+
+def test_task_balanced_sampler_and_empty_fine_box_plucker_aug() -> None:
+    """TaskBalancedSampler balances DDP ranks; augment_3d_sample rigidly transforms Plücker rays."""
+    groups = {"ds00_pnp": list(range(0, 40)), "ds01_rim": list(range(40, 45))}
+
+    # Single-rank and 4-rank DDP exact 50/50 task balance + disjoint rank partitioning.
+    for world in (1, 4):
+        per_rank_lists = []
+        for r in range(world):
+            samp = TaskBalancedSampler(groups, num_replicas=world, rank=r, seed=13)
+            samp.set_epoch(0)
+            idxs = list(samp)
+            assert len(idxs) == len(samp)
+            per_rank_lists.append(idxs)
+        combined = [idx for sub in per_rank_lists for idx in sub]
+        n_pnp = sum(1 for i in combined if i < 40)
+        n_rim = sum(1 for i in combined if i >= 40)
+        assert n_pnp == n_rim
+        assert len({len(sub) for sub in per_rank_lists}) == 1
+        # Epoch 1 changes ordering deterministically.
+        s0 = TaskBalancedSampler(groups, num_replicas=world, rank=0, seed=13)
+        s0.set_epoch(1)
+        assert list(s0) != per_rank_lists[0]
+
+    # Plücker incidence invariance under exact shared rigid (rot, trans) transform:
+    # A point p on ray (d, m = c x d) must satisfy p' x d' == m' after augmentation.
+    origin = np.array([-0.16, -0.16, -0.04], dtype=np.float64)
+    cam_c = np.array([0.30, -0.20, 0.25], dtype=np.float64)
+    ray_d = np.array([-0.6, 0.4, -0.2], dtype=np.float64)
+    ray_d /= np.linalg.norm(ray_d)
+    ray_m = np.cross(cam_c, ray_d)
+    p_on_ray = cam_c + 0.42 * ray_d
+
+    pts = np.zeros((16, POINT_FEATURE_DIM), dtype=np.float32)
+    pts[0, 0:3] = p_on_ray.astype(np.float32)
+    pts[0, 3:6] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    pts[0, 7] = 1.0
+    valid = np.zeros((16,), dtype=bool)
+    valid[0] = True
+    occ = np.full((8, 8, 8), OCC_FREE, dtype=np.uint8)
+
+    rays = np.zeros((4, RAY_FEATURE_DIM), dtype=np.float32)
+    rays[0, 0:3] = ray_d.astype(np.float32)
+    rays[0, 3:6] = ray_m.astype(np.float32)
+    rays[0, 6] = 0.0  # external
+    rays[0, 7] = 1.0
+    rays[1, 0:3] = ray_d.astype(np.float32)
+    rays[1, 3:6] = ray_m.astype(np.float32)
+    rays[1, 6] = 1.0  # wrist
+    rays[1, 7] = 1.0
+    rvalid = np.array([True, True, False, False], dtype=bool)
+
+    pts_aug, val_aug, _, rays_aug, rval_aug = augment_3d_sample(
+        pts,
+        valid,
+        occ,
+        rng=np.random.default_rng(101),
+        extrinsic_rot_deg=5.0,
+        extrinsic_trans_m=0.03,
+        occ_origin=origin,
+        occ_voxel_size_m=0.04,
+        ray_tokens=rays,
+        ray_valid=rvalid,
+    )
+    assert np.array_equal(val_aug, valid)
+    assert np.array_equal(rval_aug, rvalid)
+    p_new = pts_aug[0, 0:3].astype(np.float64)
+    d_new = rays_aug[0, 0:3].astype(np.float64)
+    m_new = rays_aug[0, 3:6].astype(np.float64)
+    assert np.linalg.norm(d_new) == pytest.approx(1.0, abs=1e-5)
+    assert abs(float(np.dot(d_new, m_new))) < 1e-5
+    assert np.allclose(np.cross(p_new, d_new), m_new, atol=1e-5)
+    assert np.all(rays_aug[~rval_aug] == 0.0)
+
+    # Empty-fine-box must NOT trigger when active centroid is close (< 0.14 m).
+    pts_close = pts.copy()
+    pts_close[0, 0:3] = np.array([0.02, 0.01, 0.05], dtype=np.float32)
+    _, val_close, occ_close, _, rval_close = augment_3d_sample(
+        pts_close,
+        valid,
+        occ,
+        rng=np.random.default_rng(202),
+        ray_tokens=rays,
+        ray_valid=rvalid,
+        empty_fine_box_prob=1.0,
+        single_view_ray_drop_prob=1.0,
+    )
+    assert bool(val_close[0])
+    assert int(np.sum(occ_close == OCC_FREE)) > 0
+    assert np.array_equal(rval_close, rvalid)
+
+    # Empty-fine-box + single-view ray drop triggers when active centroid >= 0.14 m.
+    pts_far = pts.copy()
+    pts_far[0, 0:3] = np.array([0.0, 0.0, 0.22], dtype=np.float32)
+    pts_empty, val_empty, occ_empty, rays_empty, rval_empty = augment_3d_sample(
+        pts_far,
+        valid,
+        occ,
+        rng=np.random.default_rng(303),
+        ray_tokens=rays,
+        ray_valid=rvalid,
+        empty_fine_box_prob=1.0,
+        single_view_ray_drop_prob=1.0,
+    )
+    assert not bool(val_empty.any())
+    assert np.all(pts_empty == 0.0)
+    assert np.all(occ_empty == OCC_UNKNOWN)
+    # External ray kept, wrist ray dropped & zeroed.
+    assert bool(rval_empty[0]) and not bool(rval_empty[1])
+    assert np.all(rays_empty[1] == 0.0)

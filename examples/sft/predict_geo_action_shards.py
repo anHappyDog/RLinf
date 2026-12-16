@@ -56,9 +56,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from examples.sft.build_geo_action_shards import (  # noqa: E402
+    _PUSH_TASK_INTENTS,
     _REQUIRED_POSE_KEYS,
     _UPRIGHT_TASK_MODES,
     DEFAULT_MAX_GRIPPER_WIDTH_M,
+    DEFAULT_NUM_RAYS,
     DEFAULT_PICK_LIFT_GOAL_M,
     POS_QUANTUM_M,
     SEG_DEST,
@@ -69,6 +71,7 @@ from examples.sft.build_geo_action_shards import (  # noqa: E402
     _load_episode_meta,
     _load_intrinsics,
     _resolve_task_modes,
+    build_v2_causal_state,
     compute_causal_goal_pose,
     derive_causal_contact_modes,
     discover_episode_dirs,
@@ -86,7 +89,9 @@ from rlinf.data.datasets.openpi_official.action_space import (  # noqa: E402
     EE_LOCAL_REPRESENTATION,
 )
 from rlinf.models.embodiment.geo_action import (  # noqa: E402
+    V2_STATE_DIM,
     compute_surface_goal_flow,
+    extract_calibrated_ray_tokens,
 )
 from rlinf.models.embodiment.geo_expert import (  # noqa: E402
     OCC_SURFACE,
@@ -105,6 +110,8 @@ _MERGE_MATCH_KEYS: tuple[str, ...] = (
     "orig_hw",
     "sample_stride",
     "seed",
+    "v2_interface",
+    "num_rays",
 )
 
 
@@ -416,13 +423,15 @@ class _StageCStepItem:
     ee2cam: np.ndarray  # [3, 4, 4] float32
     active_masks: np.ndarray  # [2, H, W] bool  (ext(t), wrist(t))
     dest_masks: np.ndarray  # [2, H, W] bool  (ext(t), wrist(t))
-    state: np.ndarray  # [5] float32
-    state_mask: np.ndarray  # [5] float32
+    state: np.ndarray  # [5] or [15] float32
+    state_mask: np.ndarray  # [5] or [15] float32
     actions: np.ndarray  # [H, 10] float32
     action_mask: np.ndarray  # [H] float32
     t_ee: np.ndarray  # [4, 4] float64
     t_obj_0: np.ndarray  # [4, 4] float64
     t_obj_g: np.ndarray  # [4, 4] float64
+    ray_tokens: np.ndarray | None = None  # [K, 10] float32
+    ray_valid: np.ndarray | None = None  # [K] bool
 
 
 def _prepare_stagec_episode(
@@ -444,6 +453,8 @@ def _prepare_stagec_episode(
     base_seed: int,
     episode_meta: dict[str, Any] | None,
     skip_existing: bool,
+    v2_interface: bool = False,
+    num_rays: int = DEFAULT_NUM_RAYS,
 ) -> tuple[list[_StageCStepItem], str | None]:
     """Decode and assemble strictly causal per-step inputs for one episode."""
     ep_name = episode_dir.name
@@ -594,19 +605,45 @@ def _prepare_stagec_episode(
         )
         dest_masks = np.stack((seg_ext == SEG_DEST, seg_wrist == SEG_DEST), axis=0)
 
-        g_ee = (-t_ee[:3, :3][2, :]).astype(np.float32)
-        grip_valid = bool(state_masks_raw[t, -1] > 0.5 and np.isfinite(grip_width_m[t]))
-        grip_norm = (
-            float(np.clip(grip_width_m[t] / float(max_gripper_width_m), 0.0, 1.0))
-            if grip_valid
-            else 0.0
-        )
-        state = np.array(
-            [g_ee[0], g_ee[1], g_ee[2], grip_norm, upright_lock], dtype=np.float32
-        )
-        state_mask = np.array(
-            [1.0, 1.0, 1.0, 1.0 if grip_valid else 0.0, 1.0], dtype=np.float32
-        )
+        ray_tokens: np.ndarray | None = None
+        ray_valid: np.ndarray | None = None
+        if v2_interface:
+            ray_tokens, ray_valid = extract_calibrated_ray_tokens(
+                active_masks,
+                intr[[0, 2]],
+                ee2cam[[0, 2]],
+                num_rays=num_rays,
+                is_wrist_flags=(False, True),
+                dest_masks=dest_masks,
+            )
+            state, state_mask = build_v2_causal_state(
+                t,
+                t_ee,
+                ee_pose7[:, :3],
+                grip_width_m,
+                state_masks_raw,
+                actions_raw,
+                max_gripper_width_m=max_gripper_width_m,
+                upright_lock=upright_lock,
+                has_dest=bool(np.isfinite(dest_pose7[t, :3]).all()),
+                is_push=(task_intent in _PUSH_TASK_INTENTS),
+            )
+        else:
+            g_ee = (-t_ee[:3, :3][2, :]).astype(np.float32)
+            grip_valid = bool(
+                state_masks_raw[t, -1] > 0.5 and np.isfinite(grip_width_m[t])
+            )
+            grip_norm = (
+                float(np.clip(grip_width_m[t] / float(max_gripper_width_m), 0.0, 1.0))
+                if grip_valid
+                else 0.0
+            )
+            state = np.array(
+                [g_ee[0], g_ee[1], g_ee[2], grip_norm, upright_lock], dtype=np.float32
+            )
+            state_mask = np.array(
+                [1.0, 1.0, 1.0, 1.0 if grip_valid else 0.0, 1.0], dtype=np.float32
+            )
         items.append(
             _StageCStepItem(
                 dataset_idx=dataset_idx,
@@ -625,6 +662,8 @@ def _prepare_stagec_episode(
                 t_ee=t_ee,
                 t_obj_0=t_obj_0,
                 t_obj_g=t_obj_g,
+                ray_tokens=ray_tokens,
+                ray_valid=ray_valid,
             )
         )
     return items, None
@@ -641,6 +680,7 @@ def _infer_and_pack_batch(
     max_points: int,
     depth_tol_voxels: float,
     min_active_points: int,
+    v2_interface: bool = False,
 ) -> tuple[list[tuple[Path, dict[str, np.ndarray]]], dict[str, Any]]:
     """Run batched ``GeoExpert`` inference, lift masks, attach causal flow, and pack."""
     rgb_np = np.stack([it.rgb for it in batch_items], axis=0)  # [B, 3, H, W, 3]
@@ -709,7 +749,13 @@ def _infer_and_pack_batch(
         occ_grid = occ_out[bi]
 
         n_active = int(np.sum(valid_mask & (points[:, 7] > 0.5)))
-        if n_active < int(min_active_points):
+        if v2_interface:
+            n_rays_valid = (
+                int(item.ray_valid.sum()) if item.ray_valid is not None else 0
+            )
+            if n_active < int(min_active_points) and n_rays_valid < 2:
+                continue
+        elif n_active < int(min_active_points):
             continue
 
         act_valid = points[:, 7] * valid_mask.astype(np.float32)
@@ -720,30 +766,33 @@ def _infer_and_pack_batch(
             item.t_obj_g,
             active_mask=act_valid,
         )
-        points[:, 11] = np.where(act_valid > 0.5, float(item.contact_mode), 0.0).astype(
-            np.float32
-        )
+        if v2_interface:
+            points[:, 6] = 0.0
+            points[:, 11] = 0.0
+        else:
+            points[:, 11] = np.where(
+                act_valid > 0.5, float(item.contact_mode), 0.0
+            ).astype(np.float32)
         points[~valid_mask] = 0.0
 
-        writes.append(
-            (
-                item.out_path,
-                {
-                    "points": points,
-                    "valid_mask": valid_mask,
-                    "occ_grid": occ_grid,
-                    "occ_origin": occ_origin,
-                    "occ_voxel_size_m": occ_voxel_size,
-                    "state": item.state,
-                    "state_mask": item.state_mask,
-                    "actions": item.actions,
-                    "action_mask": item.action_mask,
-                    "ee_pose_base": item.t_ee.astype(np.float32),
-                    "obj_pose_t_base": item.t_obj_0.astype(np.float32),
-                    "obj_pose_goal_base": item.t_obj_g.astype(np.float32),
-                },
-            )
-        )
+        payload: dict[str, np.ndarray] = {
+            "points": points,
+            "valid_mask": valid_mask,
+            "occ_grid": occ_grid,
+            "occ_origin": occ_origin,
+            "occ_voxel_size_m": occ_voxel_size,
+            "state": item.state,
+            "state_mask": item.state_mask,
+            "actions": item.actions,
+            "action_mask": item.action_mask,
+            "ee_pose_base": item.t_ee.astype(np.float32),
+            "obj_pose_t_base": item.t_obj_0.astype(np.float32),
+            "obj_pose_goal_base": item.t_obj_g.astype(np.float32),
+        }
+        if v2_interface and item.ray_tokens is not None and item.ray_valid is not None:
+            payload["ray_tokens"] = item.ray_tokens
+            payload["ray_valid"] = item.ray_valid
+        writes.append((item.out_path, payload))
         mode_counts[item.contact_mode] += 1
         ext_counts[item.ext_cam] += 1
         ds_counts[item.dataset_idx] += 1
@@ -887,6 +936,8 @@ def predict_stagec_shards(
     num_io_workers: int = 4,
     skip_existing: bool = False,
     seed: int = 42,
+    v2_interface: bool = False,
+    num_rays: int = DEFAULT_NUM_RAYS,
 ) -> dict[str, Any]:
     """Generate Stage C Phase 2 predicted ``(G_hat, S_hat)`` shards via Stage B ``GeoExpert``."""
     if num_shards < 1 or not (0 <= shard_index < num_shards):
@@ -996,6 +1047,7 @@ def predict_stagec_shards(
             max_points=max_points,
             depth_tol_voxels=depth_tol_voxels,
             min_active_points=min_active_points,
+            v2_interface=v2_interface,
         )
         for path, payload in writes:
             if writer_pool is not None:
@@ -1044,6 +1096,8 @@ def predict_stagec_shards(
                 base_seed=seed,
                 episode_meta=task["episode_meta"],
                 skip_existing=skip_existing,
+                v2_interface=v2_interface,
+                num_rays=num_rays,
             )
             if skip_reason is not None:
                 ds_meta[task["dataset_idx"]]["episodes_skipped"] += 1
@@ -1093,6 +1147,9 @@ def predict_stagec_shards(
         "sample_stride": int(sample_stride),
         "include_hold_steps": bool(include_hold_steps),
         "max_gripper_width_m": float(max_gripper_width_m),
+        "v2_interface": bool(v2_interface),
+        "num_rays": int(num_rays) if v2_interface else 0,
+        "state_dim": int(V2_STATE_DIM) if v2_interface else 5,
         "shard_index": int(shard_index),
         "num_shards": int(num_shards),
         "seed": int(seed),
@@ -1679,6 +1736,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_pred.add_argument("--num-io-workers", type=int, default=4)
     p_pred.add_argument("--skip-existing", action="store_true")
     p_pred.add_argument("--seed", type=int, default=42)
+    p_pred.add_argument("--v2-interface", action="store_true")
+    p_pred.add_argument("--num-rays", type=int, default=DEFAULT_NUM_RAYS)
 
     # Subcommand 2: export-stageb
     p_exp = subparsers.add_parser(
@@ -1740,6 +1799,8 @@ def main(argv: list[str] | None = None) -> int:
             num_io_workers=args.num_io_workers,
             skip_existing=args.skip_existing,
             seed=args.seed,
+            v2_interface=args.v2_interface,
+            num_rays=args.num_rays,
         )
         print(
             f"[predict-stagec] DONE: episodes={manifest['total_episodes_converted']} "

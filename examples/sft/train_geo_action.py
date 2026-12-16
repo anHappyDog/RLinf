@@ -24,14 +24,15 @@ import math
 import os
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, Dataset, DistributedSampler
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, Sampler
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -42,9 +43,11 @@ from rlinf.models.embodiment.geo_action import (  # noqa: E402
     OCC_SURFACE,
     OCC_UNKNOWN,
     POINT_FEATURE_DIM,
+    RAY_FEATURE_DIM,
     GeoActionConfig,
     GeoActionPolicy,
     compute_surface_goal_flow,
+    transform_plucker_rays_rigid,
 )
 from rlinf.utils.logging import get_logger  # noqa: E402
 
@@ -211,6 +214,11 @@ def _resample_occ_grid_rigid(
     return out
 
 
+_RAY_IS_WRIST_IDX: int = 6
+_EMPTY_FINE_BOX_MIN_DIST_M: float = 0.14
+
+
+@overload
 def augment_3d_sample(
     points: np.ndarray,
     valid_mask: np.ndarray,
@@ -224,11 +232,70 @@ def augment_3d_sample(
     point_jitter_m: float = 0.0,
     occ_origin: np.ndarray | None = None,
     occ_voxel_size_m: float = 0.01,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Apply Phase-2 rigid extrinsic noise (``±rot/±trans``) and mask/point dropout to ``(S, G)``."""
+    ray_tokens: None = None,
+    ray_valid: None = None,
+    empty_fine_box_prob: float = 0.0,
+    single_view_ray_drop_prob: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
+
+@overload
+def augment_3d_sample(
+    points: np.ndarray,
+    valid_mask: np.ndarray,
+    occ_grid: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    extrinsic_rot_deg: float = 0.0,
+    extrinsic_trans_m: float = 0.0,
+    active_mask_drop_prob: float = 0.0,
+    point_drop_frac: float = 0.0,
+    point_jitter_m: float = 0.0,
+    occ_origin: np.ndarray | None = None,
+    occ_voxel_size_m: float = 0.01,
+    ray_tokens: np.ndarray,
+    ray_valid: np.ndarray | None = None,
+    empty_fine_box_prob: float = 0.0,
+    single_view_ray_drop_prob: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]: ...
+
+
+def augment_3d_sample(
+    points: np.ndarray,
+    valid_mask: np.ndarray,
+    occ_grid: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    extrinsic_rot_deg: float = 0.0,
+    extrinsic_trans_m: float = 0.0,
+    active_mask_drop_prob: float = 0.0,
+    point_drop_frac: float = 0.0,
+    point_jitter_m: float = 0.0,
+    occ_origin: np.ndarray | None = None,
+    occ_voxel_size_m: float = 0.01,
+    ray_tokens: np.ndarray | None = None,
+    ray_valid: np.ndarray | None = None,
+    empty_fine_box_prob: float = 0.0,
+    single_view_ray_drop_prob: float = 0.0,
+) -> (
+    tuple[np.ndarray, np.ndarray, np.ndarray]
+    | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+):
+    """Apply Phase-2 rigid extrinsic noise (``±rot/±trans``), ray transforms, and dropouts."""
     pts = np.array(points, dtype=np.float32, copy=True)
     valid = np.array(valid_mask, dtype=bool, copy=True)
     occ = np.array(occ_grid, dtype=np.uint8, copy=True)
+    has_rays_arg = ray_tokens is not None
+    rays: np.ndarray | None = (
+        np.array(ray_tokens, dtype=np.float32, copy=True) if has_rays_arg else None
+    )
+    rvalid: np.ndarray | None = None
+    if rays is not None:
+        rvalid = (
+            np.array(ray_valid, dtype=bool, copy=True)
+            if ray_valid is not None
+            else np.ones((rays.shape[0],), dtype=bool)
+        )
 
     if extrinsic_rot_deg > 0.0 or extrinsic_trans_m > 0.0:
         rot = _random_small_rotation(rng, extrinsic_rot_deg)
@@ -254,34 +321,186 @@ def augment_3d_sample(
             occ_origin=occ_origin,
             occ_voxel_size_m=occ_voxel_size_m,
         )
+        if rays is not None and rvalid is not None:
+            rays = transform_plucker_rays_rigid(rays, rvalid, rot, trans)
 
-    if point_jitter_m > 0.0 and np.any(valid):
-        pts[valid, 0:3] += rng.normal(
-            0.0, point_jitter_m, size=pts[valid, 0:3].shape
-        ).astype(np.float32)
+    cleared_fine_box = False
+    if (
+        rays is not None
+        and rvalid is not None
+        and empty_fine_box_prob > 0.0
+        and bool(np.any(rvalid))
+    ):
+        act_mask = valid & (pts[:, 7] > 0.5)
+        n_active = int(np.sum(act_mask))
+        is_far_or_empty = n_active == 0 or (
+            float(np.linalg.norm(pts[act_mask, 0:3].mean(axis=0)))
+            >= _EMPTY_FINE_BOX_MIN_DIST_M
+        )
+        if is_far_or_empty and float(rng.random()) < empty_fine_box_prob:
+            valid[:] = False
+            pts[:] = 0.0
+            occ[:] = OCC_UNKNOWN
+            cleared_fine_box = True
 
-    if active_mask_drop_prob > 0.0 and float(rng.random()) < active_mask_drop_prob:
-        act_ids = np.nonzero(valid & (pts[:, 7] > 0.5))[0]
-        if len(act_ids) > 1:
-            drop_frac = float(rng.uniform(0.15, 0.50))
-            n_drop = max(1, min(len(act_ids) - 1, int(round(len(act_ids) * drop_frac))))
-            chosen = rng.choice(act_ids, size=n_drop, replace=False)
-            pts[chosen, 7] = 0.0
-            pts[chosen, 8:11] = 0.0
-            pts[chosen, 11] = 0.0
+    if (
+        rays is not None
+        and rvalid is not None
+        and single_view_ray_drop_prob > 0.0
+        and (cleared_fine_box or not bool(np.any(valid)))
+    ):
+        ext_rays = rvalid & (rays[:, _RAY_IS_WRIST_IDX] < 0.5)
+        wrist_rays = rvalid & (rays[:, _RAY_IS_WRIST_IDX] > 0.5)
+        if bool(np.any(ext_rays)) and bool(np.any(wrist_rays)):
+            if float(rng.random()) < single_view_ray_drop_prob:
+                rvalid[wrist_rays] = False
+                rays[wrist_rays] = 0.0
 
-    if point_drop_frac > 0.0:
-        val_ids = np.nonzero(valid)[0]
-        if len(val_ids) > 4:
-            frac = float(rng.uniform(0.0, point_drop_frac))
-            n_drop = min(len(val_ids) - 4, int(round(len(val_ids) * frac)))
-            if n_drop > 0:
-                chosen = rng.choice(val_ids, size=n_drop, replace=False)
-                valid[chosen] = False
-                pts[chosen] = 0.0
+    if not cleared_fine_box:
+        if point_jitter_m > 0.0 and np.any(valid):
+            pts[valid, 0:3] += rng.normal(
+                0.0, point_jitter_m, size=pts[valid, 0:3].shape
+            ).astype(np.float32)
+
+        if active_mask_drop_prob > 0.0 and float(rng.random()) < active_mask_drop_prob:
+            act_ids = np.nonzero(valid & (pts[:, 7] > 0.5))[0]
+            if len(act_ids) > 1:
+                drop_frac = float(rng.uniform(0.15, 0.50))
+                n_drop = max(
+                    1, min(len(act_ids) - 1, int(round(len(act_ids) * drop_frac)))
+                )
+                chosen = rng.choice(act_ids, size=n_drop, replace=False)
+                pts[chosen, 7] = 0.0
+                pts[chosen, 8:11] = 0.0
+                pts[chosen, 11] = 0.0
+
+        if point_drop_frac > 0.0:
+            val_ids = np.nonzero(valid)[0]
+            if len(val_ids) > 4:
+                frac = float(rng.uniform(0.0, point_drop_frac))
+                n_drop = min(len(val_ids) - 4, int(round(len(val_ids) * frac)))
+                if n_drop > 0:
+                    chosen = rng.choice(val_ids, size=n_drop, replace=False)
+                    valid[chosen] = False
+                    pts[chosen] = 0.0
 
     pts[~valid] = 0.0
+    if rays is not None and rvalid is not None:
+        rays[~rvalid] = 0.0
+        return pts, valid, occ, rays, rvalid
     return pts, valid, occ
+
+
+def _pad_or_truncate_rays(
+    ray_tokens: np.ndarray, ray_valid: np.ndarray, num_rays: int
+) -> tuple[np.ndarray, np.ndarray]:
+    if num_rays <= 0:
+        return (
+            np.zeros((0, RAY_FEATURE_DIM), dtype=np.float32),
+            np.zeros((0,), dtype=bool),
+        )
+    k = int(ray_tokens.shape[0])
+    if k == num_rays:
+        return (
+            ray_tokens.astype(np.float32, copy=False),
+            ray_valid.astype(bool, copy=False),
+        )
+    out_rays = np.zeros((num_rays, RAY_FEATURE_DIM), dtype=np.float32)
+    out_val = np.zeros((num_rays,), dtype=bool)
+    if k > num_rays:
+        valid_idx = np.nonzero(ray_valid)[0]
+        if len(valid_idx) >= num_rays:
+            sel = valid_idx[
+                np.linspace(0, len(valid_idx) - 1, num_rays, dtype=np.int64)
+            ]
+            out_rays[:] = ray_tokens[sel]
+            out_val[:] = True
+        else:
+            m = len(valid_idx)
+            if m > 0:
+                out_rays[:m] = ray_tokens[valid_idx]
+                out_val[:m] = True
+        return out_rays, out_val
+    out_rays[:k] = ray_tokens
+    out_val[:k] = ray_valid
+    return out_rays, out_val
+
+
+def _infer_task_group(path: Path, root: Path) -> str:
+    """Resolve top-level task directory name under ``root`` (or ``root/samples``)."""
+    rel = path.relative_to(root)
+    parts = rel.parts
+    if len(parts) >= 3 and parts[0] == "samples":
+        return parts[1]
+    if len(parts) >= 2:
+        return parts[0]
+    return "default"
+
+
+class TaskBalancedSampler(Sampler[int]):
+    """Deterministic DDP-safe sampler balancing each epoch evenly across task groups."""
+
+    def __init__(
+        self,
+        group_indices: dict[str, list[int]],
+        *,
+        num_replicas: int = 1,
+        rank: int = 0,
+        seed: int = 42,
+        samples_per_epoch: int | None = None,
+    ) -> None:
+        if num_replicas < 1 or not (0 <= rank < num_replicas):
+            raise ValueError(
+                f"Expected 0 <= rank ({rank}) < num_replicas ({num_replicas})"
+            )
+        self.groups: list[tuple[str, np.ndarray]] = [
+            (k, np.asarray(v, dtype=np.int64))
+            for k, v in sorted(group_indices.items())
+            if len(v) > 0
+        ]
+        if not self.groups:
+            raise ValueError(
+                "TaskBalancedSampler requires at least one non-empty group"
+            )
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self.seed = int(seed)
+        self.epoch = 0
+
+        total_raw = sum(len(idxs) for _, idxs in self.groups)
+        target_total = (
+            int(samples_per_epoch) if samples_per_epoch is not None else total_raw
+        )
+        n_groups = len(self.groups)
+        lcm_step = math.lcm(n_groups, self.num_replicas)
+        self.total_size = max(
+            lcm_step,
+            int(math.ceil(target_total / float(lcm_step))) * lcm_step,
+        )
+        self.per_group = self.total_size // n_groups
+        self.num_samples = self.total_size // self.num_replicas
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __iter__(self) -> Iterator[int]:
+        rng = np.random.default_rng(self.seed + self.epoch * 100_003)
+        chunks: list[np.ndarray] = []
+        for _, idxs in self.groups:
+            n = len(idxs)
+            reps = self.per_group // n
+            rem = self.per_group % n
+            parts: list[np.ndarray] = [rng.permutation(idxs) for _ in range(reps)]
+            if rem > 0:
+                parts.append(rng.choice(idxs, size=rem, replace=False))
+            chunks.append(np.concatenate(parts, axis=0))
+        all_indices = np.concatenate(chunks, axis=0)
+        rng.shuffle(all_indices)
+        rank_indices = all_indices[self.rank : self.total_size : self.num_replicas]
+        return iter(rank_indices.tolist())
+
+    def __len__(self) -> int:
+        return self.num_samples
 
 
 def _pad_or_truncate_points(
@@ -338,12 +557,16 @@ class GeoActionShardDataset(Dataset):
         pred_data_dir: str | Path | None = None,
         pred_mix_ratio: float = 0.0,
         max_points: int = 4096,
+        num_rays: int | None = None,
         recompute_goal_flow: bool = False,
         extrinsic_rot_deg: float = 0.0,
         extrinsic_trans_m: float = 0.0,
         active_mask_drop_prob: float = 0.0,
         point_drop_frac: float = 0.0,
         point_jitter_m: float = 0.0,
+        empty_fine_box_prob: float = 0.0,
+        single_view_ray_drop_prob: float = 0.0,
+        task_balanced: bool = False,
         occ_voxel_size_m: float = 0.01,
         seed: int = 42,
     ) -> None:
@@ -353,18 +576,53 @@ class GeoActionShardDataset(Dataset):
             raise ValueError(
                 f"pred_mix_ratio={pred_mix_ratio} > 0 requires pred_data_dir to be set"
             )
-        self.oracle_files = sorted(Path(oracle_data_dir).expanduser().rglob("*.npz"))
+        if not (0.0 <= float(empty_fine_box_prob) <= 1.0):
+            raise ValueError(
+                f"Expected empty_fine_box_prob in [0, 1], got {empty_fine_box_prob}"
+            )
+        if not (0.0 <= float(single_view_ray_drop_prob) <= 1.0):
+            raise ValueError(
+                "Expected single_view_ray_drop_prob in [0, 1], "
+                f"got {single_view_ray_drop_prob}"
+            )
+        oracle_root = Path(oracle_data_dir).expanduser()
+        self.oracle_files = sorted(oracle_root.rglob("*.npz"))
         if not self.oracle_files:
             raise FileNotFoundError(
                 f"No .npz samples found under oracle_data_dir={oracle_data_dir}"
             )
+        self.group_indices: dict[str, list[int]] = {}
+        self.file_groups: list[str] = []
+        for idx, fpath in enumerate(self.oracle_files):
+            grp = _infer_task_group(fpath, oracle_root)
+            self.file_groups.append(grp)
+            self.group_indices.setdefault(grp, []).append(idx)
+
         self.pred_files: list[Path] = []
+        self.pred_files_by_group: dict[str, list[Path]] = {}
         if pred_data_dir is not None and pred_mix_ratio > 0.0:
-            self.pred_files = sorted(Path(pred_data_dir).expanduser().rglob("*.npz"))
+            pred_root = Path(pred_data_dir).expanduser()
+            self.pred_files = sorted(pred_root.rglob("*.npz"))
             if not self.pred_files:
                 raise FileNotFoundError(
                     f"No .npz samples found under pred_data_dir={pred_data_dir}"
                 )
+            for fpath in self.pred_files:
+                grp = _infer_task_group(fpath, pred_root)
+                self.pred_files_by_group.setdefault(grp, []).append(fpath)
+
+        if num_rays is None:
+            with np.load(self.oracle_files[0]) as first_npz:
+                self.num_rays = (
+                    int(first_npz["ray_tokens"].shape[0])
+                    if "ray_tokens" in first_npz
+                    else 0
+                )
+        else:
+            if int(num_rays) < 0:
+                raise ValueError(f"Expected non-negative num_rays, got {num_rays}")
+            self.num_rays = int(num_rays)
+
         self.pred_mix_ratio = float(pred_mix_ratio)
         self.max_points = int(max_points)
         self.recompute_goal_flow = bool(recompute_goal_flow)
@@ -373,6 +631,9 @@ class GeoActionShardDataset(Dataset):
         self.active_mask_drop_prob = float(active_mask_drop_prob)
         self.point_drop_frac = float(point_drop_frac)
         self.point_jitter_m = float(point_jitter_m)
+        self.empty_fine_box_prob = float(empty_fine_box_prob)
+        self.single_view_ray_drop_prob = float(single_view_ray_drop_prob)
+        self.task_balanced = bool(task_balanced)
         self.occ_voxel_size_m = float(occ_voxel_size_m)
         self.seed = int(seed)
         self._epoch = torch.zeros((), dtype=torch.int64).share_memory_()
@@ -391,11 +652,16 @@ class GeoActionShardDataset(Dataset):
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         rng = np.random.default_rng(self.seed + self.epoch * 1_000_003 + index)
         use_pred = bool(self.pred_files) and float(rng.random()) < self.pred_mix_ratio
-        path = (
-            self.pred_files[int(rng.integers(0, len(self.pred_files)))]
-            if use_pred
-            else self.oracle_files[index]
-        )
+        if use_pred:
+            grp = self.file_groups[index]
+            pred_pool = (
+                self.pred_files_by_group.get(grp, self.pred_files)
+                if self.task_balanced
+                else self.pred_files
+            )
+            path = pred_pool[int(rng.integers(0, len(pred_pool)))]
+        else:
+            path = self.oracle_files[index]
         with np.load(path) as data:
             points = np.asarray(data["points"], dtype=np.float32)
             valid_mask = (
@@ -426,6 +692,12 @@ class GeoActionShardDataset(Dataset):
                 if "action_mask" in data
                 else np.ones((actions.shape[0],), dtype=np.float32)
             )
+            if "ray_tokens" in data and "ray_valid" in data:
+                raw_rays = np.asarray(data["ray_tokens"], dtype=np.float32)
+                raw_rvalid = np.asarray(data["ray_valid"], dtype=bool)
+            else:
+                raw_rays = np.zeros((self.num_rays, RAY_FEATURE_DIM), dtype=np.float32)
+                raw_rvalid = np.zeros((self.num_rays,), dtype=bool)
             has_poses = all(
                 k in data
                 for k in ("ee_pose_base", "obj_pose_t_base", "obj_pose_goal_base")
@@ -445,7 +717,10 @@ class GeoActionShardDataset(Dataset):
         points, valid_mask = _pad_or_truncate_points(
             points, valid_mask, self.max_points
         )
-        points, valid_mask, occ_grid = augment_3d_sample(
+        ray_tokens, ray_valid = _pad_or_truncate_rays(
+            raw_rays, raw_rvalid, self.num_rays
+        )
+        points, valid_mask, occ_grid, ray_tokens, ray_valid = augment_3d_sample(
             points,
             valid_mask,
             occ_grid,
@@ -457,11 +732,17 @@ class GeoActionShardDataset(Dataset):
             point_jitter_m=self.point_jitter_m,
             occ_origin=occ_origin,
             occ_voxel_size_m=occ_voxel_size_m,
+            ray_tokens=ray_tokens,
+            ray_valid=ray_valid,
+            empty_fine_box_prob=self.empty_fine_box_prob,
+            single_view_ray_drop_prob=self.single_view_ray_drop_prob,
         )
         return {
             "points": torch.from_numpy(points),
             "valid_mask": torch.from_numpy(valid_mask),
             "occ_grid": torch.from_numpy(occ_grid),
+            "ray_tokens": torch.from_numpy(ray_tokens),
+            "ray_valid": torch.from_numpy(ray_valid),
             "state": torch.from_numpy(state),
             "state_mask": torch.from_numpy(state_mask),
             "actions": torch.from_numpy(actions),
@@ -478,12 +759,16 @@ class SyntheticGeoActionDataset(Dataset):
         num_points: int = 512,
         grid_size: int = 16,
         action_horizon: int = 8,
+        state_dim: int = 5,
+        num_rays: int = 0,
         seed: int = 42,
     ) -> None:
         self.num_samples = int(num_samples)
         self.num_points = int(num_points)
         self.grid_size = int(grid_size)
         self.action_horizon = int(action_horizon)
+        self.state_dim = int(state_dim)
+        self.num_rays = int(num_rays)
         self.seed = int(seed)
         self._epoch = torch.zeros((), dtype=torch.int64).share_memory_()
 
@@ -538,7 +823,8 @@ class SyntheticGeoActionDataset(Dataset):
         occ[:, :, : g // 2] = OCC_FREE
         occ[g // 3 : (2 * g) // 3, g // 3 : (2 * g) // 3, g // 2] = OCC_SURFACE
 
-        state = np.array([0.0, 0.0, -1.0, 1.0, float(index % 2)], dtype=np.float32)
+        state = np.zeros((self.state_dim,), dtype=np.float32)
+        state[:5] = np.array([0.0, 0.0, -1.0, 1.0, float(index % 2)], dtype=np.float32)
         actions = np.zeros((self.action_horizon, 10), dtype=np.float32)
         for h in range(self.action_horizon):
             frac = float(h + 1) / float(self.action_horizon)
@@ -546,12 +832,26 @@ class SyntheticGeoActionDataset(Dataset):
             actions[h, 3:9] = np.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
             actions[h, 9] = 1.0 if (index % 4) in (0, 3) else -1.0
 
+        ray_tokens = np.zeros((self.num_rays, RAY_FEATURE_DIM), dtype=np.float32)
+        ray_valid = np.zeros((self.num_rays,), dtype=bool)
+        if self.num_rays > 0:
+            raw_d = rng.normal(size=(self.num_rays, 3)).astype(np.float32)
+            raw_d /= np.maximum(np.linalg.norm(raw_d, axis=-1, keepdims=True), 1e-6)
+            cam_o = rng.uniform(-0.3, 0.3, size=(self.num_rays, 3)).astype(np.float32)
+            ray_tokens[:, 0:3] = raw_d
+            ray_tokens[:, 3:6] = np.cross(cam_o, raw_d)
+            ray_tokens[self.num_rays // 2 :, _RAY_IS_WRIST_IDX] = 1.0
+            ray_tokens[:, 7] = 1.0
+            ray_valid[:] = True
+
         return {
             "points": torch.from_numpy(pts),
             "valid_mask": torch.ones((n,), dtype=torch.bool),
             "occ_grid": torch.from_numpy(occ),
+            "ray_tokens": torch.from_numpy(ray_tokens),
+            "ray_valid": torch.from_numpy(ray_valid),
             "state": torch.from_numpy(state),
-            "state_mask": torch.ones((5,), dtype=torch.float32),
+            "state_mask": torch.ones((self.state_dim,), dtype=torch.float32),
             "actions": torch.from_numpy(actions),
             "action_mask": torch.ones((self.action_horizon,), dtype=torch.float32),
         }
@@ -629,15 +929,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scene-fusion-layers", type=int, default=3)
     parser.add_argument("--dec-layers", type=int, default=8)
     parser.add_argument("--max-points", type=int, default=4096)
+    parser.add_argument("--num-rays", type=int, default=0)
     parser.add_argument("--num-t-samples", type=int, default=8)
     parser.add_argument(
         "--loss-balance", choices=("subspace", "element"), default="subspace"
     )
     parser.add_argument("--ablate-zero-occ", action="store_true")
     parser.add_argument("--ablate-zero-normal", action="store_true")
+    parser.add_argument("--ablate-zero-unc", action="store_true")
     parser.add_argument("--ablate-zero-contact-mode", action="store_true")
 
-    # Phase 2 augmentation controls (defaults depend on --phase when omitted).
+    # Phase 2 & v2 augmentation / sampling controls.
+    parser.add_argument("--task-balanced", action="store_true")
+    parser.add_argument("--empty-fine-box-prob", type=float, default=0.0)
+    parser.add_argument("--single-view-ray-drop-prob", type=float, default=0.0)
     parser.add_argument("--extrinsic-rot-deg", type=float, default=None)
     parser.add_argument("--extrinsic-trans-m", type=float, default=None)
     parser.add_argument("--active-mask-drop-prob", type=float, default=None)
@@ -698,10 +1003,29 @@ def main(argv: list[str] | None = None) -> None:
         )
     grad_accum = args.global_batch_size // step_batch
 
+    resumed_model: GeoActionPolicy | None = None
+    effective_num_rays = int(args.num_rays)
+    if args.resume_from is not None:
+        resumed_model = GeoActionPolicy.from_checkpoint(args.resume_from, device=device)
+        if (
+            effective_num_rays > 0
+            and effective_num_rays != resumed_model.config.num_rays
+        ):
+            raise ValueError(
+                f"--num-rays={effective_num_rays} mismatches resumed checkpoint "
+                f"num_rays={resumed_model.config.num_rays}"
+            )
+        effective_num_rays = int(resumed_model.config.num_rays)
+
     if args.synthetic_smoke:
+        smoke_state_dim = (
+            int(resumed_model.config.state_dim) if resumed_model is not None else 5
+        )
         dataset: Dataset = SyntheticGeoActionDataset(
             num_samples=max(args.global_batch_size * 2, 16),
             num_points=min(args.max_points, 512),
+            state_dim=smoke_state_dim,
+            num_rays=effective_num_rays,
             seed=args.seed,
         )
     else:
@@ -712,42 +1036,57 @@ def main(argv: list[str] | None = None) -> None:
             pred_data_dir=args.pred_data_dir,
             pred_mix_ratio=args.pred_mix_ratio,
             max_points=args.max_points,
+            num_rays=effective_num_rays,
             recompute_goal_flow=args.recompute_goal_flow,
             extrinsic_rot_deg=args.extrinsic_rot_deg,
             extrinsic_trans_m=args.extrinsic_trans_m,
             active_mask_drop_prob=args.active_mask_drop_prob,
             point_drop_frac=args.point_drop_frac,
             point_jitter_m=args.point_jitter_m,
+            empty_fine_box_prob=args.empty_fine_box_prob,
+            single_view_ray_drop_prob=args.single_view_ray_drop_prob,
+            task_balanced=args.task_balanced,
             seed=args.seed,
         )
 
-    model_cfg = GeoActionConfig(
-        dim=args.dim,
-        heads=args.heads,
-        num_anchors=args.num_anchors,
-        knn_k=args.knn_k,
-        point_layers=args.point_layers,
-        scene_fusion_layers=args.scene_fusion_layers,
-        dec_layers=args.dec_layers,
-        num_t_samples=args.num_t_samples,
-        loss_balance=args.loss_balance,
-        ablate_zero_occ=args.ablate_zero_occ,
-        ablate_zero_normal=args.ablate_zero_normal,
-        ablate_zero_contact_mode=args.ablate_zero_contact_mode,
-    )
-    if args.resume_from is not None:
-        base_model = GeoActionPolicy.from_checkpoint(args.resume_from, device=device)
+    inferred_state_dim = int(dataset[0]["state"].shape[-1])
+    if resumed_model is not None:
+        if int(resumed_model.config.state_dim) != inferred_state_dim:
+            raise ValueError(
+                f"Resumed checkpoint state_dim={resumed_model.config.state_dim} "
+                f"mismatches dataset state_dim={inferred_state_dim}"
+            )
+        base_model = resumed_model
         base_model.config.num_t_samples = args.num_t_samples
         base_model.config.loss_balance = args.loss_balance
         if args.ablate_zero_occ:
             base_model.config.ablate_zero_occ = True
         if args.ablate_zero_normal:
             base_model.config.ablate_zero_normal = True
+        if args.ablate_zero_unc:
+            base_model.config.ablate_zero_unc = True
         if args.ablate_zero_contact_mode:
             base_model.config.ablate_zero_contact_mode = True
         base_model.config.__post_init__()
         model_cfg = base_model.config
     else:
+        model_cfg = GeoActionConfig(
+            dim=args.dim,
+            heads=args.heads,
+            num_anchors=args.num_anchors,
+            knn_k=args.knn_k,
+            point_layers=args.point_layers,
+            scene_fusion_layers=args.scene_fusion_layers,
+            dec_layers=args.dec_layers,
+            num_rays=effective_num_rays,
+            state_dim=inferred_state_dim,
+            num_t_samples=args.num_t_samples,
+            loss_balance=args.loss_balance,
+            ablate_zero_occ=args.ablate_zero_occ,
+            ablate_zero_normal=args.ablate_zero_normal,
+            ablate_zero_unc=args.ablate_zero_unc,
+            ablate_zero_contact_mode=args.ablate_zero_contact_mode,
+        )
         base_model = GeoActionPolicy(model_cfg).to(device)
 
     model: torch.nn.Module = base_model
@@ -763,14 +1102,21 @@ def main(argv: list[str] | None = None) -> None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         LOGGER.info(
             "GeoActionPolicy ready: params=%.2fM phase=%d pred_mix=%.2f ext_noise=(%.1fdeg,%.3fm) "
-            "ablate=(occ=%d,nrm=%d,cm=%d) world=%d gbs=%d mbs=%d accum=%d samples=%d",
+            "state_dim=%d num_rays=%d task_balanced=%d empty_fine_box=%.2f sv_ray_drop=%.2f "
+            "ablate=(occ=%d,nrm=%d,unc=%d,cm=%d) world=%d gbs=%d mbs=%d accum=%d samples=%d",
             n_params / 1e6,
             args.phase,
             args.pred_mix_ratio,
             args.extrinsic_rot_deg,
             args.extrinsic_trans_m,
+            model_cfg.state_dim,
+            model_cfg.num_rays,
+            int(args.task_balanced),
+            args.empty_fine_box_prob,
+            args.single_view_ray_drop_prob,
             int(model_cfg.ablate_zero_occ),
             int(model_cfg.ablate_zero_normal),
+            int(model_cfg.ablate_zero_unc),
             int(model_cfg.ablate_zero_contact_mode),
             world_size,
             args.global_batch_size,
@@ -785,13 +1131,20 @@ def main(argv: list[str] | None = None) -> None:
         eps=1e-8,
         fused=(device.type == "cuda"),
     )
-    sampler: DistributedSampler | None = (
-        DistributedSampler(
+    sampler: DistributedSampler | TaskBalancedSampler | None
+    if args.task_balanced and isinstance(dataset, GeoActionShardDataset):
+        sampler = TaskBalancedSampler(
+            dataset.group_indices,
+            num_replicas=world_size,
+            rank=rank,
+            seed=args.seed,
+        )
+    elif world_size > 1:
+        sampler = DistributedSampler(
             dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed
         )
-        if world_size > 1
-        else None
-    )
+    else:
+        sampler = None
     loader = DataLoader(
         dataset,
         batch_size=args.micro_batch_size,
@@ -845,6 +1198,16 @@ def main(argv: list[str] | None = None) -> None:
                 with torch.autocast(
                     device_type=device.type, dtype=torch.bfloat16, enabled=use_amp
                 ):
+                    ray_tokens_in = (
+                        batch["ray_tokens"].to(device, non_blocking=True)
+                        if model_cfg.num_rays > 0
+                        else None
+                    )
+                    ray_valid_in = (
+                        batch["ray_valid"].to(device, non_blocking=True)
+                        if model_cfg.num_rays > 0
+                        else None
+                    )
                     loss, metrics = model(
                         batch["points"].to(device, non_blocking=True),
                         batch["valid_mask"].to(device, non_blocking=True),
@@ -853,6 +1216,8 @@ def main(argv: list[str] | None = None) -> None:
                         batch["actions"].to(device, non_blocking=True),
                         state_mask=batch["state_mask"].to(device, non_blocking=True),
                         action_mask=batch["action_mask"].to(device, non_blocking=True),
+                        ray_tokens=ray_tokens_in,
+                        ray_valid=ray_valid_in,
                     )
                 (loss / float(grad_accum)).backward()
 

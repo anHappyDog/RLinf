@@ -56,7 +56,9 @@ from rlinf.models.embodiment.geo_action import (  # noqa: E402
     OCC_SURFACE,
     OCC_UNKNOWN,
     POINT_FEATURE_DIM,
+    V2_STATE_DIM,
     compute_surface_goal_flow,
+    extract_calibrated_ray_tokens,
 )
 from rlinf.models.embodiment.geo_expert import (  # noqa: E402
     SEM_ACTIVE,
@@ -71,6 +73,7 @@ SEG_DEST: int = 2
 POS_QUANTUM_M: float = 0.002
 DEFAULT_MAX_GRIPPER_WIDTH_M: float = 0.0868
 DEFAULT_PICK_LIFT_GOAL_M: float = 0.14
+DEFAULT_NUM_RAYS: int = 32
 
 TASK_MODE_ALIASES: dict[str, str] = {
     "pick": "pick_d16",
@@ -448,6 +451,81 @@ def derive_causal_contact_modes(
     return modes
 
 
+def build_v2_causal_state(
+    t: int,
+    t_ee: np.ndarray,
+    ee_pos_base: np.ndarray,
+    grip_width_m: np.ndarray,
+    state_masks_raw: np.ndarray,
+    actions_raw: np.ndarray,
+    *,
+    max_gripper_width_m: float = DEFAULT_MAX_GRIPPER_WIDTH_M,
+    upright_lock: float = 0.0,
+    has_dest: bool = False,
+    is_push: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build strictly causal 15-dim continuous proprioception history (``<= t`` only).
+
+    Layout (zero simulator privileged state):
+      - ``[0:3]``: ``g_ee = -t_ee[:3, :3][2, :]``
+      - ``[3:6]``: ``grip_hist = [w_{max(0,t-2)}, w_{max(0,t-1)}, w_t]`` in ``[0, 1]``
+      - ``[6]``: ``last_grip_cmd`` = clipped ``actions_raw[t-1, -1]`` if ``t > 0`` else ``1 - grip_hist[2]``
+      - ``[7:10]``: ``ee_delta_pos_ee = R_ee^T (p_ee[t] - p_ee[max(0, t-2)])`` clipped to ``[-0.15, 0.15]``
+      - ``[10]``: ``grip_vel = grip_hist[2] - grip_hist[1]``
+      - ``[11]``: ``ee_speed = ||ee_delta_pos_ee||``
+      - ``[12]``: ``upright_lock`` (``0.0`` or ``1.0``)
+      - ``[13]``: ``has_dest`` (``1.0`` if finite ``dest_pose_base`` else ``0.0``)
+      - ``[14]``: ``is_push`` (``1.0`` if push/non-prehensile task intent else ``0.0``)
+    """
+    state = np.zeros((V2_STATE_DIM,), dtype=np.float32)
+    state_mask = np.zeros((V2_STATE_DIM,), dtype=np.float32)
+
+    rot_ee = np.asarray(t_ee[:3, :3], dtype=np.float64)
+    state[0:3] = (-rot_ee[2, :]).astype(np.float32)
+    state_mask[0:3] = 1.0
+
+    max_w = float(max_gripper_width_m)
+    hist_indices = (max(0, t - 2), max(0, t - 1), t)
+    grip_hist = np.zeros((3,), dtype=np.float64)
+    grip_valids = [False, False, False]
+    for i, idx in enumerate(hist_indices):
+        valid = bool(state_masks_raw[idx, -1] > 0.5 and np.isfinite(grip_width_m[idx]))
+        grip_valids[i] = valid
+        if valid:
+            grip_hist[i] = float(np.clip(grip_width_m[idx] / max_w, 0.0, 1.0))
+            state[3 + i] = np.float32(grip_hist[i])
+            state_mask[3 + i] = 1.0
+
+    if t > 0:
+        prev_cmd = float(actions_raw[t - 1, -1])
+        if np.isfinite(prev_cmd):
+            state[6] = np.float32(np.clip(prev_cmd, 0.0, 1.0))
+            state_mask[6] = 1.0
+    elif grip_valids[2]:
+        state[6] = np.float32(np.clip(1.0 - grip_hist[2], 0.0, 1.0))
+        state_mask[6] = 1.0
+
+    t_prev2 = max(0, t - 2)
+    p_cur = np.asarray(ee_pos_base[t], dtype=np.float64)
+    p_prev = np.asarray(ee_pos_base[t_prev2], dtype=np.float64)
+    if np.isfinite(p_cur).all() and np.isfinite(p_prev).all():
+        ee_delta = np.clip(rot_ee.T @ (p_cur - p_prev), -0.15, 0.15)
+        state[7:10] = ee_delta.astype(np.float32)
+        state_mask[7:10] = 1.0
+        state[11] = np.float32(np.linalg.norm(ee_delta))
+        state_mask[11] = 1.0
+
+    if grip_valids[2] and grip_valids[1]:
+        state[10] = np.float32(grip_hist[2] - grip_hist[1])
+        state_mask[10] = 1.0
+
+    state[12] = np.float32(1.0 if float(upright_lock) > 0.5 else 0.0)
+    state[13] = np.float32(1.0 if has_dest else 0.0)
+    state[14] = np.float32(1.0 if is_push else 0.0)
+    state_mask[12:15] = 1.0
+    return state, state_mask
+
+
 def build_visible_occ_and_points(
     depths_m: np.ndarray,
     segs: np.ndarray,
@@ -461,6 +539,7 @@ def build_visible_occ_and_points(
     max_depth_m: float = 2.5,
     max_neighbor_jump_m: float = 0.015,
     max_target_radius_m: float = 1.0,
+    clip_to_grid: bool = False,
     vox_ee: np.ndarray | None = None,
     normal_codebook: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -599,7 +678,7 @@ def build_visible_occ_and_points(
             & (p_flat[:, 2] >= origin[2])
             & (p_flat[:, 2] <= bmax[2])
         )
-        keep = (is_key & in_rad) | in_box
+        keep = in_box if clip_to_grid else ((is_key & in_rad) | in_box)
         if np.any(keep):
             pk = p_flat[keep]
             vk, _ = _normalize_rows(cam_pos_ee[None, :] - pk)
@@ -818,6 +897,8 @@ def convert_episode(
     max_gripper_width_m: float = DEFAULT_MAX_GRIPPER_WIDTH_M,
     samples_per_subdir: int = 1000,
     base_seed: int = 42,
+    v2_interface: bool = False,
+    num_rays: int = DEFAULT_NUM_RAYS,
     episode_meta: dict[str, Any] | None = None,
     vox_ee: np.ndarray | None = None,
     normal_codebook: np.ndarray | None = None,
@@ -994,11 +1075,25 @@ def convert_episode(
             ee2cam,
             grid,
             max_points=max_points,
+            clip_to_grid=v2_interface,
             vox_ee=vox_ee,
             normal_codebook=normal_codebook,
         )
         n_active = int(np.sum(valid_mask & (points[:, 7] > 0.5)))
-        if n_active < int(min_active_points):
+        ray_tokens: np.ndarray | None = None
+        ray_valid: np.ndarray | None = None
+        if v2_interface:
+            ray_tokens, ray_valid = extract_calibrated_ray_tokens(
+                segs == SEG_TARGET,
+                intr,
+                ee2cam,
+                num_rays=num_rays,
+                is_wrist_flags=(False, True),
+                dest_masks=(segs == SEG_DEST),
+            )
+            if n_active < int(min_active_points) and int(ray_valid.sum()) < 2:
+                continue
+        elif n_active < int(min_active_points):
             continue
 
         act_valid = points[:, 7] * valid_mask.astype(np.float32)
@@ -1010,41 +1105,64 @@ def convert_episode(
             active_mask=act_valid,
         )
         c_mode = int(contact_modes[t])
-        points[:, 11] = np.where(act_valid > 0.5, float(c_mode), 0.0).astype(np.float32)
+        if v2_interface:
+            points[:, 6] = 0.0
+            points[:, 11] = 0.0
+        else:
+            points[:, 11] = np.where(act_valid > 0.5, float(c_mode), 0.0).astype(
+                np.float32
+            )
         points[~valid_mask] = 0.0
 
-        g_ee = (-t_ee[:3, :3][2, :]).astype(np.float32)
-        grip_valid = bool(state_masks_raw[t, -1] > 0.5 and np.isfinite(grip_width_m[t]))
-        grip_norm = (
-            float(np.clip(grip_width_m[t] / float(max_gripper_width_m), 0.0, 1.0))
-            if grip_valid
-            else 0.0
-        )
-        state = np.array(
-            [g_ee[0], g_ee[1], g_ee[2], grip_norm, upright_lock], dtype=np.float32
-        )
-        state_mask = np.array(
-            [1.0, 1.0, 1.0, 1.0 if grip_valid else 0.0, 1.0], dtype=np.float32
-        )
+        if v2_interface:
+            state, state_mask = build_v2_causal_state(
+                t,
+                t_ee,
+                ee_pose7[:, :3],
+                grip_width_m,
+                state_masks_raw,
+                actions_raw,
+                max_gripper_width_m=max_gripper_width_m,
+                upright_lock=upright_lock,
+                has_dest=bool(np.isfinite(dest_pose7[t, :3]).all()),
+                is_push=(task_intent in _PUSH_TASK_INTENTS),
+            )
+        else:
+            g_ee = (-t_ee[:3, :3][2, :]).astype(np.float32)
+            grip_valid = bool(
+                state_masks_raw[t, -1] > 0.5 and np.isfinite(grip_width_m[t])
+            )
+            grip_norm = (
+                float(np.clip(grip_width_m[t] / float(max_gripper_width_m), 0.0, 1.0))
+                if grip_valid
+                else 0.0
+            )
+            state = np.array(
+                [g_ee[0], g_ee[1], g_ee[2], grip_norm, upright_lock], dtype=np.float32
+            )
+            state_mask = np.array(
+                [1.0, 1.0, 1.0, 1.0 if grip_valid else 0.0, 1.0], dtype=np.float32
+            )
 
         out_path = sample_dir / f"{ep_name}_t{t:04d}.npz"
-        _atomic_save_npz(
-            out_path,
-            {
-                "points": points,
-                "valid_mask": valid_mask,
-                "occ_grid": occ_grid,
-                "occ_origin": occ_origin,
-                "occ_voxel_size_m": occ_voxel_size,
-                "state": state,
-                "state_mask": state_mask,
-                "actions": actions_10,
-                "action_mask": action_mask,
-                "ee_pose_base": t_ee.astype(np.float32),
-                "obj_pose_t_base": t_obj_0.astype(np.float32),
-                "obj_pose_goal_base": t_obj_g.astype(np.float32),
-            },
-        )
+        payload: dict[str, np.ndarray] = {
+            "points": points,
+            "valid_mask": valid_mask,
+            "occ_grid": occ_grid,
+            "occ_origin": occ_origin,
+            "occ_voxel_size_m": occ_voxel_size,
+            "state": state,
+            "state_mask": state_mask,
+            "actions": actions_10,
+            "action_mask": action_mask,
+            "ee_pose_base": t_ee.astype(np.float32),
+            "obj_pose_t_base": t_obj_0.astype(np.float32),
+            "obj_pose_goal_base": t_obj_g.astype(np.float32),
+        }
+        if v2_interface and ray_tokens is not None and ray_valid is not None:
+            payload["ray_tokens"] = ray_tokens
+            payload["ray_valid"] = ray_valid
+        _atomic_save_npz(out_path, payload)
         n_written += 1
         mode_counts[c_mode] += 1
         ext_counts[ext_cam] += 1
@@ -1104,6 +1222,8 @@ def _worker_run(task: dict[str, Any]) -> dict[str, Any]:
         max_gripper_width_m=float(task["max_gripper_width_m"]),
         samples_per_subdir=int(task["samples_per_subdir"]),
         base_seed=int(task["base_seed"]),
+        v2_interface=bool(task["v2_interface"]),
+        num_rays=int(task["num_rays"]),
         episode_meta=task.get("episode_meta"),
         vox_ee=_WORKER_VOX_EE,
         normal_codebook=_WORKER_CODEBOOK,
@@ -1142,6 +1262,8 @@ def build_shards(
     samples_per_subdir: int = 1000,
     num_workers: int = 48,
     seed: int = 42,
+    v2_interface: bool = False,
+    num_rays: int = DEFAULT_NUM_RAYS,
 ) -> dict[str, Any]:
     """Build strictly causal ``GeoActionShardDataset`` shards and ``manifest.json``."""
     t0 = time.monotonic()
@@ -1192,6 +1314,8 @@ def build_shards(
                     "max_gripper_width_m": max_gripper_width_m,
                     "samples_per_subdir": samples_per_subdir,
                     "base_seed": seed,
+                    "v2_interface": bool(v2_interface),
+                    "num_rays": int(num_rays),
                     "episode_meta": ep_prompts.get(ep_dir.name),
                 }
             )
@@ -1225,6 +1349,8 @@ def build_shards(
                     max_gripper_width_m=float(task["max_gripper_width_m"]),
                     samples_per_subdir=int(task["samples_per_subdir"]),
                     base_seed=int(task["base_seed"]),
+                    v2_interface=bool(task["v2_interface"]),
+                    num_rays=int(task["num_rays"]),
                     episode_meta=task.get("episode_meta"),
                     vox_ee=vox_ee,
                     normal_codebook=codebook,
@@ -1297,6 +1423,9 @@ def build_shards(
         "sample_stride": int(sample_stride),
         "include_hold_steps": bool(include_hold_steps),
         "max_gripper_width_m": float(max_gripper_width_m),
+        "v2_interface": bool(v2_interface),
+        "num_rays": int(num_rays) if v2_interface else 0,
+        "state_dim": int(V2_STATE_DIM) if v2_interface else 5,
         "seed": int(seed),
         "total_episodes_converted": total_converted,
         "total_episodes_skipped": total_skipped,
@@ -1344,6 +1473,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--samples-per-subdir", type=int, default=1000)
     parser.add_argument("--num-workers", type=int, default=48)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--v2-interface", action="store_true")
+    parser.add_argument("--num-rays", type=int, default=DEFAULT_NUM_RAYS)
     return parser.parse_args(argv)
 
 
@@ -1366,6 +1497,8 @@ def main(argv: list[str] | None = None) -> int:
         samples_per_subdir=args.samples_per_subdir,
         num_workers=args.num_workers,
         seed=args.seed,
+        v2_interface=args.v2_interface,
+        num_rays=args.num_rays,
     )
     print(
         f"[build_geo_action_shards] DONE: episodes={manifest['total_episodes_converted']} "
