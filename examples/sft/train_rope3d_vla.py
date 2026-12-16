@@ -195,8 +195,11 @@ def train(args: argparse.Namespace) -> None:
         text_dim=int(ds.manifest["text_dim"]),
         action_horizon=int(ds.manifest["action_horizon"]),
         num_t_samples=args.num_t_samples,
+        max_text_tokens=int(ds.manifest.get("max_text_tokens", 32)),
         use_rope3d=not bool(args.no_rope3d),
         use_obs_axes=not bool(args.no_obs_axes),
+        use_text_pos=bool(args.use_text_pos),
+        text_ctx_drop_prob=float(args.text_ctx_drop_prob),
     )
     model: torch.nn.Module = RoPE3DActionDiT(cfg).to(dev)
     if args.resume_ckpt:
@@ -339,6 +342,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--num-t-samples", type=int, default=4)
     ap.add_argument("--no-rope3d", action="store_true")
     ap.add_argument("--no-obs-axes", action="store_true")
+    ap.add_argument("--use-text-pos", action="store_true")
+    ap.add_argument("--text-ctx-drop-prob", type=float, default=0.0)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-steps", type=int, default=20000)
     ap.add_argument("--warmup-steps", type=int, default=500)

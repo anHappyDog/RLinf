@@ -36,7 +36,7 @@ NULL_PROMPT = "Describe the image."
 _STOP = frozenset(
     "the a an of and to in on onto into inside at from with it that this up down "
     "over above next top pick grasp grab lift place put stack move drop set then "
-    "open close pull push slide".split()
+    "open close pull push slide turn switch press click off".split()
 )
 _SPLIT_RE = re.compile(
     r"\b(?:and\s+(?:place|put|stack|drop|move|set)\b.*?"
@@ -46,6 +46,11 @@ _SPLIT_RE = re.compile(
 )
 _PREP_RE = re.compile(
     r"\b(?:onto|on top of|into|inside|over|above|next to|on|in|to)\b", re.IGNORECASE
+)
+_LOC_RE = re.compile(
+    r"(?<![\w-])(?:between|from|next\s+to|in\s+front\s+of|behind|near|beside|"
+    r"to\s+the\s+(?:left|right)\s+of|on\s+the|in\s+the)(?![\w-])",
+    re.IGNORECASE,
 )
 _SHARD_TENSOR_KEYS = (
     "p_scene",
@@ -111,6 +116,9 @@ def parse_entity_token_roles(
         )
     else:
         src_s, dst_s, dst_off = clean, "", len(clean)
+    ml = _LOC_RE.search(src_s)
+    if ml is not None and _spans(src_s[: ml.start()]):
+        src_s = src_s[: ml.start()]
     src_sp, dst_sp = (
         _spans(src_s) or [(0, len(clean))],
         (_spans(dst_s, dst_off) if dst_s.strip() else []),

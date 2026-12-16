@@ -102,6 +102,43 @@ def _map_bucket(raw: str, ok: bool, wrong_lift: bool, contact: bool) -> str:
     return "timeout"
 
 
+def _upsample_frustum_outputs(
+    depth_m: torch.Tensor,
+    normal_cam: torch.Tensor,
+    confidence: torch.Tensor,
+    overlap_mask: torch.Tensor,
+    hw: tuple[int, int],
+    *,
+    mask_non_overlap: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Upsample frustum predictions, using normalized masked bilinear if requested."""
+    from torch.nn import functional as F
+
+    if not mask_non_overlap:
+        dm = F.interpolate(depth_m, hw, mode="bilinear", align_corners=False)[0, 0]
+        nc = F.interpolate(normal_cam, hw, mode="bilinear", align_corners=False)[0]
+        cf = F.interpolate(confidence, hw, mode="bilinear", align_corners=False)[0, 0]
+        return dm, nc, cf
+    ov_lr = overlap_mask.to(dtype=depth_m.dtype)
+    ov = F.interpolate(ov_lr, hw, mode="nearest")[0, 0] > 0.5
+    den = F.interpolate(ov_lr, hw, mode="bilinear", align_corners=False)[0, 0]
+    ok = ov & (den > 1e-6)
+    safe_den = den.clamp_min(1e-6)
+    dm_num = F.interpolate(depth_m * ov_lr, hw, mode="bilinear", align_corners=False)[
+        0, 0
+    ]
+    nc_num = F.interpolate(
+        normal_cam * ov_lr, hw, mode="bilinear", align_corners=False
+    )[0]
+    cf_num = F.interpolate(
+        confidence * ov_lr, hw, mode="bilinear", align_corners=False
+    )[0, 0]
+    dm = torch.where(ok, dm_num / safe_den, torch.zeros_like(dm_num))
+    nc = torch.where(ok[None], nc_num / safe_den[None], torch.zeros_like(nc_num))
+    cf = torch.where(ok, cf_num / safe_den, torch.zeros_like(cf_num))
+    return dm, nc, cf
+
+
 class DepthAdapter:
     """Adapter supporting ``gt`` simulator depth or Track 1 ``FrustumDepthHead``."""
 
@@ -111,8 +148,10 @@ class DepthAdapter:
         ckpt_path: Path | None,
         dev: torch.device,
         dinov2_path: Path | None = None,
+        mask_non_overlap: bool = False,
     ) -> None:
         self.source, self.dev, self.model, self.dino = source, dev, None, None
+        self.mask_non_overlap = bool(mask_non_overlap)
         self._mu = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
         self._sd = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
         if source == "frustum_head":
@@ -209,19 +248,18 @@ class DepthAdapter:
                 else None
             )
             pred = self.model(vol, ld, ref_affinity=ref_aff)
-            dm = F.interpolate(
-                pred["depth_m"], (ho, wo), mode="bilinear", align_corners=False
-            )[0, 0]
-            nc = F.interpolate(
-                pred["normal_cam"], (ho, wo), mode="bilinear", align_corners=False
-            )[0]
+            dm, nc, cf = _upsample_frustum_outputs(
+                pred["depth_m"],
+                pred["normal_cam"],
+                pred["confidence"],
+                pred["overlap_mask"],
+                (ho, wo),
+                mask_non_overlap=self.mask_non_overlap,
+            )
             nb = (
                 F.normalize(nc, dim=0, eps=1e-6).permute(1, 2, 0)
                 @ c2bs[0, vi, :3, :3].T
             )
-            cf = F.interpolate(
-                pred["confidence"], (ho, wo), mode="bilinear", align_corners=False
-            )[0, 0]
             ds_out.append(dm.cpu().numpy())
             ns_out.append(nb.cpu().numpy())
             cs_out.append(cf.cpu().numpy())
@@ -261,7 +299,11 @@ class RoPE3DClosedLoopAgent:
                 "to avoid silent random hash text embeddings"
             )
         self.depth = DepthAdapter(
-            args.depth_source, args.depth_ckpt, self.dev, args.dinov2_model_path
+            args.depth_source,
+            args.depth_ckpt,
+            self.dev,
+            args.dinov2_model_path,
+            mask_non_overlap=bool(getattr(args, "mask_non_overlap", False)),
         )
         self.vlm_model: Any = None
         self.vlm_proc: Any = None
@@ -1104,6 +1146,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--vlm-refresh-every", type=int, default=4)
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
+    ap.add_argument("--mask-non-overlap", action="store_true")
     ap.add_argument("--drop-ext", action="store_true")
     ap.add_argument("--depth-ckpt", type=Path, default=None)
     ap.add_argument("--dinov2-model-path", type=Path, default=None)
@@ -1159,6 +1202,7 @@ def main(argv: list[str] | None = None) -> None:
         "task_suite": args.task_suite,
         "grounding_mode": args.grounding_mode,
         "depth_source": args.depth_source,
+        "mask_non_overlap": bool(args.mask_non_overlap),
         "drop_ext": bool(args.drop_ext),
         "n_episodes": len(episodes),
         "success_count": n_ok,

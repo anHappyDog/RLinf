@@ -809,3 +809,152 @@ def test_no_obs_axes_observer_yaw_invariance() -> None:
     assert float(v_a.abs().max()) > 1e-3
     assert torch.equal(v_a, v_b)
     assert torch.equal(v_a, v_c)
+
+
+def test_text_pos_and_decoupled_ctx_drop() -> None:
+    """1D text_pos breaks Bag-of-Words symmetry and text_ctx_drop_prob keeps Path A intact."""
+    with pytest.raises(ValueError, match="text_ctx_drop_prob"):
+        RoPE3DVlaConfig(dim=64, depth=1, heads=4, text_dim=32, text_ctx_drop_prob=1.5)
+
+    cfg = RoPE3DVlaConfig(
+        dim=64,
+        depth=1,
+        heads=4,
+        text_dim=32,
+        action_horizon=4,
+        max_text_tokens=6,
+        use_obs_axes=False,
+        use_text_pos=True,
+        text_ctx_drop_prob=1.0,
+    )
+    assert RoPE3DVlaConfig.from_dict(cfg.to_dict()) == cfg
+    torch.manual_seed(23)
+    model = RoPE3DActionDiT(cfg).eval()
+    _activate_zero_init(model)
+    b, n, m = 1, 8, 4
+    t_txt = torch.randn(b, m, 32)
+    s_rel = torch.randn(b, n, m)
+    obs = {
+        "p_scene": torch.randn(b, n, 3) * 0.2,
+        "n_scene": torch.nn.functional.normalize(torch.randn(b, n, 3), dim=-1),
+        "log_rho": torch.zeros(b, n, 1),
+        "conf": torch.ones(b, n, 1),
+        "scene_valid": torch.ones(b, n, dtype=torch.bool),
+        "s_rel": s_rel,
+        "t_txt": t_txt,
+        "text_valid_mask": torch.ones(b, m, dtype=torch.bool),
+        "p_ee": torch.zeros(b, 1, 3),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3),
+        "grip": torch.full((b, 1, 1), 0.5),
+        "prev_delta": torch.zeros(b, 1, 9),
+    }
+    # Swapping two text tokens (along with their s_rel columns) changes Path B via text_pos.
+    perm = torch.tensor([1, 0, 2, 3])
+    obs_swap = {**obs, "t_txt": t_txt[:, perm], "s_rel": s_rel[:, :, perm]}
+    x_t, t = torch.randn(b, 4, 10), torch.full((b,), 0.5)
+    with torch.no_grad():
+        va, vb = model(obs, x_t, t), model(obs_swap, x_t, t)
+    assert not torch.allclose(va, vb, atol=1e-5)
+
+    # In train() mode with text_ctx_drop_prob=1.0, Path B is masked out while Path A stays intact.
+    model.train()
+    c_tr, _, _, vc_tr, _ = model._encode_ctx(obs)
+    model.eval()
+    c_ev, _, _, vc_ev, _ = model._encode_ctx(obs)
+    assert torch.equal(c_tr[:, : n + 1], c_ev[:, : n + 1])
+    assert torch.all(c_tr[:, n + 1 :] == 0.0)
+    assert not vc_tr[:, n + 1 :].any()
+    assert vc_ev[:, n + 1 :].all()
+
+    # Exceeding max_text_tokens with use_text_pos=True raises ValueError.
+    obs_long = {
+        **obs,
+        "s_rel": torch.randn(b, n, 8),
+        "t_txt": torch.randn(b, 8, 32),
+        "text_valid_mask": torch.ones(b, 8, dtype=torch.bool),
+    }
+    with pytest.raises(ValueError, match="max_text_tokens"):
+        model._encode_ctx(obs_long)
+
+
+def test_parse_entity_token_roles_strips_locative_modifiers() -> None:
+    """Locative clauses after target noun must not leak distractor nouns into target_indices."""
+    p1 = "pick up the black bowl between the plate and the ramekin"
+    r1 = parse_entity_token_roles(p1)
+    words1 = p1.split()
+    assert [words1[i] for i in r1["target_indices"]] == ["black", "bowl"]
+    assert r1["dest_indices"] == []
+
+    p2 = "pick up the black bowl between the plate and the ramekin and place it on the plate"
+    r2 = parse_entity_token_roles(p2)
+    words2 = p2.split()
+    assert [words2[i] for i in r2["target_indices"]] == ["black", "bowl"]
+    assert [words2[i] for i in r2["dest_indices"]] == ["plate"]
+
+    # Phrasal verb ("turn on the stove"), "from ..." locative, and hyphenated words.
+    p3 = "turn on the stove"
+    r3 = parse_entity_token_roles(p3)
+    assert [p3.split()[i] for i in r3["target_indices"]] == ["stove"]
+
+    p4 = "Pick up the black bowl from table center."
+    r4 = parse_entity_token_roles(p4)
+    assert [p4.split()[i] for i in r4["target_indices"]] == ["black", "bowl"]
+
+    p5 = "pick up the red in-between block"
+    r5 = parse_entity_token_roles(p5)
+    assert [p5.split()[i] for i in r5["target_indices"]] == [
+        "red",
+        "in-between",
+        "block",
+    ]
+
+
+def test_eval_cli_mask_non_overlap_and_zero_bleed() -> None:
+    """Masked frustum upsampling prevents non-overlap depth bleed and invalidates rays."""
+    from evaluations.cross_sim import eval_rope3d_vla_closed_loop as ev
+
+    a0 = ev.parse_args(
+        ["--env", "mujoco_dp", "--ckpt", "/tmp/x", "--out-json", "/tmp/o.json"]
+    )
+    a1 = ev.parse_args(
+        [
+            "--env",
+            "mujoco_dp",
+            "--ckpt",
+            "/tmp/x",
+            "--mask-non-overlap",
+            "--out-json",
+            "/tmp/o.json",
+        ]
+    )
+    assert a0.mask_non_overlap is False
+    assert a1.mask_non_overlap is True
+
+    # Left half overlap (depth=0.5m), right half non-overlap (garbage depth=99.0m).
+    depth_lr = torch.tensor([[[[0.5, 99.0], [0.5, 99.0]]]], dtype=torch.float32)
+    norm_lr = torch.zeros((1, 3, 2, 2), dtype=torch.float32)
+    norm_lr[:, 2, :, 0] = -1.0
+    norm_lr[:, 0, :, 1] = 1.0
+    conf_lr = torch.tensor([[[[0.8, 0.01], [0.8, 0.01]]]], dtype=torch.float32)
+    ov_lr = torch.tensor([[[[True, False], [True, False]]]], dtype=torch.bool)
+    dm, nc, cf = ev._upsample_frustum_outputs(
+        depth_lr, norm_lr, conf_lr, ov_lr, (8, 8), mask_non_overlap=True
+    )
+    assert dm.shape == (8, 8) and nc.shape == (3, 8, 8) and cf.shape == (8, 8)
+    assert torch.allclose(dm[:, :4], torch.full((8, 4), 0.5), atol=1e-5)
+    assert torch.all(dm[:, 4:] == 0.0)
+    assert torch.allclose(cf[:, :4], torch.full((8, 4), 0.8), atol=1e-5)
+    assert torch.all(cf[:, 4:] == 0.0)
+    assert torch.allclose(nc[2, :, :4], torch.full((8, 4), -1.0), atol=1e-5)
+    assert torch.all(nc[0, :, :4] == 0.0)
+
+    # Zeroed non-overlap rays become scene_valid=False in lift_multiview_depth_to_tokens.
+    tk = lift_multiview_depth_to_tokens(
+        [dm.numpy()],
+        [np.eye(4, dtype=np.float32)],
+        [np.array([8.0, 8.0, 4.0, 4.0], dtype=np.float32)],
+        grid_sizes=((2, 2),),
+    )
+    valid_grid = tk["scene_valid"].reshape(2, 2)
+    assert bool(valid_grid[:, 0].all())
+    assert not bool(valid_grid[:, 1].any())

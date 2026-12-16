@@ -29,14 +29,26 @@ class RoPE3DVlaConfig:
     action_horizon: int = 8
     action_dim: int = 10
     max_action_horizon: int = 16
+    max_text_tokens: int = 32
     num_t_samples: int = 4
     loss_balance: str = "subspace"
     use_rope3d: bool = True
     use_obs_axes: bool = True
+    use_text_pos: bool = False
+    text_ctx_drop_prob: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.dim % self.heads != 0 or self.depth <= 0 or self.text_dim <= 0:
-            raise ValueError("Invalid dim/heads/depth/text_dim configuration")
+        if (
+            self.dim % self.heads != 0
+            or self.depth <= 0
+            or self.text_dim <= 0
+            or self.max_text_tokens <= 0
+        ):
+            raise ValueError("Invalid dim/heads/depth/text_dim/max_text_tokens config")
+        if not (0.0 <= self.text_ctx_drop_prob <= 1.0):
+            raise ValueError(
+                f"text_ctx_drop_prob must be in [0, 1], got {self.text_ctx_drop_prob!r}"
+            )
         self.max_action_horizon = max(self.max_action_horizon, self.action_horizon)
         if self.loss_balance not in ("subspace", "element"):
             raise ValueError(f"Unsupported loss_balance={self.loss_balance!r}")
@@ -344,6 +356,11 @@ class RoPE3DActionDiT(nn.Module):
         )
         self.act_proj = nn.Linear(c.action_dim, c.dim)
         self.act_pos = nn.Parameter(torch.randn(1, c.max_action_horizon, c.dim) * 0.02)
+        self.text_pos = (
+            nn.Parameter(torch.randn(1, c.max_text_tokens, c.dim) * 0.02)
+            if c.use_text_pos
+            else None
+        )
         self.t_mlp = nn.Sequential(
             nn.Linear(256, c.dim), nn.SiLU(), nn.Linear(c.dim, c.dim)
         )
@@ -384,11 +401,24 @@ class RoPE3DActionDiT(nn.Module):
             else torch.cat((r6, obs["grip"], obs["prev_delta"]), -1)
         )
         te = self.ee_proj(ee_in)
-        tt = self.text_proj(obs["t_txt"]) * tv[..., None].to(ps.dtype)
+        tt = self.text_proj(obs["t_txt"])
+        if self.text_pos is not None:
+            if m > self.text_pos.shape[1]:
+                raise ValueError(
+                    f"Text sequence length {m} exceeds max_text_tokens={self.text_pos.shape[1]}"
+                )
+            tt = tt + self.text_pos[:, :m]
+        tv_ctx = tv
+        if self.training and self.config.text_ctx_drop_prob > 0.0:
+            keep = torch.rand((b, m), device=dev) >= self.config.text_ctx_drop_prob
+            tv_ctx = tv & keep
+        tt = tt * tv_ctx[..., None].to(ps.dtype)
         z_m = torch.zeros((b, m, 3), device=dev, dtype=ps.dtype)
         rc = torch.ones((b, n + ke + m), device=dev, dtype=torch.bool)
         rc[:, n + ke :] = False
-        vc = torch.cat((sv, torch.ones((b, ke), device=dev, dtype=torch.bool), tv), 1)
+        vc = torch.cat(
+            (sv, torch.ones((b, ke), device=dev, dtype=torch.bool), tv_ctx), 1
+        )
         return torch.cat((ts, te, tt), 1), torch.cat((ps, pe, z_m), 1), rc, vc, pe
 
     def _decode(
