@@ -25,6 +25,7 @@ class FrustumDepthConfig:
     num_3d_blocks: int = 3
     min_src_depth_m: float = 0.02
     conf_err_thresh_m: float = 0.015
+    shift_equivariant: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -215,7 +216,18 @@ class FrustumDepthHead(nn.Module):
         """Predict metric ``depth_m``, camera ``normal_cam``, and ``confidence``."""
         if volume.ndim != 5 or volume.shape[1] != 4:
             raise ValueError(f"Expected [B, 4, D, H, W], got {tuple(volume.shape)}")
-        f3 = self.trunk3d(volume)
+        v_in = volume
+        if self.config.shift_equivariant:
+            v_in = torch.stack(
+                (
+                    volume[:, 0],
+                    volume[:, 1],
+                    torch.zeros_like(volume[:, 2]),
+                    volume[:, 3],
+                ),
+                dim=1,
+            )
+        f3 = self.trunk3d(v_in)
         logits = self.prob_head(f3).squeeze(1)
         vp = volume[:, 1] > 0.0
         ov = vp.any(dim=1, keepdim=True)

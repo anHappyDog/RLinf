@@ -216,7 +216,10 @@ def train(args: argparse.Namespace) -> None:
     ldr = DataLoader(ds, args.batch_size, sp is None, sp, **dl_kw)
     dino, mu, sd = _load_dino(args.dinov2_dir, dev)
     cfg = fdh.FrustumDepthConfig(
-        args.num_planes, args.volume_channels, args.head_channels
+        args.num_planes,
+        args.volume_channels,
+        args.head_channels,
+        shift_equivariant=bool(args.shift_equivariant),
     )
     raw = fdh.FrustumDepthHead(cfg).to(dev)
     head: torch.nn.Module = DDP(raw, device_ids=[lrk]) if ddp else raw
@@ -251,8 +254,9 @@ def train(args: argparse.Namespace) -> None:
             v = d_ref[i][d_ref[i] > 0.05]
             med = float(v.median()) if v.numel() else 0.8
             d0, d1 = (0.08, 1.2) if med < 0.55 else (0.25, 2.5)
-            j0 = float(torch.empty(1).uniform_(0.85, 1.15))
-            j1 = float(torch.empty(1).uniform_(0.85, 1.15))
+            lo_j, hi_j = (0.65, 1.50) if cfg.shift_equivariant else (0.85, 1.15)
+            j0 = float(torch.empty(1).uniform_(lo_j, hi_j))
+            j1 = float(torch.empty(1).uniform_(lo_j, hi_j))
             d0 = max(0.05, d0 * j0)
             dr[i, 0], dr[i, 1] = d0, max(2.0 * d0, d1 * j1)
         vol, ld, _ = fdh.build_frustum_cost_volume(
@@ -467,6 +471,7 @@ def main() -> int:
     ap.add_argument("--dataset-dirs", type=Path, nargs="*", default=[])
     ap.add_argument("--build-cache", action="store_true")
     ap.add_argument("--eval-probe-pack", action="store_true")
+    ap.add_argument("--shift-equivariant", action="store_true")
     specs = (
         "cache-dir:P: dinov2-dir:P: out-dir:P: ckpt:P: pack-dir:P: out-json:P: "
         "frames-per-episode:i:8 max-episodes-per-dataset:i:0 val-ratio:f:0.05 "

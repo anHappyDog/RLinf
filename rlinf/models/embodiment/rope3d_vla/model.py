@@ -31,6 +31,7 @@ class RoPE3DVlaConfig:
     max_action_horizon: int = 16
     num_t_samples: int = 4
     loss_balance: str = "subspace"
+    use_rope3d: bool = True
 
     def __post_init__(self) -> None:
         if self.dim % self.heads != 0 or self.depth <= 0 or self.text_dim <= 0:
@@ -388,7 +389,12 @@ class RoPE3DActionDiT(nn.Module):
             else pe[:, torch.arange(h, device=dev) % ke]
         )
         oh = torch.ones((b, h), device=dev, dtype=torch.bool)
-        rm, vm = torch.cat((rc, oh), 1), torch.cat((vc, oh), 1)
+        rm = (
+            torch.cat((rc, oh), 1)
+            if self.config.use_rope3d
+            else torch.zeros((b, rc.shape[1] + h), device=dev, dtype=torch.bool)
+        )
+        vm = torch.cat((vc, oh), 1)
         amask = None if bool(vm.all()) else vm[:, None, None, :]
         hdim = self.config.dim // self.config.heads
         cos, sin = self.rope.cos_sin(torch.cat((pos_c, pa), 1), rm, hdim)
