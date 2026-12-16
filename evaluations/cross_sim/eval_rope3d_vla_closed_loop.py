@@ -71,7 +71,7 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     extract_vlm_text_embeddings,
     lift_multiview_depth_to_tokens,
     load_vlm_head_profile,
-    reproject_s_rel_from_keyframe,
+    reproject_s_rel_multiview,
 )
 
 
@@ -394,9 +394,20 @@ class RoPE3DClosedLoopAgent:
             v_ms = (time.perf_counter() - t0) * 1e3
             s_state = {
                 "s_maps": s_maps,
-                "wrist_cam2base": np.asarray(wrist_f.cam2base_cv, dtype=np.float32),
-                "wrist_intrinsics": np.asarray(wrist_f.intrinsics, dtype=np.float32),
-                "wrist_hw": (int(wrist_f.rgb.shape[0]), int(wrist_f.rgb.shape[1])),
+                "keyframes": [
+                    (
+                        s_maps[0],
+                        np.asarray(wrist_f.cam2base_cv, dtype=np.float32),
+                        np.asarray(wrist_f.intrinsics, dtype=np.float32),
+                        (int(wrist_f.rgb.shape[0]), int(wrist_f.rgb.shape[1])),
+                    ),
+                    (
+                        s_maps[1],
+                        np.asarray(ext_f.cam2base_cv, dtype=np.float32),
+                        np.asarray(ext_f.intrinsics, dtype=np.float32),
+                        (int(ext_f.rgb.shape[0]), int(ext_f.rgb.shape[1])),
+                    ),
+                ],
             }
             refreshed = True
         segs = (
@@ -427,15 +438,12 @@ class RoPE3DClosedLoopAgent:
                 not refreshed
                 and bool(getattr(self.args, "warp_cached_vlm_s", False))
                 and s_state is not None
-                and "wrist_cam2base" in s_state
+                and "keyframes" in s_state
             ):
                 nw = 32 * 32
-                rw_w = reproject_s_rel_from_keyframe(
+                rw_w = reproject_s_rel_multiview(
                     toks["p_scene"][:nw].to(self.dev),
-                    s_state["s_maps"][0],
-                    s_state["wrist_cam2base"],
-                    s_state["wrist_intrinsics"],
-                    s_state["wrist_hw"],
+                    s_state["keyframes"],
                 )
                 sv_w = toks["scene_valid"][:nw].to(self.dev)
                 rw_w = torch.where(sv_w[:, None], rw_w, torch.full_like(rw_w, -2.0))

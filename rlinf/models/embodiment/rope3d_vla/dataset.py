@@ -663,6 +663,68 @@ def _read_frames(mp4: Path, idxs: Sequence[int]) -> dict[int, np.ndarray]:
     return out
 
 
+def reproject_s_rel_multiview(
+    p_base: torch.Tensor,
+    keyframes: Sequence[
+        tuple[
+            torch.Tensor,
+            np.ndarray | torch.Tensor,
+            np.ndarray | torch.Tensor,
+            tuple[int, int],
+        ]
+    ],
+    *,
+    oob_value: float = -2.0,
+) -> torch.Tensor:
+    """Reproject 3D points into ordered keyframe views, filling OOB points from later views."""
+    if p_base.ndim != 2 or p_base.shape[-1] != 3:
+        raise ValueError(f"Expected p_base [N, 3], got {tuple(p_base.shape)}")
+    if not keyframes:
+        raise ValueError("keyframes must be non-empty")
+    if keyframes[0][0].ndim != 3:
+        raise ValueError(
+            f"Expected s_kf_grid [gh, gw, M], got {tuple(keyframes[0][0].shape)}"
+        )
+    dev = p_base.device
+    m = int(keyframes[0][0].shape[-1])
+    out = torch.full(
+        (int(p_base.shape[0]), m), float(oob_value), device=dev, dtype=torch.float32
+    )
+    filled = torch.zeros((int(p_base.shape[0]),), device=dev, dtype=torch.bool)
+    for s_grid, c2b, intr, hw in keyframes:
+        if s_grid.ndim != 3 or int(s_grid.shape[-1]) != m:
+            raise ValueError(
+                f"Expected s_kf_grid [gh, gw, {m}], got {tuple(s_grid.shape)}"
+            )
+        h_img, w_img = int(hw[0]), int(hw[1])
+        if h_img <= 0 or w_img <= 0:
+            raise ValueError(f"Invalid image_hw={hw!r}")
+        fx, fy, cx, cy = (
+            float(v) for v in torch.as_tensor(intr, dtype=torch.float32).reshape(4)
+        )
+        if bool(filled.all()):
+            continue
+        c2b_t = torch.as_tensor(c2b, device=dev, dtype=torch.float32)
+        b2c = torch.linalg.inv(c2b_t)
+        pc = p_base.float() @ b2c[:3, :3].T + b2c[:3, 3]
+        z = pc[:, 2]
+        safe_z = z.clamp_min(1e-4)
+        gx = 2.0 * ((fx * (pc[:, 0] / safe_z) + cx) / float(w_img)) - 1.0
+        gy = 2.0 * ((fy * (pc[:, 1] / safe_z) + cy) / float(h_img)) - 1.0
+        in_b = (z > 0.03) & (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
+        take = (~filled) & in_b
+        if not bool(take.any()):
+            continue
+        s_in = s_grid.to(device=dev, dtype=torch.float32).permute(2, 0, 1)[None]
+        grid = torch.stack((gx, gy), dim=-1).view(1, 1, -1, 2)
+        warped = F.grid_sample(
+            s_in, grid, mode="bilinear", padding_mode="border", align_corners=False
+        )[0, :, 0, :].T
+        out = torch.where(take[:, None], warped, out)
+        filled = filled | take
+    return out
+
+
 def reproject_s_rel_from_keyframe(
     p_base: torch.Tensor,
     s_kf_grid: torch.Tensor,
@@ -673,36 +735,11 @@ def reproject_s_rel_from_keyframe(
     oob_value: float = -2.0,
 ) -> torch.Tensor:
     """Warp keyframe ``[gh, gw, M]`` scalar field onto ``p_base [N, 3]`` via 3D projection."""
-    if p_base.ndim != 2 or p_base.shape[-1] != 3:
-        raise ValueError(f"Expected p_base [N, 3], got {tuple(p_base.shape)}")
-    if s_kf_grid.ndim != 3:
-        raise ValueError(
-            f"Expected s_kf_grid [gh, gw, M], got {tuple(s_kf_grid.shape)}"
-        )
-    h_img, w_img = int(image_hw[0]), int(image_hw[1])
-    if h_img <= 0 or w_img <= 0:
-        raise ValueError(f"Invalid image_hw={image_hw!r}")
-    dev = p_base.device
-    c2b = torch.as_tensor(cam2base_kf, device=dev, dtype=torch.float32)
-    b2c = torch.linalg.inv(c2b)
-    fx, fy, cx, cy = (
-        float(v) for v in torch.as_tensor(intrinsics_kf, dtype=torch.float32).reshape(4)
+    return reproject_s_rel_multiview(
+        p_base,
+        [(s_kf_grid, cam2base_kf, intrinsics_kf, image_hw)],
+        oob_value=oob_value,
     )
-    pc = p_base.float() @ b2c[:3, :3].T + b2c[:3, 3]
-    z = pc[:, 2]
-    safe_z = z.clamp_min(1e-4)
-    u = fx * (pc[:, 0] / safe_z) + cx
-    v = fy * (pc[:, 1] / safe_z) + cy
-    gx = 2.0 * (u / float(w_img)) - 1.0
-    gy = 2.0 * (v / float(h_img)) - 1.0
-    in_b = (z > 0.03) & (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
-    s_in = s_kf_grid.to(device=dev, dtype=torch.float32).permute(2, 0, 1)[None]
-    grid = torch.stack((gx, gy), dim=-1).view(1, 1, -1, 2)
-    warped = F.grid_sample(
-        s_in, grid, mode="bilinear", padding_mode="border", align_corners=False
-    )[0, :, 0, :].T
-    oob = torch.full_like(warped, float(oob_value))
-    return torch.where(in_b[:, None], warped, oob)
 
 
 def build_vlm_s_cache(
@@ -784,15 +821,23 @@ def build_vlm_s_cache(
                 _read_frames(Path(ep_s) / f"{ecam}_rgb.mp4", steps),
             )
             wc_all, wi_all, w_geo_hw = None, None, None
+            ec_all, ei_all, e_geo_hw = None, None, None
             if warp_wrist_3d:
                 with np.load(Path(ep_s) / "geometry_gt.npz") as geo:
                     wc_all = np.asarray(geo["wrist_cam2base_cv"], dtype=np.float32)
                     wi_all = np.asarray(geo["wrist_intrinsics"], dtype=np.float32)
                     wd_s = geo["wrist_depth_mm"].shape
                     w_geo_hw = (int(wd_s[1]), int(wd_s[2]))
+                    ec_all = np.asarray(geo[f"{ecam}_cam2base_cv"], dtype=np.float32)
+                    ei_all = np.asarray(geo[f"{ecam}_intrinsics"], dtype=np.float32)
+                    ed_s = geo[f"{ecam}_depth_mm"].shape
+                    e_geo_hw = (int(ed_s[1]), int(ed_s[2]))
             nw = wg[0] * wg[1]
             last, kf_set = None, set(kfs)
-            kf_ms_w, kf_re, kf_c2b, kf_intr, kf_hw = None, None, None, None, None
+            kf_views: list[
+                tuple[torch.Tensor, np.ndarray, np.ndarray, tuple[int, int]]
+            ] = []
+            kf_re: torch.Tensor | None = None
             for i in idxs:
                 if i in kf_set or last is None:
                     st = int(sh["step_idx"][i])
@@ -824,25 +869,22 @@ def build_vlm_s_cache(
                         and wc_all is not None
                         and wi_all is not None
                         and w_geo_hw is not None
+                        and ec_all is not None
+                        and ei_all is not None
+                        and e_geo_hw is not None
                     ):
-                        kf_ms_w, kf_re = ms_[0], re_
-                        kf_c2b = wc_all[st]
-                        kf_intr = wi_all[st] if wi_all.ndim == 2 else wi_all
-                        kf_hw = w_geo_hw
+                        kf_re = re_
+                        w_in = wi_all[st] if wi_all.ndim == 2 else wi_all
+                        e_in = ei_all[st] if ei_all.ndim == 2 else ei_all
+                        kf_views = [
+                            (ms_[0], wc_all[st], w_in, w_geo_hw),
+                            (ms_[1], ec_all[st], e_in, e_geo_hw),
+                        ]
                     s_out[i] = last
-                elif (
-                    warp_wrist_3d
-                    and kf_ms_w is not None
-                    and kf_re is not None
-                    and kf_c2b is not None
-                    and kf_intr is not None
-                    and kf_hw is not None
-                ):
+                elif warp_wrist_3d and kf_views and kf_re is not None:
                     pw = sh["p_scene"][i, :nw].float()
                     sv_w = sh["scene_valid"][i, :nw]
-                    rw_w = reproject_s_rel_from_keyframe(
-                        pw, kf_ms_w, kf_c2b, kf_intr, kf_hw
-                    )
+                    rw_w = reproject_s_rel_multiview(pw, kf_views)
                     rw_w = torch.where(sv_w[:, None], rw_w, torch.full_like(rw_w, -2.0))
                     s_out[i] = torch.cat((rw_w, kf_re), 0).half()
                 else:

@@ -993,6 +993,37 @@ def test_reproject_s_rel_from_keyframe_exact_and_oob() -> None:
     assert torch.allclose(out[1], torch.tensor([-2.0, -2.0]), atol=1e-6)
     assert torch.allclose(out[2], torch.tensor([-2.0, -2.0]), atol=1e-6)
 
+    # Cross-view fallback: point OOB in view 0 (p_base[2]) is recovered from view 1!
+    from rlinf.models.embodiment.rope3d_vla import reproject_s_rel_multiview
+
+    c2b_ext = np.eye(4, dtype=np.float32)
+    c2b_ext[0, 3] = 5.0  # centered on x=5.0 where p_base[2] sits!
+    s_ext = torch.full((8, 8, 2), 1.5, dtype=torch.float32)
+    out_mv = reproject_s_rel_multiview(
+        p_base,
+        [(s_kf, c2b_kf, intr, (8, 8)), (s_ext, c2b_ext, intr, (8, 8))],
+        oob_value=-2.0,
+    )
+    assert torch.allclose(out_mv[0], torch.tensor([5.0, 3.0]), atol=1e-4)  # from view 0
+    assert torch.allclose(out_mv[1], torch.tensor([-2.0, -2.0]), atol=1e-6)  # OOB both
+    assert torch.allclose(out_mv[2], torch.tensor([1.5, 1.5]), atol=1e-4)  # from view 1
+
+    # Negative validation tests for reproject_s_rel_multiview.
+    with pytest.raises(ValueError, match="keyframes"):
+        reproject_s_rel_multiview(p_base, [])
+    with pytest.raises(ValueError, match="p_base"):
+        reproject_s_rel_multiview(torch.zeros((0, 2)), [(s_kf, c2b_kf, intr, (8, 8))])
+    with pytest.raises(ValueError, match="image_hw"):
+        reproject_s_rel_multiview(p_base, [(s_kf, c2b_kf, intr, (0, 8))])
+    with pytest.raises(ValueError, match="s_kf_grid"):
+        reproject_s_rel_multiview(
+            p_base,
+            [
+                (s_kf, c2b_kf, intr, (8, 8)),
+                (torch.zeros((8, 8, 1)), c2b_ext, intr, (8, 8)),
+            ],
+        )
+
     # Validate error handling and CLI flags.
     with pytest.raises(ValueError, match="p_base"):
         reproject_s_rel_from_keyframe(torch.zeros((2, 2)), s_kf, c2b_kf, intr, (8, 8))
