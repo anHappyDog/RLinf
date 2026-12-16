@@ -34,7 +34,8 @@ DEFAULT_MAX_GRIPPER_WIDTH_M = 0.0868
 NULL_PROMPT = "Describe the image."
 _STOP = frozenset(
     "the a an of and to in on onto into inside at from with it that this up down "
-    "over above next top pick grasp grab lift place put stack move drop set then".split()
+    "over above next top pick grasp grab lift place put stack move drop set then "
+    "open close pull push slide".split()
 )
 _SPLIT_RE = re.compile(
     r"\b(?:and\s+(?:place|put|stack|drop|move|set)\b.*?"
@@ -98,7 +99,9 @@ def parse_entity_token_roles(
     ms = _SPLIT_RE.search(clean)
     if ms is not None:
         src_s, dst_s, dst_off = clean[: ms.start()], clean[ms.end() :], ms.end()
-    elif re.match(r"^\s*(?:place|put|stack|move|drop|set)\b", clean, re.IGNORECASE):
+    elif re.match(
+        r"^\s*(?:place|put|stack|move|drop|set|push|slide)\b", clean, re.IGNORECASE
+    ):
         mp_ = _PREP_RE.search(clean)
         src_s, dst_s, dst_off = (
             (clean[: mp_.start()], clean[mp_.end() :], mp_.end())
@@ -691,10 +694,20 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         *,
         grounding_mode: str = "oracle_role",
         oracle_noise_std: float = 0.25,
+        depth_noise_std_m: float = 0.0,
+        conf_drop_prob: float = 0.0,
+        ext_drop_prob: float = 0.0,
         cache_shards: int = 8,
     ) -> None:
         if grounding_mode not in ("oracle_role", "live_vlm_s"):
             raise ValueError(f"Unsupported grounding_mode={grounding_mode!r}")
+        if (
+            not math.isfinite(depth_noise_std_m)
+            or depth_noise_std_m < 0.0
+            or not (0.0 <= conf_drop_prob <= 1.0)
+            or not (0.0 <= ext_drop_prob <= 1.0)
+        ):
+            raise ValueError("Invalid augmentation parameters")
         self.root, self.grounding_mode = (
             Path(shard_dir).expanduser().resolve(),
             grounding_mode,
@@ -703,9 +716,14 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             float(oracle_noise_std),
             max(1, cache_shards),
         )
+        self.depth_noise_std_m = float(depth_noise_std_m)
+        self.conf_drop_prob = float(conf_drop_prob)
+        self.ext_drop_prob = float(ext_drop_prob)
         self.manifest = json.loads(
             (self.root / "manifest.json").read_text(encoding="utf-8")
         )
+        wg = self.manifest.get("wrist_grid", [32, 32])
+        self.n_wrist = int(wg[0]) * int(wg[1])
         tc = torch.load(
             self.root / "text_cache.pt", map_location="cpu", weights_only=False
         )
@@ -771,12 +789,36 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         else:
             assert s_sh is not None
             s_rel = s_sh[loc].float()
+        p_scene = sh["p_scene"][loc].float()
+        conf = sh["conf"][loc].float()
+        scene_valid = sh["scene_valid"][loc]
+        if self.depth_noise_std_m > 0.0:
+            nw = min(self.n_wrist, int(p_scene.shape[0]))
+            bias = torch.zeros_like(p_scene)
+            bias[:nw] = torch.randn((1, 3)) * (0.5 * self.depth_noise_std_m)
+            if nw < p_scene.shape[0]:
+                bias[nw:] = torch.randn((1, 3)) * (0.5 * self.depth_noise_std_m)
+            jitter = torch.randn_like(p_scene) * self.depth_noise_std_m
+            p_scene = torch.where(
+                scene_valid[:, None], p_scene + bias + jitter, p_scene
+            )
+        if self.conf_drop_prob > 0.0 and float(torch.rand(())) < self.conf_drop_prob:
+            conf = conf * torch.empty_like(conf).uniform_(0.15, 0.95)
+        if (
+            self.ext_drop_prob > 0.0
+            and self.n_wrist < int(scene_valid.shape[0])
+            and float(torch.rand(())) < self.ext_drop_prob
+        ):
+            scene_valid = scene_valid.clone()
+            conf = conf.clone()
+            scene_valid[self.n_wrist :] = False
+            conf[self.n_wrist :] = 0.0
         return {
-            "p_scene": sh["p_scene"][loc].float(),
+            "p_scene": p_scene,
             "n_scene": sh["n_scene"][loc].float(),
             "log_rho": sh["log_rho"][loc].float(),
-            "conf": sh["conf"][loc].float(),
-            "scene_valid": sh["scene_valid"][loc],
+            "conf": conf,
+            "scene_valid": scene_valid,
             "s_rel": s_rel,
             "t_txt": t_txt,
             "text_valid_mask": t_val,

@@ -239,6 +239,13 @@ def test_parse_roles_shard_cache_and_dataset(tmp_path: Path) -> None:
     )
     assert len(r_pnp["target_indices"]) > 0 and len(r_pnp["dest_indices"]) > 0
     assert set(r_pnp["target_indices"]).isdisjoint(set(r_pnp["dest_indices"]))
+    r_push = parse_entity_token_roles(
+        "Slide the blue cylinder to the black target pad."
+    )
+    assert len(r_push["target_indices"]) > 0 and len(r_push["dest_indices"]) > 0
+    assert set(r_push["target_indices"]).isdisjoint(set(r_push["dest_indices"]))
+    r_drw = parse_entity_token_roles("Open the drawer.")
+    assert len(r_drw["target_indices"]) > 0 and len(r_drw["dest_indices"]) == 0
 
     ds_dirs = []
     for name, prompt in (
@@ -301,6 +308,36 @@ def test_parse_roles_shard_cache_and_dataset(tmp_path: Path) -> None:
     assert float(pnp_item["s_rel"].min()) == pytest.approx(-2.0)
     sampler = TaskBalancedSampler(ds.group_indices, num_replicas=2, rank=0, seed=42)
     assert len(list(sampler)) == len(sampler)
+
+    ds_aug = RoPE3DShardDataset(
+        out_sh,
+        grounding_mode="oracle_role",
+        oracle_noise_std=0.0,
+        depth_noise_std_m=0.02,
+        conf_drop_prob=1.0,
+        ext_drop_prob=1.0,
+    )
+    aug_item = ds_aug[len(ds_aug) - 1]
+    assert not torch.equal(aug_item["p_scene"], pnp_item["p_scene"])
+    assert not aug_item["scene_valid"][64:].any()
+    assert float(aug_item["conf"][64:].max()) == 0.0
+    assert float(aug_item["conf"][:64].max()) <= 0.95 + 1e-6
+    # Verify cached shard tensors were not mutated in-place.
+    sid_last, loc_last = ds_aug.index[-1]
+    cached_sh, _ = ds_aug._get(sid_last)
+    assert cached_sh["scene_valid"][loc_last][64:].any()
+    assert float(cached_sh["conf"][loc_last][64:].max()) > 0.0
+    for kw in (
+        {"depth_noise_std_m": -0.01},
+        {"depth_noise_std_m": float("nan")},
+        {"depth_noise_std_m": float("inf")},
+        {"conf_drop_prob": -0.1},
+        {"conf_drop_prob": 1.1},
+        {"ext_drop_prob": -0.1},
+        {"ext_drop_prob": 1.5},
+    ):
+        with pytest.raises(ValueError, match="Invalid augmentation"):
+            RoPE3DShardDataset(out_sh, grounding_mode="oracle_role", **kw)
 
 
 def test_default_param_count_and_train_eval_smoke(tmp_path: Path) -> None:

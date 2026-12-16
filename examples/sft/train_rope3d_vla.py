@@ -148,6 +148,9 @@ def train(args: argparse.Namespace) -> None:
         args.shard_dir,
         grounding_mode=args.grounding_mode,
         oracle_noise_std=args.oracle_noise_std,
+        depth_noise_std_m=args.depth_noise_std_m,
+        conf_drop_prob=args.conf_drop_prob,
+        ext_drop_prob=args.ext_drop_prob,
     )
     cfg = RoPE3DVlaConfig(
         dim=args.dim,
@@ -299,6 +302,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--ema-decay", type=float, default=0.999)
     ap.add_argument("--oracle-noise-std", type=float, default=0.25)
+    ap.add_argument("--depth-noise-std-m", type=float, default=0.0)
+    ap.add_argument("--conf-drop-prob", type=float, default=0.0)
+    ap.add_argument("--ext-drop-prob", type=float, default=0.0)
     ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--save-every", type=int, default=2500)
