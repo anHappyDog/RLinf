@@ -663,6 +663,48 @@ def _read_frames(mp4: Path, idxs: Sequence[int]) -> dict[int, np.ndarray]:
     return out
 
 
+def reproject_s_rel_from_keyframe(
+    p_base: torch.Tensor,
+    s_kf_grid: torch.Tensor,
+    cam2base_kf: torch.Tensor | np.ndarray,
+    intrinsics_kf: torch.Tensor | np.ndarray,
+    image_hw: tuple[int, int],
+    *,
+    oob_value: float = -2.0,
+) -> torch.Tensor:
+    """Warp keyframe ``[gh, gw, M]`` scalar field onto ``p_base [N, 3]`` via 3D projection."""
+    if p_base.ndim != 2 or p_base.shape[-1] != 3:
+        raise ValueError(f"Expected p_base [N, 3], got {tuple(p_base.shape)}")
+    if s_kf_grid.ndim != 3:
+        raise ValueError(
+            f"Expected s_kf_grid [gh, gw, M], got {tuple(s_kf_grid.shape)}"
+        )
+    h_img, w_img = int(image_hw[0]), int(image_hw[1])
+    if h_img <= 0 or w_img <= 0:
+        raise ValueError(f"Invalid image_hw={image_hw!r}")
+    dev = p_base.device
+    c2b = torch.as_tensor(cam2base_kf, device=dev, dtype=torch.float32)
+    b2c = torch.linalg.inv(c2b)
+    fx, fy, cx, cy = (
+        float(v) for v in torch.as_tensor(intrinsics_kf, dtype=torch.float32).reshape(4)
+    )
+    pc = p_base.float() @ b2c[:3, :3].T + b2c[:3, 3]
+    z = pc[:, 2]
+    safe_z = z.clamp_min(1e-4)
+    u = fx * (pc[:, 0] / safe_z) + cx
+    v = fy * (pc[:, 1] / safe_z) + cy
+    gx = 2.0 * (u / float(w_img)) - 1.0
+    gy = 2.0 * (v / float(h_img)) - 1.0
+    in_b = (z > 0.03) & (gx >= -1.0) & (gx <= 1.0) & (gy >= -1.0) & (gy <= 1.0)
+    s_in = s_kf_grid.to(device=dev, dtype=torch.float32).permute(2, 0, 1)[None]
+    grid = torch.stack((gx, gy), dim=-1).view(1, 1, -1, 2)
+    warped = F.grid_sample(
+        s_in, grid, mode="bilinear", padding_mode="border", align_corners=False
+    )[0, :, 0, :].T
+    oob = torch.full_like(warped, float(oob_value))
+    return torch.where(in_b[:, None], warped, oob)
+
+
 def build_vlm_s_cache(
     shard_dir: str | Path,
     vlm_model_path: str | Path,
@@ -673,6 +715,7 @@ def build_vlm_s_cache(
     device: str = "cuda:0",
     head_profile: VlmHeadProfile | None = None,
     s_rel_subdir: str | None = None,
+    warp_wrist_3d: bool = False,
 ) -> None:
     """Compute aligned ``s_rel_shard_XXXX.pt`` using frozen VLM sink-removed prefill."""
     import transformers
@@ -740,7 +783,14 @@ def build_vlm_s_cache(
                 _read_frames(Path(ep_s) / "wrist_rgb.mp4", steps),
                 _read_frames(Path(ep_s) / f"{ecam}_rgb.mp4", steps),
             )
+            wc_all, wi_all = None, None
+            if warp_wrist_3d:
+                with np.load(Path(ep_s) / "geometry_gt.npz") as geo:
+                    wc_all = np.asarray(geo["wrist_cam2base_cv"], dtype=np.float32)
+                    wi_all = np.asarray(geo["wrist_intrinsics"], dtype=np.float32)
+            nw = wg[0] * wg[1]
             last, kf_set = None, set(kfs)
+            kf_ms_w, kf_re, kf_c2b, kf_intr, kf_hw = None, None, None, None, None
             for i in idxs:
                 if i in kf_set or last is None:
                     st = int(sh["step_idx"][i])
@@ -767,7 +817,29 @@ def build_vlm_s_cache(
                         .reshape(-1, mt)
                     )
                     last = torch.cat((rw, re_), 0).half()
-                s_out[i] = last
+                    if warp_wrist_3d and wc_all is not None and wi_all is not None:
+                        kf_ms_w, kf_re = ms_[0], re_
+                        kf_c2b = wc_all[st]
+                        kf_intr = wi_all[st] if wi_all.ndim == 2 else wi_all
+                        kf_hw = (int(wf[st].shape[0]), int(wf[st].shape[1]))
+                    s_out[i] = last
+                elif (
+                    warp_wrist_3d
+                    and kf_ms_w is not None
+                    and kf_re is not None
+                    and kf_c2b is not None
+                    and kf_intr is not None
+                    and kf_hw is not None
+                ):
+                    pw = sh["p_scene"][i, :nw].float()
+                    sv_w = sh["scene_valid"][i, :nw]
+                    rw_w = reproject_s_rel_from_keyframe(
+                        pw, kf_ms_w, kf_c2b, kf_intr, kf_hw
+                    )
+                    rw_w = torch.where(sv_w[:, None], rw_w, torch.full_like(rw_w, -2.0))
+                    s_out[i] = torch.cat((rw_w, kf_re), 0).half()
+                else:
+                    s_out[i] = last
         torch.save(s_out, out_root / f"s_rel_shard_{sid:04d}.pt")
 
 

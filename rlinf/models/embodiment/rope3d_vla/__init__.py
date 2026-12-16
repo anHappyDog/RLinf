@@ -27,6 +27,7 @@ from .dataset import (
     extract_vlm_text_embeddings,
     load_vlm_head_profile,
     parse_entity_token_roles,
+    reproject_s_rel_from_keyframe,
     score_vlm_grounding_heads,
 )
 from .model import (
@@ -63,5 +64,6 @@ __all__ = [
     "lift_multiview_depth_to_tokens",
     "load_vlm_head_profile",
     "parse_entity_token_roles",
+    "reproject_s_rel_from_keyframe",
     "score_vlm_grounding_heads",
 ]

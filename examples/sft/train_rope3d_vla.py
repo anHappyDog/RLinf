@@ -333,6 +333,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--sample-stride", type=int, default=2)
     ap.add_argument("--keyframe-stride", type=int, default=1)
+    ap.add_argument("--warp-wrist-3d", action="store_true")
     ap.add_argument("--shard-size", type=int, default=512)
     ap.add_argument("--action-horizon", type=int, default=8)
     ap.add_argument("--max-text-tokens", type=int, default=32)
@@ -411,6 +412,7 @@ def main(argv: list[str] | None = None) -> None:
             device=dev,
             head_profile=hp,
             s_rel_subdir=args.s_rel_subdir,
+            warp_wrist_3d=bool(args.warp_wrist_3d),
         )
         print(f"[RoPE3D-VLA] rank {rk}/{ws} finished VLM scalar cache", flush=True)
         return

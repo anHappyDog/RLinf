@@ -958,3 +958,59 @@ def test_eval_cli_mask_non_overlap_and_zero_bleed() -> None:
     valid_grid = tk["scene_valid"].reshape(2, 2)
     assert bool(valid_grid[:, 0].all())
     assert not bool(valid_grid[:, 1].any())
+
+
+def test_reproject_s_rel_from_keyframe_exact_and_oob() -> None:
+    """3D keyframe reprojection tracks moved 3D points accurately and masks out-of-bounds."""
+    from evaluations.cross_sim import eval_rope3d_vla_closed_loop as ev
+    from examples.sft import train_rope3d_vla as tr
+    from rlinf.models.embodiment.rope3d_vla import reproject_s_rel_from_keyframe
+
+    # Keyframe camera at origin looking along +Z; H=W=8, fx=fy=8, cx=cy=4.
+    c2b_kf = np.eye(4, dtype=np.float32)
+    intr = np.array([8.0, 8.0, 4.0, 4.0], dtype=np.float32)
+    s_kf = torch.full((8, 8, 2), -1.0, dtype=torch.float32)
+    # Place a peak at pixel (row=2, col=6) -> center (u=6.5, v=2.5).
+    s_kf[2, 6, 0] = 5.0
+    s_kf[2, 6, 1] = 3.0
+
+    # 3D point at z=0.5m that projects exactly to (u=6.5, v=2.5) in keyframe camera.
+    x_tgt = (6.5 - 4.0) * 0.5 / 8.0
+    y_tgt = (2.5 - 4.0) * 0.5 / 8.0
+    p_base = torch.tensor(
+        [
+            [x_tgt, y_tgt, 0.5],  # exact hit on peak pixel
+            [0.0, 0.0, -0.2],  # behind camera -> OOB
+            [5.0, 0.0, 0.5],  # outside horizontal frustum -> OOB
+        ],
+        dtype=torch.float32,
+    )
+    out = reproject_s_rel_from_keyframe(
+        p_base, s_kf, c2b_kf, intr, (8, 8), oob_value=-2.0
+    )
+    assert out.shape == (3, 2)
+    assert torch.allclose(out[0], torch.tensor([5.0, 3.0]), atol=1e-4)
+    assert torch.allclose(out[1], torch.tensor([-2.0, -2.0]), atol=1e-6)
+    assert torch.allclose(out[2], torch.tensor([-2.0, -2.0]), atol=1e-6)
+
+    # Validate error handling and CLI flags.
+    with pytest.raises(ValueError, match="p_base"):
+        reproject_s_rel_from_keyframe(torch.zeros((2, 2)), s_kf, c2b_kf, intr, (8, 8))
+    assert (
+        tr.parse_args(["--shard-dir", "/tmp/s", "--warp-wrist-3d"]).warp_wrist_3d
+        is True
+    )
+    assert (
+        ev.parse_args(
+            [
+                "--env",
+                "mujoco_dp",
+                "--ckpt",
+                "/tmp/c",
+                "--warp-cached-vlm-s",
+                "--out-json",
+                "/tmp/o.json",
+            ]
+        ).warp_cached_vlm_s
+        is True
+    )

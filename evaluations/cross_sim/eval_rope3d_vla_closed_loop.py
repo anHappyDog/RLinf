@@ -71,6 +71,7 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     extract_vlm_text_embeddings,
     lift_multiview_depth_to_tokens,
     load_vlm_head_profile,
+    reproject_s_rel_from_keyframe,
 )
 
 
@@ -371,13 +372,18 @@ class RoPE3DClosedLoopAgent:
         grip_norm: float,
         prev_delta: np.ndarray,
         chunk_idx: int,
-        cached_s: list[torch.Tensor] | None,
+        cached_s: dict[str, Any] | list[torch.Tensor] | None,
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, list[torch.Tensor] | None, dict[str, float]]:
+    ) -> tuple[np.ndarray, dict[str, Any] | None, dict[str, float]]:
         """Predict one 10D action chunk and return ``(chunk, cached_s, latencies)``."""
         txt = self._get_text(prompt)
         depths, norms, confs, d_ms = self.depth.predict([wrist_f, ext_f])
-        v_ms, use_vlm, s_maps = 0.0, self.vlm_model is not None, cached_s
+        v_ms, use_vlm = 0.0, self.vlm_model is not None
+        s_state: dict[str, Any] | None = (
+            {"s_maps": cached_s} if isinstance(cached_s, list) else cached_s
+        )
+        s_maps = s_state["s_maps"] if s_state is not None else None
+        refreshed = False
         if use_vlm and (
             s_maps is None or chunk_idx % max(1, self.args.vlm_refresh_every) == 0
         ):
@@ -393,6 +399,13 @@ class RoPE3DClosedLoopAgent:
             if self.dev.type == "cuda":
                 torch.cuda.synchronize(self.dev)
             v_ms = (time.perf_counter() - t0) * 1e3
+            s_state = {
+                "s_maps": s_maps,
+                "wrist_cam2base": np.asarray(wrist_f.cam2base_cv, dtype=np.float32),
+                "wrist_intrinsics": np.asarray(wrist_f.intrinsics, dtype=np.float32),
+                "wrist_hw": (int(wrist_f.rgb.shape[0]), int(wrist_f.rgb.shape[1])),
+            }
+            refreshed = True
         segs = (
             None
             if use_vlm
@@ -417,6 +430,23 @@ class RoPE3DClosedLoopAgent:
         )
         if use_vlm:
             s_rel = toks["s_rel"].to(self.dev)
+            if (
+                not refreshed
+                and bool(getattr(self.args, "warp_cached_vlm_s", False))
+                and s_state is not None
+                and "wrist_cam2base" in s_state
+            ):
+                nw = 32 * 32
+                rw_w = reproject_s_rel_from_keyframe(
+                    toks["p_scene"][:nw].to(self.dev),
+                    s_state["s_maps"][0],
+                    s_state["wrist_cam2base"],
+                    s_state["wrist_intrinsics"],
+                    s_state["wrist_hw"],
+                )
+                sv_w = toks["scene_valid"][:nw].to(self.dev)
+                rw_w = torch.where(sv_w[:, None], rw_w, torch.full_like(rw_w, -2.0))
+                s_rel = torch.cat((rw_w, s_rel[nw:]), dim=0)
         else:
             seg, pi = toks["seg_ids"], txt["parsed"]
             s_rel = torch.full(
@@ -486,7 +516,7 @@ class RoPE3DClosedLoopAgent:
         p_ms = (time.perf_counter() - tp0) * 1e3
         return (
             chunk,
-            s_maps,
+            s_state,
             {
                 "depth_ms": d_ms,
                 "vlm_ms": v_ms,
@@ -512,7 +542,7 @@ def _rollout_loop(
     }
     rng, (prev_p, prev_r) = np.random.default_rng(seed), ee_fn()
     prev_d = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
-    cached_s: list[torch.Tensor] | None = None
+    cached_s: dict[str, Any] | None = None
     step, ci, last_ran = 0, 0, 1
     while step < max_steps:
         ext_f, wri_f = capture_fn()
@@ -1145,6 +1175,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vlm-model-path", type=Path, default=None)
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--vlm-refresh-every", type=int, default=4)
+    ap.add_argument("--warp-cached-vlm-s", action="store_true")
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
     ap.add_argument("--mask-non-overlap", action="store_true")
     ap.add_argument("--drop-ext", action="store_true")
@@ -1203,6 +1234,7 @@ def main(argv: list[str] | None = None) -> None:
         "grounding_mode": args.grounding_mode,
         "depth_source": args.depth_source,
         "mask_non_overlap": bool(args.mask_non_overlap),
+        "warp_cached_vlm_s": bool(args.warp_cached_vlm_s),
         "drop_ext": bool(args.drop_ext),
         "n_episodes": len(episodes),
         "success_count": n_ok,
