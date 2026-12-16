@@ -1,0 +1,541 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for the RoboLab cross-sim adapter and evaluator integration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import numpy as np
+import pytest
+import torch
+from scipy.spatial.transform import Rotation
+
+from evaluations.cross_sim import contract, robolab_env
+from evaluations.cross_sim.eval_three_module_closed_loop import (
+    GeoActionRunner,
+    GeoExpertRunner,
+    ThreeModuleBundle,
+    ThreeModuleEvalConfig,
+    VlmGrounder,
+    VlmQueryOutcome,
+    parse_args,
+    run_evaluation,
+    run_robolab_episode,
+)
+from examples.sft.train_3d_expert import save_checkpoint as save_geo_expert_checkpoint
+from examples.sft.train_geo_action import WeightEma, save_geo_action_checkpoint
+from rlinf.models.embodiment.geo_action import (
+    V2_STATE_DIM,
+    GeoActionConfig,
+    GeoActionPolicy,
+)
+from rlinf.models.embodiment.geo_expert import (
+    OCC_SURFACE as GEO_OCC_SURFACE,
+)
+from rlinf.models.embodiment.geo_expert import (
+    GeoExpert,
+    GeoExpertConfig,
+    get_normal_codebook,
+)
+
+_TINY_DINOV2_CFG = {
+    "hidden_size": 32,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "mlp_ratio": 2,
+    "patch_size": 14,
+    "image_size": 56,
+}
+
+
+def _tiny_geo_expert_ckpt(tmp_path: Path, step: int = 1000) -> Path:
+    cfg = GeoExpertConfig(
+        grid_origin=(-0.10, -0.10, 0.02),
+        voxel_size=0.0125,
+        grid_dims=(16, 16, 16),
+        desc_channels=16,
+        desc_groups=4,
+        lateral_channels=(16, 32, 32),
+        unet_channels=(16, 32, 64, 64),
+        dinov2_config=dict(_TINY_DINOV2_CFG),
+        freeze_dinov2=True,
+    )
+    torch.manual_seed(7)
+    model = GeoExpert(cfg, load_pretrained=False)
+    with torch.no_grad():
+        model.unet.occ_head.bias[GEO_OCC_SURFACE] = 2.0
+    return save_geo_expert_checkpoint(tmp_path / "geo_expert_run", step, model, cfg)
+
+
+def _tiny_geo_action_v2_ckpt(tmp_path: Path, step: int = 2000) -> Path:
+    cfg = GeoActionConfig(
+        dim=64,
+        heads=4,
+        mlp_ratio=2.0,
+        num_anchors=16,
+        knn_k=8,
+        point_layers=2,
+        scene_fusion_layers=1,
+        dec_layers=2,
+        grid_out_size=(2, 2, 2),
+        num_rays=16,
+        state_dim=V2_STATE_DIM,
+        num_t_samples=4,
+    )
+    torch.manual_seed(13)
+    model = GeoActionPolicy(cfg)
+    with torch.no_grad():
+        model.action_out_proj.weight.normal_(0.0, 0.03)
+        model.action_out_proj.bias.copy_(
+            torch.tensor([0.005, -0.004, 0.01, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.65])
+        )
+    ema = WeightEma(model, decay=0.99)
+    return save_geo_action_checkpoint(
+        tmp_path / "geo_action_v2_run", step, model, cfg, ema=ema, phase=2
+    )
+
+
+def test_base_link_d18_tcp_abs_ik_action_roundtrip() -> None:
+    """base_link -> D18 TCP -> DroidIKActionCfg 8D action round-trips to machine precision."""
+    assert np.isclose(np.linalg.det(robolab_env.ROBOLAB_EEF_OFFSET_ROT), 1.0)
+    rng = np.random.default_rng(42)
+    for grip_in in (-0.2, 0.0, 0.35, 1.0, 1.4):
+        p_bl = rng.uniform([-0.3, -0.3, 0.1], [0.6, 0.3, 0.7])
+        r_bl = Rotation.random(random_state=rng).as_matrix()
+
+        p_tcp, r_d18 = robolab_env.robolab_base_link_to_d18_tcp(p_bl, r_bl)
+        assert np.isclose(np.linalg.det(r_d18), 1.0)
+        assert np.allclose(p_tcp - p_bl, r_bl @ np.array([0.131, 0.0, 0.0]), atol=1e-12)
+
+        act = robolab_env.d18_tcp_to_robolab_abs_ik_action(p_tcp, r_d18, grip_in)
+        assert act.shape == (8,)
+        assert act.dtype == np.float32
+        assert np.allclose(act[:3], p_bl, atol=1e-5)
+        r_rec = Rotation.from_quat([act[4], act[5], act[6], act[3]]).as_matrix()
+        assert np.allclose(r_rec, r_bl, atol=1e-5)
+        assert np.isclose(float(act[7]), float(np.clip(grip_in, 0.0, 1.0)), atol=1e-6)
+
+
+def test_decode_d18_ee_local_matches_panda_conversion_for_robolab() -> None:
+    """Direct D18 chunk decoding matches Panda-basis round-trip identically."""
+    rng = np.random.default_rng(11)
+    p_tcp = np.array([0.42, 0.05, 0.31], dtype=np.float64)
+    r_d18 = Rotation.random(random_state=rng).as_matrix()
+    r_panda = contract.d18_rot_to_panda_rot(r_d18)
+
+    raw = np.zeros((8, 10), dtype=np.float32)
+    raw[:, 0:3] = rng.uniform(-0.03, 0.03, size=(8, 3))
+    for i in range(8):
+        dr = Rotation.from_euler("xyz", rng.uniform(-0.15, 0.15, 3)).as_matrix()
+        raw[i, 3:6] = dr[:, 0]
+        raw[i, 6:9] = dr[:, 1]
+    raw[:, 9] = np.linspace(0.0, 1.0, 8)
+
+    dec_d18 = contract.decode_d18_ee_local_chunk(
+        raw, anchor_d18_pos=p_tcp, anchor_d18_rot=r_d18, expected_horizon=8
+    )
+    dec_panda = contract.decode_d18_ee_local_for_panda(
+        raw,
+        anchor_panda_pos=p_tcp,
+        anchor_panda_rot=r_panda,
+        anchor_qpos=np.zeros(7),
+        expected_horizon=8,
+    )
+    assert dec_d18.target_positions is not None and dec_d18.target_rotations is not None
+    assert (
+        dec_panda.target_positions is not None
+        and dec_panda.target_rotations is not None
+    )
+    assert np.allclose(dec_d18.target_positions, dec_panda.target_positions, atol=1e-6)
+    for k in range(8):
+        r_d18_via_panda = contract.panda_rot_to_d18_rot(dec_panda.target_rotations[k])
+        assert np.allclose(dec_d18.target_rotations[k], r_d18_via_panda, atol=1e-6)
+        act_a = robolab_env.d18_tcp_to_robolab_abs_ik_action(
+            dec_d18.target_positions[k],
+            dec_d18.target_rotations[k],
+            float(dec_d18.gripper_closedness[k]),
+        )
+        act_b = robolab_env.d18_tcp_to_robolab_abs_ik_action(
+            dec_panda.target_positions[k],
+            r_d18_via_panda,
+            float(dec_panda.gripper_closedness[k]),
+        )
+        assert np.allclose(act_a[:3], act_b[:3], atol=1e-5)
+        r_a = Rotation.from_quat([act_a[4], act_a[5], act_a[6], act_a[3]]).as_matrix()
+        r_b = Rotation.from_quat([act_b[4], act_b[5], act_b[6], act_b[3]]).as_matrix()
+        assert np.allclose(r_a, r_b, atol=1e-5)
+
+
+def test_analytical_wrist_and_ext_cam2base_cv() -> None:
+    """Analytical wrist_cam and quat_w_ros external cam2base_cv are proper SE(3) frames."""
+    assert np.isclose(np.linalg.det(robolab_env.ROBOLAB_WRIST_CAM_ROT_CV), 1.0)
+    p_bl = np.array([0.35, -0.10, 0.45], dtype=np.float64)
+    r_bl = Rotation.from_euler("xyz", [0.2, -0.3, 0.7]).as_matrix()
+
+    wc = robolab_env.compute_robolab_wrist_cam2base_cv(p_bl, r_bl)
+    assert wc.shape == (4, 4)
+    assert np.isclose(np.linalg.det(wc[:3, :3]), 1.0)
+    assert np.allclose(wc[3], [0.0, 0.0, 0.0, 1.0])
+    expected_pos = p_bl + r_bl @ np.array([0.011, -0.031, -0.074])
+    assert np.allclose(wc[:3, 3], expected_pos, atol=1e-12)
+    expected_rot = (
+        r_bl
+        @ Rotation.from_quat([0.570, 0.576, -0.409, -0.420]).as_matrix()
+        @ np.diag([1.0, -1.0, -1.0])
+    )
+    assert np.allclose(wc[:3, :3], expected_rot, atol=1e-12)
+
+    # External camera with non-trivial wxyz quaternion and robot root offset/rotation.
+    q_cam_xyzw = Rotation.from_euler("xyz", [0.4, 0.5, -0.6]).as_quat()
+    q_cam_wxyz = np.array([q_cam_xyzw[3], q_cam_xyzw[0], q_cam_xyzw[1], q_cam_xyzw[2]])
+    q_root_xyzw = Rotation.from_euler("z", np.pi / 2.0).as_quat()
+    q_root_wxyz = np.array(
+        [q_root_xyzw[3], q_root_xyzw[0], q_root_xyzw[1], q_root_xyzw[2]]
+    )
+    cam_pos_w = np.array([0.05, 0.57, 0.66])
+    root_pos_w = np.array([0.0, 0.10, 0.02])
+    ext_c2b = robolab_env.compute_robolab_ext_cam2base_cv(
+        cam_pos_w, q_cam_wxyz, root_pos_w, q_root_wxyz
+    )
+    r_root = Rotation.from_quat(q_root_xyzw).as_matrix()
+    r_cam = Rotation.from_quat(q_cam_xyzw).as_matrix()
+    assert np.isclose(np.linalg.det(ext_c2b[:3, :3]), 1.0)
+    assert np.allclose(ext_c2b[:3, :3], r_root.T @ r_cam, atol=1e-12)
+    assert np.allclose(ext_c2b[:3, 3], r_root.T @ (cam_pos_w - root_pos_w), atol=1e-12)
+
+
+def test_gripper_width_resize_intent_and_gpu_helpers() -> None:
+    """Gripper width formula, intrinsics resize ray invariance, task intent, and GPU index."""
+    assert np.isclose(
+        robolab_env.compute_robolab_gripper_width_m(
+            np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.0])
+        ),
+        0.0831,
+    )
+    assert np.isclose(
+        robolab_env.compute_robolab_gripper_width_m(
+            np.array([0.0, 0.0, 0.0]), np.array([0.05, 0.0, 0.0])
+        ),
+        0.0331,
+    )
+    assert (
+        robolab_env.compute_robolab_gripper_width_m(
+            np.array([0.0, 0.0, 0.0]), np.array([0.10, 0.0, 0.0])
+        )
+        == 0.0
+    )
+
+    rgba = np.full((720, 1280, 4), 120, dtype=np.uint8)
+    intr_hi = (500.0, 500.0, 640.0, 360.0)
+    rgb_lo, intr_lo = robolab_env.resize_rgb_and_intrinsics(
+        rgba, intr_hi, target_hw=(360, 640)
+    )
+    assert rgb_lo.shape == (360, 640, 3)
+    assert np.allclose(intr_lo, (250.0, 250.0, 320.0, 180.0))
+    # Verify normalized ray coordinates match at corresponding pixels.
+    u_hi, v_hi = 900.0, 500.0
+    u_lo, v_lo = u_hi * 0.5, v_hi * 0.5
+    assert np.isclose(
+        (u_hi - intr_hi[2]) / intr_hi[0], (u_lo - intr_lo[2]) / intr_lo[0]
+    )
+    assert np.isclose(
+        (v_hi - intr_hi[3]) / intr_hi[1], (v_lo - intr_lo[3]) / intr_lo[1]
+    )
+
+    assert (
+        robolab_env.infer_robolab_task_intent("GrabABagelTask", "Grab a bagel")
+        == "pick_d16"
+    )
+    assert (
+        robolab_env.infer_robolab_task_intent(
+            "PickOrangeObjectTask", "Pick up the orange measuring cup"
+        )
+        == "pick_d16"
+    )
+    assert (
+        robolab_env.infer_robolab_task_intent("BananaInBowlTask", "Put banana in bowl")
+        == "pnp_general"
+    )
+    assert (
+        robolab_env.infer_robolab_task_intent("StackCubesTask", "Stack the cubes")
+        == "stacking_blocks"
+    )
+    assert (
+        robolab_env.infer_robolab_task_intent("CloseDrawerTask", "Close the drawer")
+        == "drawer_close"
+    )
+
+    with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "1"}, clear=False):
+        assert robolab_env.resolve_active_gpu_idx() == 1
+        assert robolab_env.resolve_active_gpu_idx(3) == 3
+
+
+class _FakeRoboLabSession:
+    """In-memory mock of ``RoboLabSession`` for zero-Isaac-Sim closed-loop testing."""
+
+    instances: list[_FakeRoboLabSession] = []
+
+    def __init__(
+        self,
+        task_name: str,
+        *,
+        seed: int = 42,
+        succeed_at_step: int = 6,
+    ) -> None:
+        self.task_name = task_name
+        self.seed = seed
+        self.prompt = "Grab a bagel"
+        self.max_episode_steps = 30
+        self.succeed_at_step = succeed_at_step
+        self.reset_seeds: list[int] = []
+        self.actions: list[np.ndarray] = []
+        self.width_queries: int = 0
+        self.entered = 0
+        self.exited = 0
+        self._step_in_ep = 0
+        self._p_bl = np.array([0.40, 0.0, 0.35], dtype=np.float64)
+        self._r_bl = robolab_env.ROBOLAB_EEF_OFFSET_ROT.T.copy()
+        self._grip_w = 0.082
+        _FakeRoboLabSession.instances.append(self)
+
+    def __enter__(self) -> _FakeRoboLabSession:
+        self.entered += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.exited += 1
+
+    def reset_episode(self, seed: int) -> dict[str, Any]:
+        self.reset_seeds.append(int(seed))
+        self._step_in_ep = 0
+        self._p_bl = np.array([0.40, 0.0, 0.35], dtype=np.float64)
+        self._r_bl = robolab_env.ROBOLAB_EEF_OFFSET_ROT.T.copy()
+        self._grip_w = 0.082
+        return {"step": 0}
+
+    def step_action(self, action_8d: np.ndarray) -> tuple[dict[str, Any], bool]:
+        act = np.asarray(action_8d, dtype=np.float32)
+        assert act.shape == (8,)
+        self.actions.append(act.copy())
+        self._p_bl = act[:3].astype(np.float64)
+        self._r_bl = Rotation.from_quat([act[4], act[5], act[6], act[3]]).as_matrix()
+        self._grip_w = 0.082 * (1.0 - float(np.clip(act[7], 0.0, 1.0)))
+        self._step_in_ep += 1
+        done = self._step_in_ep >= self.succeed_at_step
+        return {"step": self._step_in_ep}, done
+
+    def get_d18_tcp_pose_base(self) -> tuple[np.ndarray, np.ndarray]:
+        return robolab_env.robolab_base_link_to_d18_tcp(self._p_bl, self._r_bl)
+
+    def get_gripper_width_m(self) -> float:
+        self.width_queries += 1
+        return float(self._grip_w)
+
+    def capture_camera_views(
+        self, obs: dict[str, Any]
+    ) -> tuple[
+        tuple[np.ndarray, tuple[float, float, float, float], np.ndarray],
+        tuple[np.ndarray, tuple[float, float, float, float], np.ndarray],
+    ]:
+        del obs
+        h, w = 56, 56
+        ext_rgb = np.full((h, w, 3), 100, dtype=np.uint8)
+        wri_rgb = np.full((h, w, 3), 140, dtype=np.uint8)
+        intr = (56.0, 56.0, 28.0, 28.0)
+        ext_c2b = np.eye(4, dtype=np.float64)
+        ext_c2b[:3, 3] = np.array([0.10, 0.45, 0.55])
+        wri_c2b = robolab_env.compute_robolab_wrist_cam2base_cv(self._p_bl, self._r_bl)
+        return (ext_rgb, intr, ext_c2b), (wri_rgb, intr, wri_c2b)
+
+    def get_episode_verdict(self) -> dict[str, Any]:
+        ok = self._step_in_ep >= self.succeed_at_step
+        return {
+            "success": ok,
+            "raw_success": ok,
+            "term_step": self._step_in_ep if ok else None,
+            "subtask_score": 1.0 if ok else 0.0,
+            "subtask_completed": 1 if ok else 0,
+            "subtask_total": 1,
+            "subtask_info": "grab_a_bagel:done" if ok else "grab_a_bagel:pending",
+            "subtask_status": "success" if ok else "running",
+        }
+
+
+def test_robolab_mocked_geo_action_loop_and_session_reuse(tmp_path: Path) -> None:
+    """Mocked end-to-end GeoExpert + VLM + GeoAction v2 loop reuses one RoboLabSession."""
+    ge_ckpt = _tiny_geo_expert_ckpt(tmp_path)
+    ga_ckpt = _tiny_geo_action_v2_ckpt(tmp_path)
+
+    args = parse_args(
+        [
+            "--env",
+            "robolab",
+            "--suite",
+            "GrabABagelTask",
+            "--limit",
+            "2",
+            "--geo-source",
+            "geo_expert",
+            "--geo-expert-ckpt",
+            str(ge_ckpt),
+            "--vlm-source",
+            "vllm",
+            "--vlm-url",
+            "http://127.0.0.1:18914/v1",
+            "--action-source",
+            "geo_action",
+            "--geo-action-ckpt",
+            str(ga_ckpt),
+            "--exec-horizon",
+            "4",
+            "--ode-steps",
+            "2",
+            "--out-json",
+            str(tmp_path / "out.json"),
+        ]
+    )
+    assert args.env == "robolab"
+    assert args.suite == "GrabABagelTask"
+
+    def _fake_vlm_query(
+        _self: VlmGrounder,
+        rgb_views: np.ndarray,
+        _prompt: str,
+        **_kwargs: Any,
+    ) -> VlmQueryOutcome:
+        n_v, h, w = rgb_views.shape[:3]
+        masks = np.zeros((n_v, h, w), dtype=bool)
+        masks[0, 10:46, 10:46] = True
+        return VlmQueryOutcome(
+            active_masks=masks,
+            masked_view_indices=(0,),
+            abstained=False,
+            valid=True,
+            vlm_calls=1,
+            abstain_count=0,
+            latency_ms=12.5,
+            protocol_used="ext_only",
+        )
+
+    _FakeRoboLabSession.instances.clear()
+    cfg = ThreeModuleEvalConfig(
+        env="robolab",
+        suite="GrabABagelTask",
+        task_suite="GrabABagelTask",
+        limit=2,
+        seed=42,
+        geo_source="geo_expert",
+        geo_expert_ckpt=ge_ckpt,
+        vlm_source="vllm",
+        vlm_url="http://127.0.0.1:18914/v1",
+        vlm_model="Qwen3.5-27B",
+        vlm_trigger="initial_only",
+        uncertainty_samples=1,
+        action_source="geo_action",
+        geo_action_ckpt=ga_ckpt,
+        exec_horizon=4,
+        ode_steps=2,
+        precision="fp32",
+        device="cpu",
+    )
+    out_json = tmp_path / "robolab_report.json"
+
+    with (
+        mock.patch.object(robolab_env, "RoboLabSession", _FakeRoboLabSession),
+        mock.patch.object(VlmGrounder, "query", _fake_vlm_query),
+    ):
+        report = run_evaluation(cfg, out_json)
+
+    assert len(_FakeRoboLabSession.instances) == 1
+    sess = _FakeRoboLabSession.instances[0]
+    assert sess.entered == 1 and sess.exited == 1
+    assert sess.reset_seeds == [42, 43]
+    # 2 episodes * 6 steps each = 12 RoboLab abs-IK actions executed.
+    assert len(sess.actions) == 12
+    # Intermediate 15 Hz proprioception reads occur inside chunks (k < h_eff - 1).
+    assert sess.width_queries > 2 * 2
+
+    assert out_json.is_file()
+    loaded = json.loads(out_json.read_text(encoding="utf-8"))
+    assert loaded["policy_metadata"]["env"] == "robolab"
+    assert loaded["policy_metadata"]["robot_uid"] == robolab_env.ROBOLAB_ROBOT_UID
+    assert loaded["summary"]["trials"] == 2
+    assert loaded["summary"]["strict_success"] == 2
+    assert loaded["summary"]["strict_success_rate"] == 1.0
+    for ep in report["episodes"]:
+        assert ep["metrics"]["strict_success"] is True
+        assert ep["metrics"]["failure_bucket"] == "success"
+        assert ep["diagnostics"]["subtask_score"] == 1.0
+        assert ep["diagnostics"]["subtask_completed"] == 1
+        assert ep["diagnostics"]["subtask_total"] == 1
+        assert ep["diagnostics"]["subtask_info"] == "grab_a_bagel:done"
+        assert ep["diagnostics"]["task_intent"] == "pick_d16"
+
+
+def test_robolab_rejects_oracle_sources(tmp_path: Path) -> None:
+    """RoboLab RGB-only runner rejects oracle geometry and oracle mask configs."""
+    ge_ckpt = _tiny_geo_expert_ckpt(tmp_path)
+    ga_ckpt = _tiny_geo_action_v2_ckpt(tmp_path)
+    sess = _FakeRoboLabSession("GrabABagelTask")
+
+    cfg_oracle_geo = ThreeModuleEvalConfig(
+        env="robolab",
+        suite="GrabABagelTask",
+        task_suite="GrabABagelTask",
+        geo_source="oracle",
+        vlm_source="vllm",
+        vlm_url="http://127.0.0.1:18914/v1",
+        action_source="geo_action",
+        geo_action_ckpt=ga_ckpt,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle_geo = ThreeModuleBundle(
+        cfg=cfg_oracle_geo,
+        vlm=VlmGrounder(source="vllm", vlm_url="http://127.0.0.1:18914/v1"),
+        geo_expert=None,
+        geo_action=GeoActionRunner(ga_ckpt, device="cpu", precision="fp32"),
+        grid=GeoExpertRunner(ge_ckpt, device="cpu", precision="fp32").grid,
+        codebook=get_normal_codebook(torch.device("cpu")).numpy().astype(np.float64),
+    )
+    with pytest.raises(ValueError, match="geo_expert"):
+        run_robolab_episode(0, sess, bundle_geo)
+
+    cfg_oracle_vlm = ThreeModuleEvalConfig(
+        env="robolab",
+        suite="GrabABagelTask",
+        task_suite="GrabABagelTask",
+        geo_source="geo_expert",
+        geo_expert_ckpt=ge_ckpt,
+        vlm_source="oracle_mask",
+        action_source="geo_action",
+        geo_action_ckpt=ga_ckpt,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle_vlm = ThreeModuleBundle(
+        cfg=cfg_oracle_vlm,
+        vlm=VlmGrounder(source="oracle_mask"),
+        geo_expert=GeoExpertRunner(ge_ckpt, device="cpu", precision="fp32"),
+        geo_action=GeoActionRunner(ga_ckpt, device="cpu", precision="fp32"),
+        grid=GeoExpertRunner(ge_ckpt, device="cpu", precision="fp32").grid,
+        codebook=get_normal_codebook(torch.device("cpu")).numpy().astype(np.float64),
+    )
+    with pytest.raises(ValueError, match="vllm"):
+        run_robolab_episode(0, sess, bundle_vlm)

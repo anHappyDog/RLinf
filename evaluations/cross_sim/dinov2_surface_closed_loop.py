@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import mujoco
 import numpy as np
 from scipy.ndimage import binary_dilation, median_filter
 from scipy.spatial.transform import Rotation
@@ -477,6 +476,8 @@ def _capture_libero_rgb_frame(
     height: int = 360,
 ) -> CalibratedRgbFrame:
     """Capture calibrated LIBERO RGB + visible geom masks (NO depth)."""
+    import mujoco
+
     sim = env.env.sim
     cam_info = libero_env._get_libero_camera_info(
         env, width, height, rotate_wrist_180=rotate_wrist_180

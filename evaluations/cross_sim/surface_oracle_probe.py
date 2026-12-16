@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import mujoco
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation, Slerp
@@ -932,6 +931,8 @@ def capture_libero_views(
         "agentview": "base_0_rgb",
         "robot0_eye_in_hand": "left_wrist_0_rgb",
     }
+    import mujoco
+
     tgt_list = list(target_gids)
     rob_list = list(robot_gids)
     views: list[CameraObservation] = []

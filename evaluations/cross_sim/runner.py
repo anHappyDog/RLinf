@@ -19,6 +19,7 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from evaluations.cross_sim.contract import (
+    EE_LOCAL_REPRESENTATION,
     StateMode,
     decode_d18_ee_local_for_panda,
     make_policy_obs,
@@ -65,7 +66,6 @@ from evaluations.vla_sim.policy import (
     load_vla_sim_policy,
     prepare_qtarget_obs_dict,
 )
-from evaluations.vla_sim.rollout import EE_LOCAL_REPRESENTATION
 
 
 def _assert_policy_contract(policy: Any) -> None:

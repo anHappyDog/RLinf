@@ -1,0 +1,526 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""RoboDojo (Isaac Sim 5.1 / single-arm Franka + Robotiq 2F-85 fork) cross-sim adapter."""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+# EEF_OFFSET_ROT matches RoboLab droid.py wxyz=(0.5,-0.5,0.5,-0.5) -> xyzw=(-0.5,0.5,-0.5,0.5).
+ROBODOJO_EEF_OFFSET_QUAT_XYZW = (-0.5, 0.5, -0.5, 0.5)
+ROBODOJO_EEF_OFFSET_ROT = Rotation.from_quat(ROBODOJO_EEF_OFFSET_QUAT_XYZW).as_matrix()
+ROBODOJO_TCP_OFFSET_BASE_LINK = np.array([0.131, 0.0, 0.0], dtype=np.float64)
+
+ROBODOJO_WRIST_CAM_POS_BASE_LINK = np.array([0.011, -0.031, -0.074], dtype=np.float64)
+_RAW_WRI_Q = np.array([-0.420, 0.570, 0.576, -0.409], dtype=np.float64)
+ROBODOJO_WRIST_CAM_QUAT_GL_WXYZ = _RAW_WRI_Q / np.linalg.norm(_RAW_WRI_Q)
+_GL_TO_CV = np.diag([1.0, -1.0, -1.0])
+
+ROBODOJO_MAX_OPEN_WIDTH_M = 0.0831
+ROBODOJO_FINGER_JOINT_MAX_RAD = math.pi / 4.0
+ROBODOJO_EXT_CAM_NAME = "cam_head"
+ROBODOJO_WRIST_CAM_NAME = "cam_wrist"
+ROBODOJO_TARGET_HW = (360, 640)
+ROBODOJO_ROBOT_UID = "robodojo_fr3_robotiq_2f85"
+
+_PICKUP_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_ROBODOJO_ROOT = _PICKUP_ROOT / "third_party" / "robodojo_fr3"
+DEFAULT_ROBODOJO_ASSETS_ROOT = Path("/mnt/public/models/robodojo")
+DEFAULT_ROBODOJO_CACHE_DIR = _PICKUP_ROOT / "cache_robodojo"
+
+
+def _q2r(q_wxyz: np.ndarray) -> np.ndarray:
+    q = np.asarray(q_wxyz, dtype=np.float64).reshape(4)
+    return Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
+
+
+def _np64(val: Any) -> np.ndarray:
+    if hasattr(val, "detach"):
+        val = val.detach().cpu().numpy()
+    return np.asarray(val, dtype=np.float64)
+
+
+def robodojo_cam_gl_to_base_cv(
+    cam_pos_w: np.ndarray,
+    cam_quat_wxyz_gl: np.ndarray,
+    base_pos_w: np.ndarray,
+    base_quat_wxyz: np.ndarray,
+) -> np.ndarray:
+    """Convert OpenGL camera world pose + robot base world pose to 4x4 OpenCV ``cam2base_cv``."""
+    r_b = _q2r(base_quat_wxyz)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = r_b.T @ _q2r(cam_quat_wxyz_gl) @ _GL_TO_CV
+    mat[:3, 3] = r_b.T @ (_np64(cam_pos_w).reshape(3) - _np64(base_pos_w).reshape(3))
+    return mat
+
+
+def compute_robodojo_wrist_cam2base_cv(
+    p_bl_base: np.ndarray, r_bl_base: np.ndarray
+) -> np.ndarray:
+    """Compute live analytical OpenCV ``cam2base_cv`` (4x4) for ``cam_wrist`` from ``base_link``."""
+    r_bl = _np64(r_bl_base).reshape(3, 3)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = r_bl @ _q2r(ROBODOJO_WRIST_CAM_QUAT_GL_WXYZ) @ _GL_TO_CV
+    mat[:3, 3] = _np64(p_bl_base).reshape(3) + r_bl @ ROBODOJO_WRIST_CAM_POS_BASE_LINK
+    return mat
+
+
+def robodojo_base_link_to_d18_tcp(
+    p_bl_base: np.ndarray, r_bl_base: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert Robotiq ``base_link`` pose in robot-base frame to D18 TCP ``(pos, rot)``."""
+    r_bl = _np64(r_bl_base).reshape(3, 3)
+    p_tcp = _np64(p_bl_base).reshape(3) + r_bl @ ROBODOJO_TCP_OFFSET_BASE_LINK
+    return p_tcp, r_bl @ ROBODOJO_EEF_OFFSET_ROT
+
+
+def d18_tcp_to_robodojo_base_link(
+    p_tcp_base: np.ndarray, r_d18_base: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert target D18 TCP ``(pos, rot)`` in robot-base frame to Robotiq ``base_link`` pose."""
+    r_bl = _np64(r_d18_base).reshape(3, 3) @ ROBODOJO_EEF_OFFSET_ROT.T
+    return _np64(p_tcp_base).reshape(3) - r_bl @ ROBODOJO_TCP_OFFSET_BASE_LINK, r_bl
+
+
+def compute_robodojo_gripper_width_m(
+    left_finger_pos: np.ndarray, right_finger_pos: np.ndarray
+) -> float:
+    """Compute Robotiq 2F-85 jaw opening width in meters from inner-finger body positions."""
+    dist = float(
+        np.linalg.norm(
+            _np64(left_finger_pos).reshape(3) - _np64(right_finger_pos).reshape(3)
+        )
+    )
+    return float(max(0.0, ROBODOJO_MAX_OPEN_WIDTH_M - dist))
+
+
+def grip_closedness_to_finger_joint_rad(grip_closedness: float) -> float:
+    """Map scalar closedness in ``[0=open, 1=closed]`` to Robotiq ``finger_joint`` radians."""
+    return (
+        float(np.clip(float(grip_closedness), 0.0, 1.0)) * ROBODOJO_FINGER_JOINT_MAX_RAD
+    )
+
+
+def resolve_active_gpu_idx(active_gpu: int | None = None) -> int:
+    """Resolve physical GPU index for Omniverse ``--/renderer/activeGpu``."""
+    if active_gpu is not None:
+        return int(active_gpu)
+    first = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip().split(",")[0].strip()
+    return int(first) if first.isdigit() else 0
+
+
+def infer_robodojo_task_intent(task_name: str) -> str:
+    """Infer coarse ``GeoAction`` task intent from a RoboDojo task identifier."""
+    low = str(task_name).strip().lower()
+    if "stack" in low or "tower" in low:
+        return "stacking_blocks"
+    if "push" in low or "press" in low:
+        return "push_to_target"
+    if "drawer" in low:
+        return "drawer_open_close"
+    if any(
+        tok in low
+        for tok in ("put_", "pack_", "classify_", "sort_", "insert_", "plug_", "hang_")
+    ):
+        return "pnp_general"
+    return "pick_d16"
+
+
+class RoboDojoFR3Session:
+    """Single Isaac Sim 5.1 / forked RoboDojo FR3+Robotiq session reused across episodes."""
+
+    def __init__(
+        self,
+        task_name: str,
+        *,
+        seed: int = 0,
+        active_gpu: int | None = None,
+        robodojo_root: Path | None = None,
+        assets_root: Path | None = None,
+        decimation: int = 16,
+        dls_lambda: float = 0.05,
+        enable_depth: bool = True,
+        target_hw: tuple[int, int] = ROBODOJO_TARGET_HW,
+        max_reset_retries: int = 3,
+        save_dir: Path | None = None,
+    ) -> None:
+        self.task_name = str(task_name)
+        self.seed = int(seed)
+        self.active_gpu = resolve_active_gpu_idx(active_gpu)
+        self.robodojo_root = Path(robodojo_root or DEFAULT_ROBODOJO_ROOT).resolve()
+        self.assets_root = Path(assets_root or DEFAULT_ROBODOJO_ASSETS_ROOT).resolve()
+        self.decimation = int(decimation)
+        self.dls_lambda = float(dls_lambda)
+        self.enable_depth = bool(enable_depth)
+        self.target_hw = (int(target_hw[0]), int(target_hw[1]))
+        self.max_reset_retries = max(1, int(max_reset_retries))
+        self.save_dir = Path(save_dir or (DEFAULT_ROBODOJO_CACHE_DIR / "out")).resolve()
+        self._app_launcher = self._sim_app = self.env = self._robot_art = (
+            self._ik_controller
+        ) = None
+        self.prompt, self.max_episode_steps, self._closed, self._ik_device = (
+            self.task_name,
+            200,
+            False,
+            "cpu",
+        )
+        self._base_link_idx = self._left_finger_idx = self._right_finger_idx = (
+            self._jacobi_body_idx
+        ) = -1
+        self._arm_joint_ids: list[int] = []
+        self._gripper_joint_ids: list[int] = []
+        self._jacobi_joint_ids: list[int] = []
+
+    def __enter__(self) -> RoboDojoFR3Session:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def start(self) -> None:
+        """Initialize Isaac Sim 5.1 AppLauncher and forked RoboDojo CollectEnv once."""
+        if self.env is not None:
+            return
+        import cv2  # noqa: F401 - must precede AppLauncher kit/Qt initialization
+
+        os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
+        os.environ["ROBODOJO_ROOT"] = str(self.robodojo_root)
+        os.environ["ROBODOJO_ASSETS_ROOT"] = str(self.assets_root)
+        if str(self.robodojo_root) not in sys.path:
+            sys.path.insert(0, str(self.robodojo_root))
+
+        from isaaclab.app import AppLauncher
+
+        kit_args = (
+            f"--/renderer/activeGpu={self.active_gpu} --/renderer/multiGpu/enabled=false "
+            "--/rtx/verifyDriverVersion/enabled=false --/ngx/enabled=false "
+            "--/rtx/post/aa/op=0 --/rtx-transient/dlssg/enabled=false "
+            "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
+        )
+        self._app_launcher = AppLauncher(
+            headless=True, enable_cameras=True, device="cuda:0", kit_args=kit_args
+        )
+        self._sim_app = self._app_launcher.app
+
+        from env.global_configs import BENCHMARK, ENV_CONFIG_PATH, ROOT_DIR
+        from omegaconf import OmegaConf
+        from src.collect_client.collect_env import create_collect_env
+        from utils.load_file import load_yaml
+        from utils.pipeline_utils import process_config, process_randomization
+
+        task_reg = __import__(
+            f"task.{BENCHMARK}.task_registry", fromlist=["task_config_path"]
+        )
+        cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, "single_franka_robotiq.yml"))
+        cfg.update(
+            task_name=self.task_name,
+            num_envs=1,
+            device_id=self.active_gpu,
+            seed=self.seed,
+            save_dir=str(self.save_dir),
+        )
+        cfg.setdefault("observation", {}).setdefault("vision", {}).update(
+            depth=self.enable_depth, intrinsic_matrix=True, extrinsic_matrix=True
+        )
+        c_sub = cfg["config"]
+        env_cfg = OmegaConf.create(
+            {
+                k: load_yaml(os.path.join(ENV_CONFIG_PATH, k, c_sub[k] + ".yml"))
+                for k in ("sim", "scene", "camera", "robot")
+            }
+            | {
+                "task_env": load_yaml(
+                    task_reg.task_config_path(
+                        os.path.join(ROOT_DIR, "task", BENCHMARK, "config"),
+                        self.task_name,
+                    )
+                ),
+                "collect_cfg": cfg,
+                "eval_cfg": cfg,
+                "preserve_robot": True,
+                "preserve_camera": True,
+            }
+        )
+        OmegaConf.update(env_cfg, "sim.scene.num_envs", 1, force_add=True)
+        OmegaConf.update(env_cfg, "collect_cfg.num_envs", 1, force_add=True)
+        env_cfg = process_randomization(env_cfg)
+        env_cfg, _ = process_config(
+            env_cfg, task_name=self.task_name, preserve_robot=True
+        )
+        OmegaConf.update(
+            env_cfg,
+            "camera.default_frequency",
+            cfg["observation"].get("collect_freq", 0),
+            force_add=True,
+        )
+        env_cfg.sim.seed = [0]
+        self.env = create_collect_env(env_cfg, self._sim_app)
+        self.max_episode_steps = int(getattr(self.env, "step_lim", 200))
+
+    def _bind_robot_and_ik(self) -> None:
+        from isaaclab.controllers import (
+            DifferentialIKController,
+            DifferentialIKControllerCfg,
+        )
+
+        rm = self.env.robot_manager
+        robot_meta, art = rm.robot_list[0], rm.robot_key[0]
+        self._robot_art = art
+        names = list(art.body_names)
+        self._base_link_idx = names.index("base_link")
+        self._left_finger_idx = names.index("left_inner_finger")
+        self._right_finger_idx = names.index("right_inner_finger")
+        self._arm_joint_ids = list(robot_meta.arm_joint_indices)
+        self._gripper_joint_ids = list(robot_meta.gripper_joint_indices)
+        self._jacobi_body_idx = (
+            self._base_link_idx - 1 if art.is_fixed_base else self._base_link_idx
+        )
+        self._jacobi_joint_ids = (
+            list(self._arm_joint_ids)
+            if art.is_fixed_base
+            else [i + 6 for i in self._arm_joint_ids]
+        )
+        self._ik_device = str(art.data.joint_pos.device)
+        ik_cfg = DifferentialIKControllerCfg(
+            command_type="pose",
+            use_relative_mode=False,
+            ik_method="dls",
+            ik_params={"lambda_val": self.dls_lambda},
+        )
+        self._ik_controller = DifferentialIKController(
+            cfg=ik_cfg, num_envs=1, device=self._ik_device
+        )
+
+    def reset_episode(self, seed: int) -> dict[str, Any]:
+        """Reset to saved Eval_Layout ``seed`` with bounded ``UnStableError`` settle retry."""
+        from utils.cluttered_generator import UnStableError
+
+        last_err: Exception | None = None
+        for _ in range(self.max_reset_retries):
+            try:
+                self.env.reset(seed=int(seed))
+                last_err = None
+                break
+            except UnStableError as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+        self._bind_robot_and_ik()
+        self._ik_controller.reset()
+        inst = getattr(self.env.obs_manager, "instruction", None)
+        if inst:
+            self.prompt = str(inst[0])
+        else:
+            self.prompt = str(
+                self.env.obs_manager.desc_manager.get_one_description()[0]
+            )
+        return {"prompt": self.prompt, "seed": int(seed)}
+
+    def _root_pose_w(self) -> tuple[np.ndarray, np.ndarray]:
+        return _np64(self._robot_art.data.root_pos_w[0]).reshape(3), _np64(
+            self._robot_art.data.root_quat_w[0]
+        ).reshape(4)
+
+    def get_base_link_pose_base(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return live Robotiq ``base_link`` ``(pos, rot)`` in robot-base frame."""
+        rp_w, rq_w = self._root_pose_w()
+        r_root = _q2r(rq_w)
+        p_w = _np64(self._robot_art.data.body_pos_w[0, self._base_link_idx]).reshape(3)
+        q_w = _np64(self._robot_art.data.body_quat_w[0, self._base_link_idx]).reshape(4)
+        return r_root.T @ (p_w - rp_w), r_root.T @ _q2r(q_w)
+
+    def get_d18_ee_pose_base(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return live D18-convention TCP ``(pos, rot)`` in robot-base frame."""
+        return robodojo_base_link_to_d18_tcp(*self.get_base_link_pose_base())
+
+    def get_gripper_width_m(self) -> float:
+        """Return current Robotiq 2F-85 jaw opening width in meters."""
+        bp = self._robot_art.data.body_pos_w[0]
+        return compute_robodojo_gripper_width_m(
+            _np64(bp[self._left_finger_idx]), _np64(bp[self._right_finger_idx])
+        )
+
+    def capture_views(
+        self, need_depth: bool = False
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Render and return calibrated ``(ext_frame, wrist_frame)`` dicts."""
+        vision = self.env.get_obs(env_idx=0)["vision"]
+        rp_w, rq_w = self._root_pose_w()
+        p_bl, r_bl = self.get_base_link_pose_base()
+        cam_mgr = self.env.camera_manager
+        names = list(cam_mgr.camera_names[0])
+
+        def _frame(name: str, c2b: np.ndarray) -> dict[str, Any]:
+            e = vision[name]
+            k = np.asarray(e["intrinsic_matrix"], dtype=np.float64)
+            rgb = np.ascontiguousarray(e["color"][:, :, :3], dtype=np.uint8)
+            depth = (
+                np.ascontiguousarray(e["depth"], dtype=np.float32)
+                if (need_depth and e.get("depth") is not None)
+                else None
+            )
+            fx, fy, cx, cy = (
+                float(k[0, 0]),
+                float(k[1, 1]),
+                float(k[0, 2]),
+                float(k[1, 2]),
+            )
+            th, tw = self.target_hw
+            sh, sw = int(rgb.shape[0]), int(rgb.shape[1])
+            if (sh, sw) != (th, tw):
+                import cv2
+
+                sx, sy = float(tw) / float(sw), float(th) / float(sh)
+                rgb = np.ascontiguousarray(
+                    cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_AREA),
+                    dtype=np.uint8,
+                )
+                if depth is not None:
+                    depth = np.ascontiguousarray(
+                        cv2.resize(depth, (tw, th), interpolation=cv2.INTER_NEAREST),
+                        dtype=np.float32,
+                    )
+                fx, fy, cx, cy = fx * sx, fy * sy, cx * sx, cy * sy
+            return {
+                "rgb": rgb,
+                "depth_m": depth,
+                "intrinsics": (fx, fy, cx, cy),
+                "cam2base_cv": c2b,
+            }
+
+        ext_pos_w, ext_quat_w = cam_mgr.cameras_xform[0][
+            names.index(ROBODOJO_EXT_CAM_NAME)
+        ].get_world_pose()
+        ext_c2b = robodojo_cam_gl_to_base_cv(
+            _np64(ext_pos_w), _np64(ext_quat_w), rp_w, rq_w
+        )
+        return _frame(ROBODOJO_EXT_CAM_NAME, ext_c2b), _frame(
+            ROBODOJO_WRIST_CAM_NAME, compute_robodojo_wrist_cam2base_cv(p_bl, r_bl)
+        )
+
+    def step_d18_tcp(
+        self,
+        p_tcp_base: np.ndarray,
+        r_d18_base: np.ndarray,
+        grip_closedness: float,
+        *,
+        decimation: int | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Track target D18 TCP pose + gripper closedness via IsaacLab DifferentialIK."""
+        import torch
+        from isaaclab.utils.math import (
+            matrix_from_quat,
+            quat_inv,
+            subtract_frame_transforms,
+        )
+
+        p_bl, r_bl = d18_tcp_to_robodojo_base_link(p_tcp_base, r_d18_base)
+        q = Rotation.from_matrix(r_bl).as_quat()
+        cmd = torch.tensor(
+            [[p_bl[0], p_bl[1], p_bl[2], q[3], q[0], q[1], q[2]]],
+            dtype=torch.float32,
+            device=self._ik_device,
+        )
+        self._ik_controller.set_command(cmd)
+        grip_t = torch.tensor(
+            [[grip_closedness_to_finger_joint_rad(grip_closedness)]],
+            dtype=torch.float32,
+            device=self._ik_device,
+        )
+        art = self._robot_art
+        limits = art.data.soft_joint_pos_limits[:, self._arm_joint_ids, :]
+
+        for _ in range(int(decimation) if decimation is not None else self.decimation):
+            rp, rq = art.data.root_pos_w, art.data.root_quat_w
+            ee_p, ee_q = subtract_frame_transforms(
+                rp,
+                rq,
+                art.data.body_pos_w[:, self._base_link_idx],
+                art.data.body_quat_w[:, self._base_link_idx],
+            )
+            jac_w = art.root_physx_view.get_jacobians()[
+                :, self._jacobi_body_idx, :, self._jacobi_joint_ids
+            ]
+            rot_w2b = matrix_from_quat(quat_inv(rq))
+            jac_b = jac_w.clone()
+            jac_b[:, :3, :] = torch.bmm(rot_w2b, jac_w[:, :3, :])
+            jac_b[:, 3:, :] = torch.bmm(rot_w2b, jac_w[:, 3:, :])
+            q_des = self._ik_controller.compute(
+                ee_p, ee_q, jac_b, art.data.joint_pos[:, self._arm_joint_ids]
+            )
+            art.set_joint_position_target(
+                torch.clamp(q_des, min=limits[..., 0], max=limits[..., 1]),
+                joint_ids=self._arm_joint_ids,
+            )
+            art.set_joint_position_target(grip_t, joint_ids=self._gripper_joint_ids)
+            self.env.sim_step(render=False)
+
+        self.env.take_action_cnt[0] += 1
+        self.env.reward_manager.step([0])
+        return self.check_success()
+
+    def check_success(self) -> tuple[bool, dict[str, Any]]:
+        """Return ``(strict_success, info_dict)`` with official and object-goal status."""
+        strict = bool(self.env.is_success(env_idx=0))
+        prog = self.env.reward_manager.evaluate_object_goal_progress(env_idx=0)
+        return strict, {
+            "strict_success": strict,
+            "object_goal_satisfied": bool(strict or prog["object_goal_satisfied"]),
+            "requires_homing": bool(prog["requires_homing"]),
+            "pending_checks": list(prog["pending_checks"]),
+            "process_score": float(prog["process_score"]),
+            "steps": int(self.env.take_action_cnt[0]),
+        }
+
+    def close(self) -> None:
+        """Detach Replicator annotators and cleanly close RoboDojo env and Isaac Sim app."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            cap = getattr(self.env, "capture_manager", None)
+            if cap is not None:
+                for cam in getattr(cap, "tiled_cameras", []):
+                    for ann in getattr(cam, "_annotators", {}).values():
+                        ann.detach([cam._render_product_path])
+                    if hasattr(cam, "_annotators"):
+                        cam._annotators.clear()
+            if self.env is not None:
+                self.env.close()
+        finally:
+            self.env = None
+            if self._sim_app is not None:
+                try:
+                    import omni.replicator.core as rep
+                    from omni.syntheticdata import SyntheticData
+
+                    SyntheticData.Get().reset(usd=False)
+                    rep.orchestrator.set_capture_on_play(False)
+                    rep.orchestrator.stop()
+                    rep.orchestrator.wait_until_complete()
+                except Exception:
+                    pass
+                try:
+                    self._sim_app.close()
+                finally:
+                    self._sim_app = None

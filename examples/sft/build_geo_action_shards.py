@@ -36,7 +36,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pyarrow.parquet as pq
 import torch
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -918,6 +917,8 @@ def convert_episode(
         }
 
     try:
+        import pyarrow.parquet as pq
+
         table = pq.read_table(pq_path)
     except Exception as exc:  # noqa: BLE001
         return _skip(f"parquet_read_error: {exc}")

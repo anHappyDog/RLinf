@@ -12,7 +12,6 @@ import sys
 from pathlib import Path
 from typing import Any, Literal
 
-import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
@@ -385,6 +384,8 @@ def _check_libero_gripper_contact(
     target_geom_ids: set[int],
 ) -> bool:
     """Verify real MuJoCo bilateral finger resultant force (> 0.05 N on both fingers)."""
+    import mujoco
+
     sim = env.env.sim
     m_raw = sim.model._model
     d_raw = sim.data._data

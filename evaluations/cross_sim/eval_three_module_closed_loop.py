@@ -16,7 +16,7 @@
 """Unified closed-loop evaluator for the 3-Module Decoupled 3D Architecture.
 
 Supports composable ablations across:
-  - Environments: ``libero``, ``maniskill3``, ``mujoco_dp`` (all 6 primitives)
+  - Environments: ``libero``, ``maniskill3``, ``mujoco_dp`` (all 6 primitives), ``robolab`` (Isaac Sim 5.0), ``robodojo`` (Isaac Sim 5.1)
   - Geometry source: ``oracle`` | ``geo_expert`` (Stage B EE-local 3D Geometry Expert)
   - VLM grounder: ``oracle_mask`` | ``vllm`` (``ext_only`` / ``wrist_abstain_ext`` / ``dual_view``)
     with ``initial_only`` | ``periodic`` | ``event_uncertainty`` triggering
@@ -28,12 +28,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import re
 import sys
 import time
+import types
 import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
@@ -48,11 +50,34 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+
+def _prepare_standalone_rlinf_imports() -> None:
+    """Allow pure-PyTorch ``geo_expert``/``geo_action`` imports in simulator venvs without Ray."""
+    if importlib.util.find_spec("ray") is not None:
+        return
+    for pkg in (
+        "rlinf",
+        "rlinf.models",
+        "rlinf.models.embodiment",
+        "rlinf.data",
+        "rlinf.data.datasets",
+        "rlinf.data.datasets.openpi_official",
+    ):
+        if pkg not in sys.modules:
+            mod = types.ModuleType(pkg)
+            mod.__path__ = [str(_REPO_ROOT / Path(*pkg.split(".")))]  # type: ignore[attr-defined]
+            sys.modules[pkg] = mod
+
+
+_prepare_standalone_rlinf_imports()
+
 from evaluations.cross_sim import (  # noqa: E402
     contract,
     libero_env,
     libero_robotiq_gripper,
     maniskill_env,
+    robodojo_env,
+    robolab_env,
     stress_test,
 )
 from evaluations.cross_sim import (  # noqa: E402
@@ -105,7 +130,7 @@ from rlinf.models.embodiment.geo_expert import (  # noqa: E402
     lift_visible_masks_to_surface,
 )
 
-EnvName = Literal["libero", "maniskill3", "mujoco_dp"]
+EnvName = Literal["libero", "maniskill3", "mujoco_dp", "robolab", "robodojo"]
 GeoSource = Literal["oracle", "geo_expert"]
 VlmSource = Literal["oracle_mask", "vllm"]
 VlmProtocol = Literal["ext_only", "wrist_abstain_ext", "dual_view"]
@@ -632,6 +657,17 @@ class GeoExpertRunner:
             cfg.dinov2_model_path = str(dinov2_model_path)
         self.config = cfg
         self.grid = cfg.grid
+
+        # Guard against CUDA-mismatched torchaudio in simulator venvs when transformers imports Dinov2Model.
+        if importlib.util.find_spec("torchaudio") is not None:
+            try:
+                import torchaudio  # noqa: F401
+            except RuntimeError:
+                import transformers.utils
+                import transformers.utils.import_utils as _tiu
+
+                transformers.utils.is_torchaudio_available = lambda: False
+                _tiu.is_torchaudio_available = lambda: False
 
         # Construct offline from saved dinov2_config when available; all weights come from model.pt.
         self.model = GeoExpert(cfg, load_pretrained=False)
@@ -3710,6 +3746,493 @@ def run_mujoco_dp_episode(
 
 
 # ---------------------------------------------------------------------------
+# Environment 4: RoboLab (Isaac Sim 5.0 / Isaac Lab 2.2 / DROID FR3 + 2F-85)
+# ---------------------------------------------------------------------------
+
+
+def run_robolab_episode(
+    episode_idx: int,
+    session: Any,
+    bundle: ThreeModuleBundle,
+) -> dict[str, Any]:
+    """Run one zero-shot RoboLab episode reusing an active ``RoboLabSession``."""
+    cfg = bundle.cfg
+    if cfg.geo_source != "geo_expert":
+        raise ValueError(
+            "RoboLab RGB-only cameras require --geo-source geo_expert "
+            f"(got {cfg.geo_source!r})"
+        )
+    if cfg.vlm_source != "vllm":
+        raise ValueError(
+            "RoboLab zero-oracle evaluation requires --vlm-source vllm "
+            f"(got {cfg.vlm_source!r})"
+        )
+
+    ep_seed = int(cfg.seed) + int(episode_idx)
+    case_id = f"robolab_{cfg.task_suite}_{episode_idx:03d}_s{ep_seed}"
+    prompt = str(session.prompt)
+    task_intent = robolab_env.infer_robolab_task_intent(cfg.task_suite, prompt)
+    max_steps = (
+        int(cfg.max_steps) if cfg.max_steps > 0 else int(session.max_episode_steps)
+    )
+    max_open_w = robolab_env.ROBOLAB_MAX_OPEN_WIDTH_M
+
+    trigger = VlmTriggerController(
+        mode=cfg.vlm_trigger,
+        refresh_every=cfg.vlm_refresh_every,
+        var_thresh=cfg.vlm_var_thresh,
+        subgoal_thresh_m=cfg.vlm_subgoal_thresh_m,
+    )
+    latencies: dict[str, list[float]] = {"geo_ms": [], "vlm_ms": [], "action_ms": []}
+    t_ep0 = time.perf_counter()
+    err_msg: str | None = None
+    diag: dict[str, Any] = {"task_intent": task_intent}
+    verdict: dict[str, Any] = {}
+    step = 0
+
+    try:
+        obs = session.reset_episode(ep_seed)
+        diag["init_gripper_width_m"] = round(float(session.get_gripper_width_m()), 5)
+
+        def _capture_robolab_views(
+            need_depth: bool = False,
+        ) -> tuple[MultiModalFrame, MultiModalFrame]:
+            del need_depth
+            (e_rgb, e_intr, e_c2b), (w_rgb, w_intr, w_c2b) = (
+                session.capture_camera_views(obs)
+            )
+            e_zero = np.zeros(e_rgb.shape[:2], dtype=bool)
+            w_zero = np.zeros(w_rgb.shape[:2], dtype=bool)
+            ext_f = MultiModalFrame(
+                rgb=e_rgb,
+                depth_m=None,
+                target_mask=e_zero,
+                dest_mask=e_zero,
+                robot_mask=e_zero,
+                intrinsics=e_intr,
+                cam2base_cv=e_c2b,
+            )
+            wri_f = MultiModalFrame(
+                rgb=w_rgb,
+                depth_m=None,
+                target_mask=w_zero,
+                dest_mask=w_zero,
+                robot_mask=w_zero,
+                intrinsics=w_intr,
+                cam2base_cv=w_c2b,
+            )
+            return ext_f, wri_f
+
+        def _get_panda_ee_base() -> tuple[np.ndarray, np.ndarray]:
+            p_b, r_d18_b = session.get_d18_tcp_pose_base()
+            return p_b, contract.d18_rot_to_panda_rot(r_d18_b)
+
+        def _step_to_robolab(
+            goal_p_b: np.ndarray,
+            goal_r_panda_b: np.ndarray,
+            grip_closed: float,
+            max_n: int,
+            pos_tol: float,
+        ) -> bool:
+            nonlocal obs, step
+            goal_r_d18 = contract.panda_rot_to_d18_rot(goal_r_panda_b)
+            for _ in range(max_n):
+                if step >= max_steps:
+                    return True
+                cur_p, cur_r_d18 = session.get_d18_tcp_pose_base()
+                nxt_p, nxt_r_d18 = sop._interp_pose_step(
+                    cur_p, cur_r_d18, goal_p_b, goal_r_d18
+                )
+                act = robolab_env.d18_tcp_to_robolab_abs_ik_action(
+                    nxt_p, nxt_r_d18, grip_closed
+                )
+                obs, done = session.step_action(act)
+                step += 1
+                if done:
+                    return True
+                if pos_tol > 0.0:
+                    p_now, _ = session.get_d18_tcp_pose_base()
+                    if float(np.linalg.norm(p_now - goal_p_b)) < pos_tol:
+                        return False
+            return False
+
+        if cfg.action_source == "contact_planner":
+            geom = sop.GripperGeometry(max_open_width_m=max_open_w - 0.001)
+            outcome, p_diag = _acquire_and_plan_contact(
+                bundle=bundle,
+                trigger=trigger,
+                prompt=prompt,
+                case_id=case_id,
+                capture_ext_fn=lambda need_depth=False: _capture_robolab_views(
+                    need_depth
+                )[0],
+                capture_wrist_fn=lambda need_depth=False: _capture_robolab_views(
+                    need_depth
+                )[1],
+                move_ee_base_fn=_step_to_robolab,
+                get_ee_pose_base_fn=_get_panda_ee_base,
+                geom=geom,
+                latencies=latencies,
+            )
+            diag.update(
+                {
+                    **p_diag,
+                    "abstain": outcome.best is None,
+                    "abstain_reason": outcome.abstain_reason,
+                    "n_target_surfels": outcome.n_target_surfels,
+                    "n_feasible": outcome.n_feasible,
+                }
+            )
+            if outcome.best is not None:
+                cand = outcome.best
+                diag["selected_kind"] = cand.kind
+                open_closed = float(
+                    np.clip(1.0 - cand.open_width_m / max_open_w, 0.0, 0.75)
+                )
+                pre_b = cand.tcp_pos_base - 0.095 * cand.tcp_rot_base[:, 2]
+                cur_p_b, _ = session.get_d18_tcp_pose_base()
+                mid_b = np.array(
+                    [
+                        pre_b[0],
+                        pre_b[1],
+                        max(float(pre_b[2]), float(cur_p_b[2]) - 0.02),
+                    ],
+                    dtype=np.float64,
+                )
+                if not _step_to_robolab(
+                    mid_b, cand.tcp_rot_base, open_closed, 45, 0.018
+                ):
+                    if not _step_to_robolab(
+                        pre_b, cand.tcp_rot_base, open_closed, 35, 0.015
+                    ):
+                        if not _step_to_robolab(
+                            cand.tcp_pos_base,
+                            cand.tcp_rot_base,
+                            open_closed,
+                            45,
+                            0.012,
+                        ):
+                            _step_to_robolab(
+                                cand.tcp_pos_base, cand.tcp_rot_base, 1.0, 16, 0.0
+                            )
+                            lift_b = cand.tcp_pos_base + np.array(
+                                [0.0, 0.0, 0.16], dtype=np.float64
+                            )
+                            _step_to_robolab(
+                                lift_b,
+                                cand.tcp_rot_base,
+                                1.0,
+                                max(25, max_steps - step),
+                                0.0,
+                            )
+        else:
+            step_obs_buf: list[tuple[np.ndarray, float, float | None]] = []
+
+            def _exec_robolab_chunk(
+                raw_chunk: np.ndarray, exec_h: int
+            ) -> tuple[int, bool]:
+                nonlocal obs, step
+                cur_p_tcp, cur_r_d18 = session.get_d18_tcp_pose_base()
+                decoded = contract.decode_d18_ee_local_chunk(
+                    raw_chunk,
+                    anchor_d18_pos=cur_p_tcp,
+                    anchor_d18_rot=cur_r_d18,
+                    expected_horizon=int(raw_chunk.shape[0]),
+                )
+                assert (
+                    decoded.target_positions is not None
+                    and decoded.target_rotations is not None
+                )
+                h_eff = max(1, min(int(exec_h), int(raw_chunk.shape[0])))
+                ran = 0
+                for k in range(h_eff):
+                    if step >= max_steps:
+                        return ran, True
+                    g_cmd_k = float(decoded.gripper_closedness[k])
+                    act = robolab_env.d18_tcp_to_robolab_abs_ik_action(
+                        decoded.target_positions[k],
+                        decoded.target_rotations[k],
+                        g_cmd_k,
+                    )
+                    obs, done = session.step_action(act)
+                    step += 1
+                    ran += 1
+                    if k < h_eff - 1:
+                        p_mid_b, _ = session.get_d18_tcp_pose_base()
+                        gw_mid = float(session.get_gripper_width_m())
+                        step_obs_buf.append((p_mid_b, gw_mid, g_cmd_k))
+                    if done:
+                        return ran, True
+                return ran, False
+
+            diag.update(
+                _run_geo_action_chunk_loop(
+                    bundle=bundle,
+                    trigger=trigger,
+                    prompt=prompt,
+                    case_id=case_id,
+                    task_intent=task_intent,
+                    max_steps=max_steps,
+                    max_gripper_width_m=max_open_w,
+                    capture_views_fn=_capture_robolab_views,
+                    get_d18_ee_pose_base_fn=session.get_d18_tcp_pose_base,
+                    get_gripper_width_fn=lambda: float(session.get_gripper_width_m()),
+                    get_fallback_target_base_fn=lambda: np.zeros(3, dtype=np.float64),
+                    get_dest_pos_base_fn=lambda: None,
+                    execute_chunk_fn=_exec_robolab_chunk,
+                    latencies=latencies,
+                    move_ee_base_fn=_step_to_robolab,
+                    get_panda_ee_pose_base_fn=_get_panda_ee_base,
+                    step_obs_buffer=step_obs_buf,
+                )
+            )
+        verdict = session.get_episode_verdict()
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
+
+    strict_success = bool(err_msg is None and verdict.get("success") is True)
+    sub_score = verdict.get("subtask_score")
+    sub_completed = verdict.get("subtask_completed")
+    sub_total = verdict.get("subtask_total")
+    sub_info = verdict.get("subtask_info")
+    diag.update(
+        {
+            "subtask_score": sub_score,
+            "subtask_completed": sub_completed,
+            "subtask_total": sub_total,
+            "subtask_info": sub_info,
+            "robolab_term_step": verdict.get("term_step"),
+        }
+    )
+
+    if err_msg is not None:
+        bucket = "sim_or_policy_error"
+        detail = err_msg
+    elif strict_success:
+        bucket = "success"
+        detail = "success"
+    elif sub_score is not None and float(sub_score) > 0.0:
+        bucket = "grasp_slip"
+        detail = f"robolab_partial_subtask:{sub_info or sub_score}"
+    else:
+        bucket = "approach_miss"
+        detail = f"robolab_incomplete:{sub_info}" if sub_info else "robolab_timeout"
+
+    metrics_dict: dict[str, Any] = {
+        "strict_success": strict_success,
+        "failure_bucket": bucket,
+        "failure_detail": detail,
+        "subtask_score": sub_score,
+        "subtask_completed": sub_completed,
+        "subtask_total": sub_total,
+        "steps_executed": int(step),
+    }
+    return _pack_episode_record(
+        case_id=case_id,
+        suite=cfg.task_suite,
+        target_object=cfg.task_suite,
+        prompt=prompt,
+        metrics=metrics_dict,
+        trigger=trigger,
+        latencies=latencies,
+        wall_s=time.perf_counter() - t_ep0,
+        diagnostics=diag,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Environment 5: RoboDojo (Isaac Sim 5.1 / Single-Arm FR3 + Robotiq 2F-85)
+# ---------------------------------------------------------------------------
+
+
+def run_robodojo_episode(
+    ep_idx: int,
+    session: robodojo_env.RoboDojoFR3Session,
+    bundle: ThreeModuleBundle,
+) -> dict[str, Any]:
+    """Run one zero-shot RoboDojo FR3+Robotiq 2F-85 closed-loop episode."""
+    cfg = bundle.cfg
+    if cfg.vlm_source != "vllm":
+        raise ValueError(
+            "RoboDojo closed-loop evaluation requires --vlm-source vllm "
+            "(oracle target masks are not exported by RoboDojo)."
+        )
+    if cfg.geo_source != "geo_expert":
+        raise ValueError(
+            "RoboDojo closed-loop evaluation requires --geo-source geo_expert."
+        )
+    if cfg.action_source != "geo_action":
+        raise ValueError(
+            "RoboDojo closed-loop evaluation currently supports --action-source geo_action."
+        )
+
+    ep_seed = int(cfg.seed) + int(ep_idx)
+    case_id = f"robodojo_{cfg.task_suite}_{ep_idx:03d}_s{ep_seed}"
+    task_intent = robodojo_env.infer_robodojo_task_intent(cfg.task_suite)
+    max_open_w = robodojo_env.ROBODOJO_MAX_OPEN_WIDTH_M
+    trigger = VlmTriggerController(
+        mode=cfg.vlm_trigger,
+        refresh_every=cfg.vlm_refresh_every,
+        var_thresh=cfg.vlm_var_thresh,
+        subgoal_thresh_m=cfg.vlm_subgoal_thresh_m,
+    )
+    latencies: dict[str, list[float]] = {"geo_ms": [], "vlm_ms": [], "action_ms": []}
+    t_ep0 = time.perf_counter()
+    err_msg: str | None = None
+    prompt = cfg.task_suite
+    diag: dict[str, Any] = {"task_intent": task_intent}
+    verdict: dict[str, Any] = {}
+    step = 0
+
+    try:
+        reset_info = session.reset_episode(ep_seed)
+        prompt = str(reset_info.get("prompt") or session.prompt or cfg.task_suite)
+        max_steps = (
+            int(cfg.max_steps)
+            if cfg.max_steps > 0
+            else int(getattr(session, "max_episode_steps", 200))
+        )
+        diag["init_gripper_width_m"] = round(float(session.get_gripper_width_m()), 5)
+
+        def _capture_robodojo_views(
+            need_depth: bool = False,
+        ) -> tuple[MultiModalFrame, MultiModalFrame]:
+            ext_d, wri_d = session.capture_views(need_depth=need_depth)
+            e_zero = np.zeros(ext_d["rgb"].shape[:2], dtype=bool)
+            w_zero = np.zeros(wri_d["rgb"].shape[:2], dtype=bool)
+            return (
+                MultiModalFrame(
+                    rgb=ext_d["rgb"],
+                    depth_m=ext_d.get("depth_m") if need_depth else None,
+                    target_mask=e_zero,
+                    dest_mask=e_zero,
+                    robot_mask=e_zero,
+                    intrinsics=ext_d["intrinsics"],
+                    cam2base_cv=ext_d["cam2base_cv"],
+                ),
+                MultiModalFrame(
+                    rgb=wri_d["rgb"],
+                    depth_m=wri_d.get("depth_m") if need_depth else None,
+                    target_mask=w_zero,
+                    dest_mask=w_zero,
+                    robot_mask=w_zero,
+                    intrinsics=wri_d["intrinsics"],
+                    cam2base_cv=wri_d["cam2base_cv"],
+                ),
+            )
+
+        step_obs_buf: list[tuple[np.ndarray, float, float | None]] = []
+
+        def _exec_robodojo_chunk(
+            raw_chunk: np.ndarray, exec_h: int
+        ) -> tuple[int, bool]:
+            nonlocal step, verdict
+            cur_p_tcp, cur_r_d18 = session.get_d18_ee_pose_base()
+            decoded = contract.decode_d18_ee_local_chunk(
+                raw_chunk,
+                anchor_d18_pos=cur_p_tcp,
+                anchor_d18_rot=cur_r_d18,
+                expected_horizon=int(raw_chunk.shape[0]),
+            )
+            assert (
+                decoded.target_positions is not None
+                and decoded.target_rotations is not None
+            )
+            h_eff = max(1, min(int(exec_h), int(raw_chunk.shape[0])))
+            ran = 0
+            for k in range(h_eff):
+                if step >= max_steps:
+                    return ran, True
+                g_cmd_k = float(decoded.gripper_closedness[k])
+                done, info = session.step_d18_tcp(
+                    decoded.target_positions[k],
+                    decoded.target_rotations[k],
+                    g_cmd_k,
+                )
+                verdict = info
+                step += 1
+                ran += 1
+                if k < h_eff - 1:
+                    p_mid_b, _ = session.get_d18_ee_pose_base()
+                    gw_mid = float(session.get_gripper_width_m())
+                    step_obs_buf.append((p_mid_b, gw_mid, g_cmd_k))
+                if done:
+                    return ran, True
+            return ran, False
+
+        diag.update(
+            _run_geo_action_chunk_loop(
+                bundle=bundle,
+                trigger=trigger,
+                prompt=prompt,
+                case_id=case_id,
+                task_intent=task_intent,
+                max_steps=max_steps,
+                max_gripper_width_m=max_open_w,
+                capture_views_fn=_capture_robodojo_views,
+                get_d18_ee_pose_base_fn=session.get_d18_ee_pose_base,
+                get_gripper_width_fn=lambda: float(session.get_gripper_width_m()),
+                get_fallback_target_base_fn=lambda: np.zeros(3, dtype=np.float64),
+                get_dest_pos_base_fn=lambda: None,
+                execute_chunk_fn=_exec_robodojo_chunk,
+                latencies=latencies,
+                step_obs_buffer=step_obs_buf,
+            )
+        )
+        _, verdict = session.check_success()
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
+
+    strict_success = bool(err_msg is None and verdict.get("strict_success") is True)
+    obj_goal = bool(verdict.get("object_goal_satisfied", False))
+    proc_score = verdict.get("process_score")
+    diag.update(
+        {
+            "object_goal_satisfied": obj_goal,
+            "requires_homing": bool(verdict.get("requires_homing", False)),
+            "process_score": proc_score,
+            "pending_checks": verdict.get("pending_checks", []),
+        }
+    )
+
+    if err_msg is not None:
+        bucket = "sim_or_policy_error"
+        detail = err_msg
+    elif strict_success:
+        bucket = "success"
+        detail = "success"
+    elif obj_goal:
+        bucket = "grasp_slip"
+        detail = "robodojo_goal_met_awaiting_homing"
+    elif proc_score is not None and float(proc_score) > 0.0:
+        bucket = "grasp_slip"
+        detail = f"robodojo_partial:{proc_score}"
+    else:
+        bucket = "approach_miss"
+        detail = "robodojo_incomplete"
+
+    metrics_dict: dict[str, Any] = {
+        "strict_success": strict_success,
+        "failure_bucket": bucket,
+        "failure_detail": detail,
+        "object_goal_satisfied": obj_goal,
+        "process_score": proc_score,
+        "steps_executed": int(step),
+    }
+    return _pack_episode_record(
+        case_id=case_id,
+        suite=cfg.task_suite,
+        target_object=cfg.task_suite,
+        prompt=prompt,
+        metrics=metrics_dict,
+        trigger=trigger,
+        latencies=latencies,
+        wall_s=time.perf_counter() - t_ep0,
+        diagnostics=diag,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Aggregation, Report Assembly & CLI
 # ---------------------------------------------------------------------------
 
@@ -3839,6 +4362,10 @@ def build_report(
             if cfg.env == "libero"
             else "fr3_robotiq_2f85_wristcam"
             if cfg.env == "maniskill3"
+            else robolab_env.ROBOLAB_ROBOT_UID
+            if cfg.env == "robolab"
+            else robodojo_env.ROBODOJO_ROBOT_UID
+            if cfg.env == "robodojo"
             else "fr3_robotiq2f85"
         ),
         "panel_path": str(cfg.panel_path) if cfg.panel_path is not None else None,
@@ -3901,8 +4428,56 @@ def _resolve_suite_and_camera_view(
 
 def run_evaluation(cfg: ThreeModuleEvalConfig, out_json: Path) -> dict[str, Any]:
     """Execute full closed-loop evaluation and write strict finite JSON report."""
+    out_json_abs = out_json.expanduser().resolve()
+    if cfg.geo_expert_ckpt is not None:
+        cfg.geo_expert_ckpt = cfg.geo_expert_ckpt.expanduser().resolve()
+    if cfg.geo_action_ckpt is not None:
+        cfg.geo_action_ckpt = cfg.geo_action_ckpt.expanduser().resolve()
+
+    if cfg.env == "robolab":
+        episodes: list[dict[str, Any]] = []
+        with robolab_env.RoboLabSession(cfg.task_suite, seed=cfg.seed) as session:
+            bundle = build_module_bundle(cfg)
+            for idx in range(int(cfg.limit)):
+                rec = run_robolab_episode(idx, session, bundle)
+                episodes.append(rec)
+                m = rec["metrics"]
+                print(
+                    f"[{idx + 1:02d}/{int(cfg.limit):02d}] {rec['case_id']} ({rec['target_object']}): "
+                    f"ok={m['strict_success']} bucket={m['failure_bucket']} "
+                    f"sub={m.get('subtask_score')} "
+                    f"geo={rec['latency_ms']['geo_ms']}ms vlm={rec['vlm']['vlm_calls']} "
+                    f"act={rec['latency_ms']['action_ms']}ms ({rec['latency_ms']['wall_s']}s)",
+                    flush=True,
+                )
+            report = build_report(cfg, bundle, episodes, panel_sha256=None)
+            save_strict_json(out_json_abs, report)
+        return report
+
+    if cfg.env == "robodojo":
+        episodes = []
+        with robodojo_env.RoboDojoFR3Session(
+            cfg.task_suite, seed=cfg.seed, enable_depth=False
+        ) as session:
+            bundle = build_module_bundle(cfg)
+            for idx in range(int(cfg.limit)):
+                rec = run_robodojo_episode(idx, session, bundle)
+                episodes.append(rec)
+                m = rec["metrics"]
+                print(
+                    f"[{idx + 1:02d}/{int(cfg.limit):02d}] {rec['case_id']} ({rec['target_object']}): "
+                    f"ok={m['strict_success']} bucket={m['failure_bucket']} "
+                    f"goal={m.get('object_goal_satisfied')} "
+                    f"geo={rec['latency_ms']['geo_ms']}ms vlm={rec['vlm']['vlm_calls']} "
+                    f"act={rec['latency_ms']['action_ms']}ms ({rec['latency_ms']['wall_s']}s)",
+                    flush=True,
+                )
+            report = build_report(cfg, bundle, episodes, panel_sha256=None)
+            save_strict_json(out_json_abs, report)
+        return report
+
     bundle = build_module_bundle(cfg)
-    episodes: list[dict[str, Any]] = []
+    episodes = []
     panel_sha: str | None = None
 
     if cfg.env in ("libero", "maniskill3"):
@@ -3947,7 +4522,7 @@ def run_evaluation(cfg: ThreeModuleEvalConfig, out_json: Path) -> dict[str, Any]
             )
 
     report = build_report(cfg, bundle, episodes, panel_sha256=panel_sha)
-    save_strict_json(out_json, report)
+    save_strict_json(out_json_abs, report)
     return report
 
 
@@ -3955,7 +4530,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for 3-Module Decoupled 3D closed-loop evaluation."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
-        "--env", choices=("libero", "maniskill3", "mujoco_dp"), required=True
+        "--env",
+        choices=("libero", "maniskill3", "mujoco_dp", "robolab", "robodojo"),
+        required=True,
     )
     ap.add_argument(
         "--suite",
@@ -3964,7 +4541,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "libero: libero_spatial|libero_object|d18_aligned|native; "
             "maniskill3: single_cube|multi_object_daily|native|d18_aligned; "
-            "mujoco_dp: pick_d16|pnp_general|stacking_blocks|drawer_open_close|push_to_target|rim_grasp_pick"
+            "mujoco_dp: pick_d16|pnp_general|stacking_blocks|drawer_open_close|push_to_target|rim_grasp_pick; "
+            "robolab: RoboLab task class name (e.g., GrabABagelTask, PickOrangeObjectTask, BananaInBowlTask); "
+            "robodojo: RoboDojo task name (e.g., general_pickup, stack_blocks, stack_bowls)"
         ),
     )
     ap.add_argument("--task-suite", type=str, default=None)

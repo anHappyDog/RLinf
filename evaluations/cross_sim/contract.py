@@ -13,11 +13,40 @@ from typing import Any, Literal
 
 import numpy as np
 
-from evaluations.vla_sim.rollout import (
-    EE_LOCAL_REPRESENTATION,
-    DecodedActionChunk,
-    decode_action_chunk_world,
-)
+EE_LOCAL_REPRESENTATION = "ee_local_delta_pose6d"
+
+
+@dataclass(frozen=True)
+class DecodedActionChunk:
+    """Embodiment-agnostic decoded chunk in world/base EE pose or joint space."""
+
+    mode: Literal["ee_world", "joint"]
+    gripper_closedness: np.ndarray  # (H,) clipped to [0, 1]
+    target_positions: np.ndarray | None = None  # (H, 3) target positions
+    target_rotations: np.ndarray | None = None  # (H, 3, 3) target rotations
+    target_joints: np.ndarray | None = None  # (H, arm_dof) joint targets
+
+
+def _rotation_from_6d(values: np.ndarray) -> np.ndarray:
+    """Convert 6D continuous rotation representations ``(..., 6)`` into ``SO(3)`` matrices."""
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.shape[-1] != 6:
+        raise ValueError(f"Expected 6D rotation input, got shape {arr.shape}")
+    a1 = arr[..., :3]
+    a2 = arr[..., 3:6]
+    n1 = np.linalg.norm(a1, axis=-1, keepdims=True)
+    if np.any(n1 < 1e-8):
+        raise ValueError("Degenerate first basis vector in 6D rotation")
+    b1 = a1 / n1
+    proj = np.sum(b1 * a2, axis=-1, keepdims=True) * b1
+    u2 = a2 - proj
+    n2 = np.linalg.norm(u2, axis=-1, keepdims=True)
+    if np.any(n2 < 1e-8):
+        raise ValueError("Degenerate second basis vector in 6D rotation")
+    b2 = u2 / n2
+    b3 = np.cross(b1, b2)
+    return np.stack((b1, b2, b3), axis=-1)
+
 
 # Rigid SO(3) change-of-basis C = R_z(+90 deg) mapping D18-local vectors into Panda-local coords:
 #   R_WD = R_WP @ C,  det(C) == +1.0.
@@ -55,6 +84,36 @@ def d18_rot_to_panda_rot(d18_rot: np.ndarray) -> np.ndarray:
     return np.asarray(d18_rot, dtype=np.float64) @ PANDA_TO_D18_EE_ROT.T
 
 
+def decode_d18_ee_local_chunk(
+    raw_chunk: np.ndarray,
+    *,
+    anchor_d18_pos: np.ndarray,
+    anchor_d18_rot: np.ndarray,
+    expected_horizon: int = 8,
+) -> DecodedActionChunk:
+    """Decode D18 ``ee_local_delta_pose6d`` chunk ``(H, 10)`` into D18 TCP target poses."""
+    arr = np.asarray(raw_chunk, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape != (int(expected_horizon), 10):
+        raise ValueError(
+            f"Expected action chunk shape ({expected_horizon}, 10), got {arr.shape}"
+        )
+    if not np.isfinite(arr).all():
+        raise ValueError("Policy output contains NaN or Inf values")
+    p_a = np.asarray(anchor_d18_pos, dtype=np.float64).reshape(3)
+    r_a = np.asarray(anchor_d18_rot, dtype=np.float64).reshape(3, 3)
+    dp_local = arr[:, 0:3]
+    dr_local = _rotation_from_6d(arr[:, 3:9])
+    target_pos = p_a[None, :] + np.einsum("ij,hj->hi", r_a, dp_local)
+    target_rot = np.einsum("ij,hjk->hik", r_a, dr_local)
+    closedness = np.clip(arr[:, 9], 0.0, 1.0)
+    return DecodedActionChunk(
+        mode="ee_world",
+        gripper_closedness=closedness,
+        target_positions=target_pos,
+        target_rotations=target_rot,
+    )
+
+
 def decode_d18_ee_local_for_panda(
     raw_chunk: np.ndarray,
     *,
@@ -64,17 +123,13 @@ def decode_d18_ee_local_for_panda(
     expected_horizon: int = 8,
 ) -> DecodedActionChunk:
     """Decode D18 ``ee_local_delta_pose6d`` chunk into world Panda TCP target poses."""
+    del anchor_qpos
     anchor_d18_rot = panda_rot_to_d18_rot(anchor_panda_rot)
-    decoded_d18 = decode_action_chunk_world(
+    decoded_d18 = decode_d18_ee_local_chunk(
         raw_chunk,
-        action_representation=EE_LOCAL_REPRESENTATION,
-        anchor_ee_pos=np.asarray(anchor_panda_pos, dtype=np.float64),
-        anchor_ee_rot=anchor_d18_rot,
-        anchor_qpos=np.asarray(anchor_qpos, dtype=np.float64),
-        base_pose_matrix=np.eye(4, dtype=np.float64),
+        anchor_d18_pos=anchor_panda_pos,
+        anchor_d18_rot=anchor_d18_rot,
         expected_horizon=expected_horizon,
-        expected_action_dim=10,
-        arm_dof=7,
     )
     assert decoded_d18.target_positions is not None
     assert decoded_d18.target_rotations is not None

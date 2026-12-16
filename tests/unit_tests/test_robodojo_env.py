@@ -1,0 +1,556 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for RoboDojo FR3+Robotiq adapter math and isolated fork pitfall fixes."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from evaluations.cross_sim.robodojo_env import (
+    DEFAULT_ROBODOJO_ROOT,
+    ROBODOJO_EEF_OFFSET_ROT,
+    ROBODOJO_FINGER_JOINT_MAX_RAD,
+    ROBODOJO_MAX_OPEN_WIDTH_M,
+    ROBODOJO_TCP_OFFSET_BASE_LINK,
+    ROBODOJO_WRIST_CAM_POS_BASE_LINK,
+    ROBODOJO_WRIST_CAM_QUAT_GL_WXYZ,
+    compute_robodojo_gripper_width_m,
+    compute_robodojo_wrist_cam2base_cv,
+    d18_tcp_to_robodojo_base_link,
+    grip_closedness_to_finger_joint_rad,
+    resolve_active_gpu_idx,
+    robodojo_base_link_to_d18_tcp,
+    robodojo_cam_gl_to_base_cv,
+)
+
+
+def _rot_to_wxyz(rot: np.ndarray) -> np.ndarray:
+    q_xyzw = Rotation.from_matrix(rot).as_quat()
+    return np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=np.float64)
+
+
+def test_cam_gl_to_base_cv_matches_table_viewing_geometry() -> None:
+    """Tilted OpenGL cam_head over rotated FR3 base yields OpenCV +Z onto table."""
+    base_pos_w = np.array([0.0, -0.50, 0.765], dtype=np.float64)
+    # +90 deg around world +Z: robot +X -> world +Y, robot +Y -> world -X.
+    base_quat_wxyz = np.array(
+        [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)], dtype=np.float64
+    )
+
+    cam_pos_w = np.array([0.0, -0.50, 1.55], dtype=np.float64)
+    r_cam_gl = Rotation.from_euler("XYZ", [32.0, 0.0, 0.0], degrees=True).as_matrix()
+    cam_quat_gl = _rot_to_wxyz(r_cam_gl)
+
+    c2b = robodojo_cam_gl_to_base_cv(cam_pos_w, cam_quat_gl, base_pos_w, base_quat_wxyz)
+    assert c2b.shape == (4, 4)
+    np.testing.assert_allclose(c2b[:3, :3].T @ c2b[:3, :3], np.eye(3), atol=1e-12)
+    assert np.isclose(np.linalg.det(c2b[:3, :3]), 1.0, atol=1e-12)
+
+    # Camera is directly above base at dz = 1.55 - 0.765 = 0.785 m.
+    np.testing.assert_allclose(c2b[:3, 3], [0.0, 0.0, 0.785], atol=1e-10)
+    # Optical axis (+Z_cv) points forward along robot +X and down along robot -Z.
+    z_axis_base = c2b[:3, 2]
+    assert z_axis_base[0] > 0.5
+    assert abs(z_axis_base[1]) < 1e-10
+    assert z_axis_base[2] < -0.8
+    # Image +X (right) points along world +X == robot -Y.
+    np.testing.assert_allclose(c2b[:3, 0], [0.0, -1.0, 0.0], atol=1e-10)
+
+
+def test_wrist_cam2base_cv_matches_world_gl_conversion() -> None:
+    """Analytical wrist cam2base_cv agrees with world-frame GL->CV conversion."""
+    rng = np.random.default_rng(7)
+    base_pos_w = np.array([0.0, -0.50, 0.765], dtype=np.float64)
+    r_base_w = Rotation.from_euler("z", 90.0, degrees=True).as_matrix()
+    base_quat_w = _rot_to_wxyz(r_base_w)
+
+    p_bl_b = np.array([0.42, -0.08, 0.25], dtype=np.float64)
+    r_bl_b = Rotation.random(random_state=rng).as_matrix()
+
+    c2b_analytic = compute_robodojo_wrist_cam2base_cv(p_bl_b, r_bl_b)
+
+    # Compose equivalent world pose of the wrist camera in OpenGL convention.
+    p_bl_w = base_pos_w + r_base_w @ p_bl_b
+    r_bl_w = r_base_w @ r_bl_b
+    q_m = ROBODOJO_WRIST_CAM_QUAT_GL_WXYZ
+    r_mount_gl = Rotation.from_quat([q_m[1], q_m[2], q_m[3], q_m[0]]).as_matrix()
+    cam_pos_w = p_bl_w + r_bl_w @ ROBODOJO_WRIST_CAM_POS_BASE_LINK
+    cam_quat_gl_w = _rot_to_wxyz(r_bl_w @ r_mount_gl)
+
+    c2b_world = robodojo_cam_gl_to_base_cv(
+        cam_pos_w, cam_quat_gl_w, base_pos_w, base_quat_w
+    )
+    np.testing.assert_allclose(c2b_analytic, c2b_world, atol=1e-12)
+
+
+def test_d18_tcp_base_link_roundtrip_and_axis_mapping() -> None:
+    """base_link <-> D18 TCP conversion is an exact SE(3) inverse with +0.131 m offset."""
+    # Identity base_link: +x_bl is TCP approach (+z_d18).
+    p_tcp, r_d18 = robodojo_base_link_to_d18_tcp(np.zeros(3), np.eye(3))
+    np.testing.assert_allclose(p_tcp, ROBODOJO_TCP_OFFSET_BASE_LINK, atol=1e-12)
+    np.testing.assert_allclose(r_d18, ROBODOJO_EEF_OFFSET_ROT, atol=1e-12)
+    np.testing.assert_allclose(r_d18[:, 2], [1.0, 0.0, 0.0], atol=1e-12)
+
+    rng = np.random.default_rng(19)
+    for _ in range(10):
+        p_bl = rng.uniform(-0.5, 0.5, size=3)
+        r_bl = Rotation.random(random_state=rng).as_matrix()
+        p_t, r_t = robodojo_base_link_to_d18_tcp(p_bl, r_bl)
+        p_rec, r_rec = d18_tcp_to_robodojo_base_link(p_t, r_t)
+        np.testing.assert_allclose(p_rec, p_bl, atol=1e-12)
+        np.testing.assert_allclose(r_rec, r_bl, atol=1e-12)
+
+
+def test_gripper_width_and_closedness_mapping() -> None:
+    """Robotiq jaw opening width and finger_joint closedness saturate cleanly."""
+    assert compute_robodojo_gripper_width_m(np.zeros(3), np.zeros(3)) == pytest.approx(
+        ROBODOJO_MAX_OPEN_WIDTH_M
+    )
+    assert compute_robodojo_gripper_width_m(
+        np.array([0.0, 0.0, 0.0]), np.array([0.03, 0.04, 0.0])
+    ) == pytest.approx(ROBODOJO_MAX_OPEN_WIDTH_M - 0.05)
+    assert (
+        compute_robodojo_gripper_width_m(
+            np.array([0.0, 0.0, 0.0]), np.array([0.20, 0.0, 0.0])
+        )
+        == 0.0
+    )
+
+    assert grip_closedness_to_finger_joint_rad(0.0) == 0.0
+    assert grip_closedness_to_finger_joint_rad(1.0) == pytest.approx(
+        ROBODOJO_FINGER_JOINT_MAX_RAD
+    )
+    assert grip_closedness_to_finger_joint_rad(-0.5) == 0.0
+    assert grip_closedness_to_finger_joint_rad(2.0) == pytest.approx(
+        ROBODOJO_FINGER_JOINT_MAX_RAD
+    )
+
+
+def test_resolve_active_gpu_idx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit GPU overrides env var; CUDA_VISIBLE_DEVICES falls back to 0."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,2")
+    assert resolve_active_gpu_idx(0) == 0
+    assert resolve_active_gpu_idx(None) == 3
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert resolve_active_gpu_idx(None) == 0
+
+
+def test_fork_pitfalls_static_and_pure_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify isolated fork configs and pure-Python pitfall fixes without Isaac Sim."""
+    fork_root = DEFAULT_ROBODOJO_ROOT
+    assert fork_root.is_dir(), f"Missing fork directory {fork_root}"
+
+    # Pitfall 1: default.yml & conveyor.yml must not spawn camera_stand.
+    for scene_name in ("default.yml", "conveyor.yml"):
+        text = (fork_root / "env_cfg" / "scene" / scene_name).read_text(
+            encoding="utf-8"
+        )
+        assert "camera_stand" not in text
+
+    # Pitfall 2: 1-DOF finger_joint & single-arm restore_name + FrankaRobotiq config.
+    monkeypatch.setenv("ROBODOJO_ROOT", str(fork_root))
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "/mnt/public/models/robodojo")
+    monkeypatch.syspath_prepend(str(fork_root))
+
+    from env.robot_manager.control_manager import MetaControl
+    from env.robot_manager.robot_class.franka_robotiq import FrankaRobotiq
+    from env_cfg.camera.template import DROID_WRIST, GEMINI_345LG, THIRD_VIEW
+
+    fr = FrankaRobotiq({"robot_type": "arm", "robot_name": "franka_robotiq"})
+    assert fr.gripper_joints_name == ["finger_joint"]
+    assert fr.gripper_move["sign"] == -1.0
+    assert fr.gripper_move["mimic"] is None
+
+    # Mock minimal RobotManager to test 1-DOF MetaControl.get_action.
+    fr.arm_name = "arm"
+    fr.gripper_name = "ee"
+    stub_rm = SimpleNamespace(
+        get_robot_obs_name=lambda: ["arm_joint_state", "ee_joint_state"],
+        restore_name=lambda n: n[:-12] if n.endswith("_joint_state") else n,
+        get_robot_by_gripper_name=lambda n: fr if n == "ee" else None,
+        get_end_effector_real_val=lambda robot, env_idx_list: {0: np.array([0.0])},
+    )
+    mc = MetaControl(
+        {
+            "arm_joint_state": {"position": [0.0] * 7},
+            "ee_joint_state": {"position": [0.1]},
+        }
+    )
+    act = mc.get_action(stub_rm, env_idx=0)
+    assert len(act["ee_joint_state"]["position"]) == 1
+    assert act["ee_joint_state"]["position"][0] == pytest.approx(0.1)
+
+    # Pitfall 3: sign == -1 openness formula in func_parser.py.
+    fp_src = (fork_root / "env" / "reward_manager" / "func_parser.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'robot.gripper_move.get("sign", 1) == 1' in fp_src
+    assert "(scale[1] - open_val) / (scale[1] - scale[0])" in fp_src
+
+    # Pitfall 4: SeedManager layout_config_name decouples Eval_Layout lookup.
+    from env.seed_manager.seed_manager import SeedManager
+
+    sm = SeedManager(
+        {
+            "num_envs": 1,
+            "task_name": "general_pickup",
+            "config_name": "single_franka_robotiq",
+            "layout_config_name": "arx_x5",
+            "seed": 0,
+        }
+    )
+    assert sm.layout_config_name == "arx_x5"
+    if Path(
+        "/mnt/public/models/robodojo/Assets/Eval_Layout/RoboDojo/arx_x5/0"
+    ).is_dir():
+        sm.init_eval()
+        assert len(sm.seed_list) > 0
+
+    # Pitfall 5: Exact fy = height * focal_length / vertical_aperture (square & non-square).
+    for tmpl, expect_square in (
+        (THIRD_VIEW, True),
+        (DROID_WRIST, True),
+        (GEMINI_345LG, False),
+    ):
+        w, h = tmpl["resolution"]
+        fx = w * tmpl["focal_length"] / tmpl["horizontal_aperture"]
+        fy = h * tmpl["focal_length"] / tmpl["vertical_aperture"]
+        if expect_square:
+            assert fx == pytest.approx(fy, rel=1e-6)
+        else:
+            assert not math.isclose(fx, fy, rel_tol=1e-3)
+
+    # Pitfall 6: process_config preserves single_franka_robotiq override.
+    from omegaconf import OmegaConf
+    from utils.load_file import load_yaml
+    from utils.pipeline_utils import process_config
+
+    env_cfg = OmegaConf.create(
+        {
+            "sim": load_yaml(str(fork_root / "env_cfg" / "sim" / "sim_config.yml")),
+            "scene": load_yaml(str(fork_root / "env_cfg" / "scene" / "default.yml")),
+            "camera": load_yaml(
+                str(fork_root / "env_cfg" / "camera" / "franka_robotiq_camera.yml")
+            ),
+            "robot": load_yaml(
+                str(fork_root / "env_cfg" / "robot" / "single_franka_robotiq.yml")
+            ),
+            "preserve_robot": True,
+            "preserve_camera": True,
+        }
+    )
+    env_cfg, _ = process_config(
+        env_cfg, task_name="general_pickup", preserve_robot=True
+    )
+    assert len(env_cfg.robot.robots) == 1
+    assert env_cfg.robot.robots[0]["robot_name"] == "franka_robotiq"
+
+
+def test_fork_reward_manager_gripper_sign_and_object_goal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test live Func_Parser.is_all_gripper_open (sign=-1/+1) and non-homing progress."""
+    pytest.importorskip("shapely")
+    fork_root = DEFAULT_ROBODOJO_ROOT
+    monkeypatch.setenv("ROBODOJO_ROOT", str(fork_root))
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "/mnt/public/models/robodojo")
+    monkeypatch.syspath_prepend(str(fork_root))
+
+    from env.reward_manager.reward_manager import RewardManager
+
+    rm = RewardManager(num_envs=1)
+    # Pitfall 3 live test: Robotiq sign=-1 (0.0=open, pi/4=closed).
+    robotiq = SimpleNamespace(
+        type="target",
+        gripper_scale=[0.0, math.pi / 4.0],
+        gripper_move={"sign": -1.0, "mimic": None},
+    )
+    current_val = [0.0]
+    rm.func_parser.robot_manager = SimpleNamespace(
+        robot_list=[robotiq],
+        get_end_effector_real_val=lambda robot, env_idx_list: {
+            0: np.array(current_val)
+        },
+    )
+    assert (
+        rm.func_parser.is_all_gripper_open({"env_idx": 0, "open_threshold": 0.7}) == 1.0
+    )
+    current_val[0] = math.pi / 4.0
+    assert (
+        rm.func_parser.is_all_gripper_open({"env_idx": 0, "open_threshold": 0.7}) == 0.0
+    )
+
+    # Pitfall 7 live test: evaluate_object_goal_progress isolates object goal from homing.
+    rm.func_parser._check_env_success = lambda env_idx: True
+    rm.func_parser.is_lift = lambda args: 1.0
+    rm.func_parser.all_robot_back_to_origin = lambda args: 0.0
+    rm.check(
+        [rm.is_lift(label="target", z_threshold=0.1), rm.all_robot_back_to_origin()]
+    )
+    progress = rm.evaluate_object_goal_progress(env_idx=0)
+    assert progress["object_goal_satisfied"] is True
+    assert progress["requires_homing"] is True
+    assert len(rm.check_list[0]) == 1  # non-mutating
+    assert rm.get_reward(final_check=True)[0] == 0.0
+
+
+def test_robodojo_task_intent_and_evaluator_rejection() -> None:
+    """Verify task intent mapping and strict zero-oracle guards in run_robodojo_episode."""
+    from evaluations.cross_sim import eval_three_module_closed_loop as ev
+    from evaluations.cross_sim import robodojo_env
+
+    assert robodojo_env.infer_robodojo_task_intent("general_pickup") == "pick_d16"
+    assert robodojo_env.infer_robodojo_task_intent("stack_blocks") == "stacking_blocks"
+    assert robodojo_env.infer_robodojo_task_intent("push_T") == "push_to_target"
+    assert (
+        robodojo_env.infer_robodojo_task_intent("put_bottles_into_dustbin")
+        == "pnp_general"
+    )
+
+    cfg = ev.ThreeModuleEvalConfig(
+        env="robodojo",
+        suite="general_pickup",
+        task_suite="general_pickup",
+        geo_source="geo_expert",
+        vlm_source="oracle_mask",
+        action_source="geo_action",
+    )
+    bundle = SimpleNamespace(cfg=cfg)
+    with pytest.raises(ValueError, match="vllm"):
+        ev.run_robodojo_episode(0, SimpleNamespace(), bundle)  # type: ignore[arg-type]
+
+
+def test_robodojo_mocked_multi_res_resize_and_closed_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify capture_views resizes 480x640 ext + 360x640 wrist to shared HW and runs run_robodojo_episode."""
+    from unittest import mock
+
+    import torch
+
+    from evaluations.cross_sim import eval_three_module_closed_loop as ev
+    from evaluations.cross_sim import robodojo_env
+    from evaluations.cross_sim import vlm_scaling_probe as vsp
+    from rlinf.models.embodiment.geo_action import (
+        V2_STATE_DIM,
+        GeoActionConfig,
+        GeoActionPolicy,
+    )
+    from rlinf.models.embodiment.geo_expert import VoxelGrid, get_normal_codebook
+
+    # 1) Direct test of capture_views() resizing 480x640 cam_head and 360x640 cam_wrist to (360, 640).
+    sess = robodojo_env.RoboDojoFR3Session("general_pickup", target_hw=(360, 640))
+    sess._base_link_idx = 0
+    sess._left_finger_idx = 1
+    sess._right_finger_idx = 2
+    sess._robot_art = SimpleNamespace(
+        data=SimpleNamespace(
+            root_pos_w=np.array([[0.0, -0.5, 0.765]]),
+            root_quat_w=np.array([[1.0, 0.0, 0.0, 0.0]]),
+            body_pos_w=np.array(
+                [[[0.3, -0.5, 1.0], [0.3, -0.5, 1.0], [0.3, -0.5, 1.0]]]
+            ),
+            body_quat_w=np.array(
+                [[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]]
+            ),
+        )
+    )
+    k_head = np.array([[400.0, 0.0, 320.0], [0.0, 400.0, 240.0], [0.0, 0.0, 1.0]])
+    k_wri = np.array([[333.3, 0.0, 320.0], [0.0, 333.3, 180.0], [0.0, 0.0, 1.0]])
+    sess.env = SimpleNamespace(
+        get_obs=lambda env_idx=0: {
+            "vision": {
+                "cam_head": {
+                    "color": np.full((480, 640, 4), 120, dtype=np.uint8),
+                    "depth": np.full((480, 640), 0.9, dtype=np.float32),
+                    "intrinsic_matrix": k_head,
+                },
+                "cam_wrist": {
+                    "color": np.full((360, 640, 4), 100, dtype=np.uint8),
+                    "depth": np.full((360, 640), 0.4, dtype=np.float32),
+                    "intrinsic_matrix": k_wri,
+                },
+            }
+        },
+        camera_manager=SimpleNamespace(
+            camera_names=[["cam_head", "cam_wrist"]],
+            cameras_xform=[
+                [
+                    SimpleNamespace(
+                        get_world_pose=lambda: (
+                            np.array([0.0, 0.5, 1.4]),
+                            np.array([1.0, 0.0, 0.0, 0.0]),
+                        )
+                    ),
+                    SimpleNamespace(
+                        get_world_pose=lambda: (
+                            np.array([0.3, -0.5, 1.0]),
+                            np.array([1.0, 0.0, 0.0, 0.0]),
+                        )
+                    ),
+                ]
+            ],
+        ),
+    )
+    ext_f, wri_f = sess.capture_views(need_depth=True)
+    assert ext_f["rgb"].shape == (360, 640, 3)
+    assert wri_f["rgb"].shape == (360, 640, 3)
+    assert ext_f["depth_m"].shape == (360, 640)
+    assert ext_f["intrinsics"] == pytest.approx((400.0, 300.0, 320.0, 180.0), rel=1e-6)
+
+    # 2) Mocked end-to-end run_robodojo_episode with exec_horizon=4 verifying 15 Hz intermediate reads.
+    from examples.sft.train_geo_action import WeightEma, save_geo_action_checkpoint
+
+    cfg_pol = GeoActionConfig(
+        dim=32,
+        heads=4,
+        num_anchors=8,
+        knn_k=4,
+        point_layers=1,
+        scene_fusion_layers=1,
+        dec_layers=1,
+        state_dim=V2_STATE_DIM,
+        num_rays=16,
+        ablate_zero_contact_mode=True,
+        ablate_zero_unc=True,
+    )
+    policy = GeoActionPolicy(cfg_pol)
+    with torch.no_grad():
+        policy.action_out_proj.weight.zero_()
+        policy.action_out_proj.bias.copy_(
+            torch.tensor([0.005, 0.0, 0.01, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5])
+        )
+    ckpt_dir = save_geo_action_checkpoint(
+        tmp_path / "geo_action_v2",
+        1000,
+        policy,
+        cfg_pol,
+        ema=WeightEma(policy, decay=0.99),
+        phase=2,
+    )
+
+    ee_reads = [0]
+    step_calls = [0]
+
+    class _FakeSession:
+        prompt = "Pick up the mint green scissors by 10 cm."
+        max_episode_steps = 8
+
+        def reset_episode(self, seed: int) -> dict[str, object]:
+            return {"prompt": self.prompt, "seed": seed}
+
+        def get_d18_ee_pose_base(self) -> tuple[np.ndarray, np.ndarray]:
+            ee_reads[0] += 1
+            return np.array([0.45, 0.0, 0.25]), np.diag([1.0, -1.0, -1.0])
+
+        def get_gripper_width_m(self) -> float:
+            return 0.0831
+
+        def capture_views(
+            self, need_depth: bool = False
+        ) -> tuple[dict[str, object], dict[str, object]]:
+            del need_depth
+            return ext_f, wri_f
+
+        def step_d18_tcp(
+            self, p: np.ndarray, r: np.ndarray, g: float
+        ) -> tuple[bool, dict[str, object]]:
+            del p, r, g
+            step_calls[0] += 1
+            return False, {
+                "strict_success": False,
+                "object_goal_satisfied": True,
+                "requires_homing": False,
+                "pending_checks": [],
+                "process_score": 1.0,
+                "steps": step_calls[0],
+            }
+
+        def check_success(self) -> tuple[bool, dict[str, object]]:
+            return True, {
+                "strict_success": True,
+                "object_goal_satisfied": True,
+                "requires_homing": False,
+                "pending_checks": [],
+                "process_score": 1.0,
+                "steps": step_calls[0],
+            }
+
+    grid = VoxelGrid(origin=(-0.16, -0.16, -0.04), voxel_size=0.005, dims=(64, 64, 64))
+    fake_geo = SimpleNamespace(
+        global_step=8000,
+        predict_firewall=lambda *a, **kw: ev.GeoFirewallOutput(
+            occ_grid=np.zeros((64, 64, 64), dtype=np.uint8),
+            semantic_label=np.zeros((64, 64, 64), dtype=np.uint8),
+            points=np.zeros((32, 12), dtype=np.float32),
+            valid_mask=np.zeros((32,), dtype=bool),
+            grid=grid,
+            latency_ms=5.0,
+            n_active_surfels=0,
+            n_dest_surfels=0,
+        ),
+    )
+    cfg_ok = ev.ThreeModuleEvalConfig(
+        env="robodojo",
+        suite="general_pickup",
+        task_suite="general_pickup",
+        geo_source="geo_expert",
+        vlm_source="vllm",
+        vlm_url="http://127.0.0.1:18904/v1",
+        vlm_model="Qwen3.8-27B",
+        vlm_protocol="dual_view",
+        vlm_trigger="initial_only",
+        action_source="geo_action",
+        geo_action_ckpt=ckpt_dir,
+        exec_horizon=4,
+        ode_steps=2,
+        max_points=32,
+        max_steps=4,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle_ok = ev.ThreeModuleBundle(
+        cfg=cfg_ok,
+        vlm=ev.VlmGrounder(
+            source="vllm",
+            vlm_url="http://127.0.0.1:18904/v1",
+            vlm_model="Qwen3.8-27B",
+            protocol="dual_view",
+        ),
+        geo_expert=fake_geo,  # type: ignore[arg-type]
+        geo_action=ev.GeoActionRunner(ckpt_dir, device="cpu", precision="fp32"),
+        grid=grid,
+        codebook=get_normal_codebook(torch.device("cpu")).numpy().astype(np.float64),
+    )
+    with mock.patch.object(
+        vsp,
+        "_post_chat",
+        return_value=(
+            '{"external": {"bbox_2d": [200, 200, 400, 400]}, "wrist": {"bbox_2d": [200, 200, 400, 400]}}',
+            5.0,
+            None,
+        ),
+    ):
+        rec = ev.run_robodojo_episode(0, _FakeSession(), bundle_ok)  # type: ignore[arg-type]
+    assert rec["metrics"]["strict_success"] is True, rec["metrics"]
+    assert step_calls[0] == 4
+    # 1 initial read + 1 chunk anchor read + 3 intermediate step_obs_buf reads = 5
+    assert ee_reads[0] >= 5
