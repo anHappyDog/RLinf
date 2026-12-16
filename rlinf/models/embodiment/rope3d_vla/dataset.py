@@ -783,11 +783,13 @@ def build_vlm_s_cache(
                 _read_frames(Path(ep_s) / "wrist_rgb.mp4", steps),
                 _read_frames(Path(ep_s) / f"{ecam}_rgb.mp4", steps),
             )
-            wc_all, wi_all = None, None
+            wc_all, wi_all, w_geo_hw = None, None, None
             if warp_wrist_3d:
                 with np.load(Path(ep_s) / "geometry_gt.npz") as geo:
                     wc_all = np.asarray(geo["wrist_cam2base_cv"], dtype=np.float32)
                     wi_all = np.asarray(geo["wrist_intrinsics"], dtype=np.float32)
+                    wd_s = geo["wrist_depth_mm"].shape
+                    w_geo_hw = (int(wd_s[1]), int(wd_s[2]))
             nw = wg[0] * wg[1]
             last, kf_set = None, set(kfs)
             kf_ms_w, kf_re, kf_c2b, kf_intr, kf_hw = None, None, None, None, None
@@ -817,11 +819,16 @@ def build_vlm_s_cache(
                         .reshape(-1, mt)
                     )
                     last = torch.cat((rw, re_), 0).half()
-                    if warp_wrist_3d and wc_all is not None and wi_all is not None:
+                    if (
+                        warp_wrist_3d
+                        and wc_all is not None
+                        and wi_all is not None
+                        and w_geo_hw is not None
+                    ):
                         kf_ms_w, kf_re = ms_[0], re_
                         kf_c2b = wc_all[st]
                         kf_intr = wi_all[st] if wi_all.ndim == 2 else wi_all
-                        kf_hw = (int(wf[st].shape[0]), int(wf[st].shape[1]))
+                        kf_hw = w_geo_hw
                     s_out[i] = last
                 elif (
                     warp_wrist_3d
@@ -925,6 +932,13 @@ def build_frustum_depth_cache(
                 wi_all = np.asarray(geo["wrist_intrinsics"], dtype=np.float32)
                 ec_all = np.asarray(geo[f"{ecam}_cam2base_cv"], dtype=np.float32)
                 ei_all = np.asarray(geo[f"{ecam}_intrinsics"], dtype=np.float32)
+                wd_s = geo["wrist_depth_mm"].shape
+                ed_s = geo[f"{ecam}_depth_mm"].shape
+                if wd_s[1:3] != ed_s[1:3]:
+                    raise ValueError(
+                        f"Wrist/ext geometry resolution mismatch: {wd_s[1:3]} vs {ed_s[1:3]}"
+                    )
+                gh_geo, gw_geo = int(wd_s[1]), int(wd_s[2])
             for off in range(0, len(idxs), bs):
                 ch_i = idxs[off : off + bs]
                 b = len(ch_i)
@@ -970,7 +984,7 @@ def build_frustum_depth_cache(
                         c2bs,
                         ref_idx=vi,
                         src_indices=[1 - vi],
-                        orig_hw=(ho, wo),
+                        orig_hw=(gh_geo, gw_geo),
                         depth_range=dr,
                         num_planes=fcfg.num_planes,
                     )
@@ -985,7 +999,7 @@ def build_frustum_depth_cache(
                         pred["normal_cam"],
                         pred["confidence"],
                         pred["overlap_mask"],
-                        (ho, wo),
+                        (gh_geo, gw_geo),
                         mask_non_overlap=mask_non_overlap,
                     )
                     nb = torch.einsum(
