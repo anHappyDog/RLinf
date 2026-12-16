@@ -31,6 +31,7 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     RoPE3DVlaConfig,
     TaskBalancedSampler,
     VlmHeadProfile,
+    build_frustum_depth_cache,
     build_shard_cache,
     build_vlm_s_cache,
     load_vlm_head_profile,
@@ -183,7 +184,9 @@ def train(args: argparse.Namespace) -> None:
         conf_drop_prob=args.conf_drop_prob,
         ext_drop_prob=args.ext_drop_prob,
         text_drop_prob=args.text_drop_prob,
+        entity_rand_prob=args.entity_rand_prob,
         s_rel_subdir=args.s_rel_subdir,
+        depth_cache_subdir=args.depth_cache_subdir,
     )
     head_profile = resolve_train_head_profile(
         args.grounding_mode, ds.s_rel_root, args.vlm_head_profile
@@ -200,6 +203,8 @@ def train(args: argparse.Namespace) -> None:
         use_obs_axes=not bool(args.no_obs_axes),
         use_text_pos=bool(args.use_text_pos),
         text_ctx_drop_prob=float(args.text_ctx_drop_prob),
+        tie_text_proj=bool(args.tie_text_proj),
+        use_text_rope1d=bool(args.use_text_rope1d),
     )
     model: torch.nn.Module = RoPE3DActionDiT(cfg).to(dev)
     if args.resume_ckpt:
@@ -321,6 +326,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-shard-cache", action="store_true")
     ap.add_argument("--build-vlm-s-cache", action="store_true")
+    ap.add_argument("--build-frustum-depth-cache", action="store_true")
     ap.add_argument("--dataset-dirs", nargs="+", default=[])
     ap.add_argument("--task-groups", nargs="+", default=None)
     ap.add_argument("--shard-dir", type=Path, required=True)
@@ -328,6 +334,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vlm-model-path", type=Path, default=None)
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--s-rel-subdir", type=str, default=None)
+    ap.add_argument("--depth-cache-subdir", type=str, default=None)
+    ap.add_argument("--depth-ckpt", type=Path, default=None)
+    ap.add_argument("--dinov2-model-path", type=Path, default=None)
+    ap.add_argument("--mask-non-overlap", action="store_true")
     ap.add_argument(
         "--grounding-mode", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
     )
@@ -345,6 +355,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-obs-axes", action="store_true")
     ap.add_argument("--use-text-pos", action="store_true")
     ap.add_argument("--text-ctx-drop-prob", type=float, default=0.0)
+    ap.add_argument("--tie-text-proj", action="store_true")
+    ap.add_argument("--use-text-rope1d", action="store_true")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-steps", type=int, default=20000)
     ap.add_argument("--warmup-steps", type=int, default=500)
@@ -358,6 +370,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--conf-drop-prob", type=float, default=0.0)
     ap.add_argument("--ext-drop-prob", type=float, default=0.0)
     ap.add_argument("--text-drop-prob", type=float, default=0.0)
+    ap.add_argument("--entity-rand-prob", type=float, default=0.0)
     ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--save-every", type=int, default=2500)
@@ -415,6 +428,38 @@ def main(argv: list[str] | None = None) -> None:
             warp_wrist_3d=bool(args.warp_wrist_3d),
         )
         print(f"[RoPE3D-VLA] rank {rk}/{ws} finished VLM scalar cache", flush=True)
+        return
+    if args.build_frustum_depth_cache:
+        if (
+            args.depth_ckpt is None
+            or args.dinov2_model_path is None
+            or not args.depth_cache_subdir
+        ):
+            raise ValueError(
+                "--depth-ckpt, --dinov2-model-path, and --depth-cache-subdir "
+                "are required with --build-frustum-depth-cache"
+            )
+        rk, ws = (
+            int(os.environ.get("RANK", "0")),
+            int(os.environ.get("WORLD_SIZE", "1")),
+        )
+        dev = (
+            f"cuda:{os.environ.get('LOCAL_RANK', '0')}"
+            if torch.cuda.is_available()
+            else "cpu"
+        )
+        build_frustum_depth_cache(
+            args.shard_dir,
+            args.depth_ckpt,
+            args.dinov2_model_path,
+            depth_cache_subdir=args.depth_cache_subdir,
+            mask_non_overlap=bool(args.mask_non_overlap),
+            batch_size=args.batch_size,
+            rank=rk,
+            world_size=ws,
+            device=dev,
+        )
+        print(f"[RoPE3D-VLA] rank {rk}/{ws} finished Frustum depth cache", flush=True)
         return
     if args.output_dir is None:
         raise ValueError("--output-dir is required for training")

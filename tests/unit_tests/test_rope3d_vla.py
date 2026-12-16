@@ -328,7 +328,7 @@ def test_parse_roles_shard_cache_and_dataset(tmp_path: Path) -> None:
     assert float(ds_aug.text_embeds.abs().max()) > 0.0
     # Verify cached shard tensors were not mutated in-place.
     sid_last, loc_last = ds_aug.index[-1]
-    cached_sh, _ = ds_aug._get(sid_last)
+    cached_sh, *_ = ds_aug._get(sid_last)
     assert cached_sh["scene_valid"][loc_last][64:].any()
     assert float(cached_sh["conf"][loc_last][64:].max()) > 0.0
     for kw in (
@@ -1014,3 +1014,201 @@ def test_reproject_s_rel_from_keyframe_exact_and_oob() -> None:
         ).warp_cached_vlm_s
         is True
     )
+
+
+def test_tie_text_proj_text_rope1d_and_entity_rand(tmp_path: Path) -> None:
+    """Verify tied projection, shift-invariant 1D-RoPE text order, entity rand, and depth cache."""
+    from evaluations.cross_sim import eval_rope3d_vla_closed_loop as ev
+    from examples.sft import train_rope3d_vla as tr
+    from rlinf.models.embodiment.rope3d_vla import (
+        RoPE3DActionDiT,
+        RoPE3DShardDataset,
+        RoPE3DVlaConfig,
+        TextOrderBlock,
+    )
+
+    # 1. TextOrderBlock is strictly shift-invariant and NaN-safe when all tokens are masked.
+    blk = TextOrderBlock(dim=32, heads=4).eval()
+    torch.nn.init.normal_(blk.proj.weight, std=0.1)
+    torch.manual_seed(0)
+    toks = torch.randn(1, 4, 32)
+    x_a = torch.zeros(1, 12, 32)
+    v_a = torch.zeros(1, 12, dtype=torch.bool)
+    x_a[:, 1:5], v_a[:, 1:5] = toks, True
+    x_b = torch.zeros(1, 12, 32)
+    v_b = torch.zeros(1, 12, dtype=torch.bool)
+    x_b[:, 6:10], v_b[:, 6:10] = toks, True
+    assert torch.allclose(blk(x_a, v_a)[:, 1:5], blk(x_b, v_b)[:, 6:10], atol=1e-5)
+    out_empty = blk(x_a, torch.zeros_like(v_a))
+    assert torch.isfinite(out_empty).all()
+
+    # 2. RoPE3DActionDiT with tie_text_proj=True + use_text_rope1d=True + full ctx drop.
+    cfg = RoPE3DVlaConfig(
+        dim=32,
+        depth=2,
+        heads=4,
+        text_dim=16,
+        action_horizon=4,
+        num_t_samples=2,
+        use_obs_axes=False,
+        tie_text_proj=True,
+        use_text_rope1d=True,
+        text_ctx_drop_prob=1.0,
+    )
+    model = RoPE3DActionDiT(cfg).train()
+    assert isinstance(model.firewall.sem_branch, torch.nn.LayerNorm)
+    obs = {
+        "p_scene": torch.randn(2, 16, 3) * 0.2,
+        "n_scene": torch.nn.functional.normalize(torch.randn(2, 16, 3), dim=-1),
+        "log_rho": torch.zeros(2, 16, 1),
+        "conf": torch.ones(2, 16, 1),
+        "scene_valid": torch.ones(2, 16, dtype=torch.bool),
+        "s_rel": torch.randn(2, 16, 8),
+        "t_txt": torch.randn(2, 8, 16),
+        "text_valid_mask": torch.ones(2, 8, dtype=torch.bool),
+        "p_ee": torch.zeros(2, 1, 3),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3).expand(2, 1, 3, 3).clone(),
+        "grip": torch.ones(2, 1, 1) * 0.5,
+        "prev_delta": torch.zeros(2, 1, 9),
+    }
+    loss, _ = model.compute_loss(obs, torch.zeros(2, 4, 10))
+    assert torch.isfinite(loss)
+    model.eval()
+    act = model.sample_actions(obs, num_steps=2)
+    assert act.shape == (2, 4, 10) and torch.isfinite(act).all()
+
+    # 3. Entity-span randomization & depth_cache_subdir override in RoPE3DShardDataset.
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ds_dir = tmp_path / "ds"
+    ep = ds_dir / "episodes" / "ep_0000"
+    ep.mkdir(parents=True)
+    t_len, hw = 10, (16, 16)
+    st = np.zeros((t_len, 8), dtype=np.float32)
+    st[:, 7] = 0.08
+    ac = np.zeros((t_len, 10), dtype=np.float32)
+    ac[:, 3], ac[:, 7] = 1.0, 1.0
+    pq.write_table(
+        pa.table({"observation.state": st.tolist(), "action": ac.tolist()}),
+        ep / "episode.parquet",
+    )
+    (ep / "meta.json").write_text(
+        json.dumps({"prompt": "Pick up the red mug and place it on the blue plate."}),
+        encoding="utf-8",
+    )
+    ee7 = np.tile(
+        np.array([0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0], dtype=np.float32), (t_len, 1)
+    )
+    c2b = np.tile(np.eye(4, dtype=np.float32), (t_len, 1, 1))
+    intr = np.array([32.0, 32.0, 8.0, 8.0], dtype=np.float32)
+    dmm = np.full((t_len, *hw), 600, dtype=np.uint16)
+    seg = np.zeros((t_len, *hw), dtype=np.uint8)
+    seg[:, 4:8, 4:8], seg[:, 8:12, 8:12] = SEG_TARGET, SEG_DEST
+    np.savez_compressed(
+        ep / "geometry_gt.npz",
+        ee_pose_base=ee7,
+        wrist_depth_mm=dmm,
+        wrist_seg=seg,
+        wrist_cam2base_cv=c2b,
+        wrist_intrinsics=intr,
+        primary_depth_mm=dmm,
+        primary_seg=seg,
+        primary_cam2base_cv=c2b,
+        primary_intrinsics=intr,
+    )
+    sh_dir = tmp_path / "shards"
+    tr.build_shard_cache([ds_dir], sh_dir, shard_size=8, max_text_tokens=16)
+    ds_ref = RoPE3DShardDataset(sh_dir, entity_rand_prob=0.0)
+    ds_rnd = RoPE3DShardDataset(sh_dir, entity_rand_prob=1.0)
+    s_ref, s_rnd = ds_ref[0], ds_rnd[0]
+    pi = ds_ref.parsed[0]
+    assert pi["target_indices"] and pi["dest_indices"]
+    # Verbs untouched; entity spans randomized with identical code per span and preserved norm.
+    verb_idx = 0
+    assert torch.allclose(s_ref["t_txt"][verb_idx], s_rnd["t_txt"][verb_idx])
+    for span in (pi["target_indices"], pi["dest_indices"]):
+        span_t = s_rnd["t_txt"][span]
+        assert not torch.allclose(span_t, s_ref["t_txt"][span])
+        if len(span) > 1:
+            assert torch.allclose(span_t[0], span_t[1], atol=1e-5)
+        ref_n = s_ref["t_txt"][span].norm(dim=-1).mean()
+        assert torch.isclose(span_t[0].norm(), ref_n, rtol=1e-4)
+
+    # Depth cache override replaces p_scene and scene_valid cleanly.
+    dc = sh_dir / "frustum_v3_test"
+    dc.mkdir()
+    sh0 = torch.load(sh_dir / "shard_0000.pt", map_location="cpu", weights_only=False)
+    n_rows, n_tok = sh0["p_scene"].shape[:2]
+    fake_p = torch.full((n_rows, n_tok, 3), 0.42, dtype=torch.float16)
+    fake_v = torch.zeros((n_rows, n_tok), dtype=torch.bool)
+    fake_v[:, :4] = True
+    torch.save(
+        {
+            "p_scene": fake_p,
+            "n_scene": sh0["n_scene"],
+            "log_rho": sh0["log_rho"],
+            "conf": sh0["conf"],
+            "scene_valid": fake_v,
+        },
+        dc / "depth_shard_0000.pt",
+    )
+    ds_dc = RoPE3DShardDataset(sh_dir, depth_cache_subdir="frustum_v3_test")
+    s_dc = ds_dc[0]
+    assert torch.allclose(s_dc["p_scene"], torch.full((n_tok, 3), 0.42), atol=1e-2)
+    assert int(s_dc["scene_valid"].sum().item()) == 4
+
+    # CLI flags parse cleanly.
+    targs = tr.parse_args(
+        [
+            "--shard-dir",
+            "/tmp/s",
+            "--tie-text-proj",
+            "--use-text-rope1d",
+            "--entity-rand-prob",
+            "0.75",
+            "--depth-cache-subdir",
+            "frustum_v3",
+        ]
+    )
+    assert (
+        targs.tie_text_proj and targs.use_text_rope1d and targs.entity_rand_prob == 0.75
+    )
+    eargs = ev.parse_args(
+        [
+            "--env",
+            "mujoco_dp",
+            "--ckpt",
+            "/tmp/c",
+            "--vlm-model-path",
+            "/tmp/v7",
+            "--text-embed-vlm-path",
+            "/tmp/v3",
+            "--out-json",
+            "/tmp/o.json",
+        ]
+    )
+    assert eargs.text_embed_vlm_path == Path("/tmp/v3")
+
+    # Batched upsample_frustum_outputs (B=2) matches mask_non_overlap=True/False cleanly.
+    from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
+        upsample_frustum_outputs,
+    )
+
+    dm_lr = torch.ones((2, 1, 4, 4), dtype=torch.float32) * 0.5
+    nc_lr = torch.zeros((2, 3, 4, 4), dtype=torch.float32)
+    nc_lr[:, 2] = 1.0
+    cf_lr = torch.ones((2, 1, 4, 4), dtype=torch.float32)
+    ov_lr = torch.zeros((2, 1, 4, 4), dtype=torch.bool)
+    ov_lr[:, :, :, :2] = True
+    dm_raw, nc_raw, cf_raw = upsample_frustum_outputs(
+        dm_lr, nc_lr, cf_lr, ov_lr, (8, 8), mask_non_overlap=False
+    )
+    dm_msk, nc_msk, cf_msk = upsample_frustum_outputs(
+        dm_lr, nc_lr, cf_lr, ov_lr, (8, 8), mask_non_overlap=True
+    )
+    assert dm_raw.shape == (2, 8, 8) and nc_raw.shape == (2, 3, 8, 8)
+    assert torch.allclose(dm_msk[:, :, :4], torch.full((2, 8, 4), 0.5), atol=1e-5)
+    assert float(dm_msk[:, :, 4:].abs().max()) == 0.0
+    assert float(cf_msk[:, :, 4:].abs().max()) == 0.0
+    assert torch.allclose(nc_msk[:, 2, :, :4], torch.ones((2, 8, 4)), atol=1e-5)

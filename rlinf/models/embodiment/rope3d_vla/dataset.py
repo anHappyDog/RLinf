@@ -843,6 +843,186 @@ def build_vlm_s_cache(
         torch.save(s_out, out_root / f"s_rel_shard_{sid:04d}.pt")
 
 
+@torch.inference_mode()
+def build_frustum_depth_cache(
+    shard_dir: str | Path,
+    depth_ckpt: str | Path,
+    dinov2_model_path: str | Path,
+    *,
+    depth_cache_subdir: str,
+    mask_non_overlap: bool = False,
+    batch_size: int = 16,
+    rank: int = 0,
+    world_size: int = 1,
+    device: str = "cuda:0",
+) -> None:
+    """Precompute ``FrustumDepthHead`` 3D tokens for sensor-substitution fine-tuning."""
+    from transformers import AutoModel
+
+    from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
+        FrustumDepthConfig,
+        FrustumDepthHead,
+        build_frustum_cost_volume,
+        compute_ref_affinity_3x3,
+        upsample_frustum_outputs,
+    )
+
+    root = Path(shard_dir).expanduser().resolve()
+    out_root = root / depth_cache_subdir
+    out_root.mkdir(parents=True, exist_ok=True)
+    mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    wg, eg = tuple(mf["wrist_grid"]), tuple(mf["ext_grid"])
+    ntok = wg[0] * wg[1] + eg[0] * eg[1]
+    dev = torch.device(device)
+
+    ck = Path(depth_ckpt).expanduser().resolve()
+    c_root = ck.parent if ck.is_file() else ck
+    if (c_root / "actor").is_dir():
+        c_root = c_root / "actor"
+    cfg_p = c_root / "config.json"
+    fcfg = (
+        FrustumDepthConfig.from_dict(json.loads(cfg_p.read_text("utf-8")))
+        if cfg_p.is_file()
+        else FrustumDepthConfig()
+    )
+    w_p = ck if ck.is_file() else (c_root / "model.pt")
+    if not w_p.is_file():
+        w_p = c_root / "model_state_dict" / "full_weights.pt"
+    fhead = FrustumDepthHead(fcfg).to(dev).eval()
+    raw_sd = torch.load(w_p, map_location="cpu", weights_only=True)
+    fhead.load_state_dict({k.removeprefix("module."): v for k, v in raw_sd.items()})
+    dino = (
+        AutoModel.from_pretrained(str(Path(dinov2_model_path).expanduser().resolve()))
+        .to(dev)
+        .eval()
+    )
+    mu = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
+    sd_t = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
+    dh, dw = fcfg.dino_hw
+    gh, gw = dh // 14, dw // 14
+    bs = max(1, int(batch_size))
+
+    for sid in range(rank, len(mf["shards"]), world_size):
+        out_p = out_root / f"depth_shard_{sid:04d}.pt"
+        sh = torch.load(
+            root / mf["shards"][sid]["file"], map_location="cpu", weights_only=False
+        )
+        n_rows = int(sh["prompt_id"].shape[0])
+        p_out = torch.zeros((n_rows, ntok, 3), dtype=torch.float16)
+        n_out = torch.zeros((n_rows, ntok, 3), dtype=torch.float16)
+        r_out = torch.zeros((n_rows, ntok, 1), dtype=torch.float16)
+        c_out = torch.zeros((n_rows, ntok, 1), dtype=torch.float16)
+        v_out = torch.zeros((n_rows, ntok), dtype=torch.bool)
+        by_ep: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for i in range(n_rows):
+            by_ep[(sh["episode_dir"][i], sh["ext_cam"][i])].append(i)
+        for (ep_s, ecam), idxs in by_ep.items():
+            steps = [int(sh["step_idx"][i]) for i in idxs]
+            wf = _read_frames(Path(ep_s) / "wrist_rgb.mp4", steps)
+            ef = _read_frames(Path(ep_s) / f"{ecam}_rgb.mp4", steps)
+            with np.load(Path(ep_s) / "geometry_gt.npz") as geo:
+                wc_all = np.asarray(geo["wrist_cam2base_cv"], dtype=np.float32)
+                wi_all = np.asarray(geo["wrist_intrinsics"], dtype=np.float32)
+                ec_all = np.asarray(geo[f"{ecam}_cam2base_cv"], dtype=np.float32)
+                ei_all = np.asarray(geo[f"{ecam}_intrinsics"], dtype=np.float32)
+            for off in range(0, len(idxs), bs):
+                ch_i = idxs[off : off + bs]
+                b = len(ch_i)
+                st_b = [int(sh["step_idx"][i]) for i in ch_i]
+                rgbs = np.stack(
+                    [np.stack([wf[st], ef[st]], axis=0) for st in st_b], axis=0
+                )
+                ho, wo = int(rgbs.shape[2]), int(rgbs.shape[3])
+                x = (
+                    torch.from_numpy(rgbs)
+                    .reshape(b * 2, ho, wo, 3)
+                    .permute(0, 3, 1, 2)
+                    .to(dev)
+                    .float()
+                    / 255.0
+                )
+                x = F.interpolate(x, (dh, dw), mode="bicubic", antialias=True).clamp(
+                    0, 1
+                )
+                with torch.amp.autocast(
+                    dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"
+                ):
+                    tok = dino(pixel_values=(x - mu) / sd_t).last_hidden_state[:, 1:]
+                feats = F.normalize(
+                    tok.float().transpose(1, 2).reshape(b, 2, -1, gh, gw), dim=2
+                )
+                wi_b = np.stack(
+                    [wi_all[st] if wi_all.ndim == 2 else wi_all for st in st_b]
+                )
+                ei_b = np.stack(
+                    [ei_all[st] if ei_all.ndim == 2 else ei_all for st in st_b]
+                )
+                intrs = torch.from_numpy(np.stack([wi_b, ei_b], axis=1)).to(dev)
+                c2bs = torch.from_numpy(
+                    np.stack([wc_all[st_b], ec_all[st_b]], axis=1)
+                ).to(dev)
+                dms, nbs, cfs = [], [], []
+                for vi in (0, 1):
+                    dr = (0.08, 1.5) if vi == 0 else (0.25, 2.5)
+                    vol, ld, _ = build_frustum_cost_volume(
+                        feats,
+                        intrs,
+                        c2bs,
+                        ref_idx=vi,
+                        src_indices=[1 - vi],
+                        orig_hw=(ho, wo),
+                        depth_range=dr,
+                        num_planes=fcfg.num_planes,
+                    )
+                    raf = (
+                        compute_ref_affinity_3x3(feats[:, vi])
+                        if fcfg.affinity_agg_passes > 0
+                        else None
+                    )
+                    pred = fhead(vol, ld, ref_affinity=raf)
+                    dm, nc, cf = upsample_frustum_outputs(
+                        pred["depth_m"],
+                        pred["normal_cam"],
+                        pred["confidence"],
+                        pred["overlap_mask"],
+                        (ho, wo),
+                        mask_non_overlap=mask_non_overlap,
+                    )
+                    nb = torch.einsum(
+                        "bhwc,bjc->bhwj",
+                        F.normalize(nc, dim=1, eps=1e-6).permute(0, 2, 3, 1),
+                        c2bs[:, vi, :3, :3],
+                    )
+                    dms.append(dm)
+                    nbs.append(nb)
+                    cfs.append(cf)
+                for bi, row_i in enumerate(ch_i):
+                    tk = lift_multiview_depth_to_tokens(
+                        [dms[0][bi], dms[1][bi]],
+                        [c2bs[bi, 0], c2bs[bi, 1]],
+                        [intrs[bi, 0], intrs[bi, 1]],
+                        grid_sizes=(wg, eg),
+                        normals_base=[nbs[0][bi], nbs[1][bi]],
+                        confidences=[cfs[0][bi], cfs[1][bi]],
+                        device=dev,
+                    )
+                    p_out[row_i] = tk["p_scene"].half().cpu()
+                    n_out[row_i] = tk["n_scene"].half().cpu()
+                    r_out[row_i] = tk["log_rho"].half().cpu()
+                    c_out[row_i] = tk["conf"].half().cpu()
+                    v_out[row_i] = tk["scene_valid"].cpu()
+        torch.save(
+            {
+                "p_scene": p_out,
+                "n_scene": n_out,
+                "log_rho": r_out,
+                "conf": c_out,
+                "scene_valid": v_out,
+            },
+            out_p,
+        )
+
+
 class TaskBalancedSampler(Sampler[int]):
     """Deterministic DDP-safe sampler balancing each epoch evenly across task groups."""
 
@@ -907,7 +1087,9 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         conf_drop_prob: float = 0.0,
         ext_drop_prob: float = 0.0,
         text_drop_prob: float = 0.0,
+        entity_rand_prob: float = 0.0,
         s_rel_subdir: str | None = None,
+        depth_cache_subdir: str | None = None,
         cache_shards: int = 8,
     ) -> None:
         if grounding_mode not in ("oracle_role", "live_vlm_s"):
@@ -918,6 +1100,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             or not (0.0 <= conf_drop_prob <= 1.0)
             or not (0.0 <= ext_drop_prob <= 1.0)
             or not (0.0 <= text_drop_prob <= 1.0)
+            or not (0.0 <= entity_rand_prob <= 1.0)
         ):
             raise ValueError("Invalid augmentation parameters")
         self.root, self.grounding_mode = (
@@ -925,6 +1108,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             grounding_mode,
         )
         self.s_rel_root = self.root / s_rel_subdir if s_rel_subdir else self.root
+        self.depth_root = self.root / depth_cache_subdir if depth_cache_subdir else None
         self.oracle_noise_std, self.cache_shards = (
             float(oracle_noise_std),
             max(1, cache_shards),
@@ -933,6 +1117,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         self.conf_drop_prob = float(conf_drop_prob)
         self.ext_drop_prob = float(ext_drop_prob)
         self.text_drop_prob = float(text_drop_prob)
+        self.entity_rand_prob = float(entity_rand_prob)
         self.manifest = json.loads(
             (self.root / "manifest.json").read_text(encoding="utf-8")
         )
@@ -952,11 +1137,13 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             for loc, gid in enumerate(sm["group_ids"]):
                 self.group_indices[int(gid)].append(len(self.index))
                 self.index.append((sid, loc))
-        self._cache: OrderedDict[int, tuple[dict[str, Any], torch.Tensor | None]] = (
-            OrderedDict()
-        )
+        self._cache: OrderedDict[
+            int, tuple[dict[str, Any], torch.Tensor | None, dict[str, Any] | None]
+        ] = OrderedDict()
 
-    def _get(self, sid: int) -> tuple[dict[str, Any], torch.Tensor | None]:
+    def _get(
+        self, sid: int
+    ) -> tuple[dict[str, Any], torch.Tensor | None, dict[str, Any] | None]:
         if sid in self._cache:
             self._cache.move_to_end(sid)
             return self._cache[sid]
@@ -974,21 +1161,31 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             if self.grounding_mode == "live_vlm_s"
             else None
         )
-        self._cache[sid] = (sh, sr)
+        dp = (
+            torch.load(
+                self.depth_root / f"depth_shard_{sid:04d}.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            if self.depth_root is not None
+            else None
+        )
+        self._cache[sid] = (sh, sr, dp)
         while len(self._cache) > self.cache_shards:
             self._cache.popitem(last=False)
-        return sh, sr
+        return sh, sr, dp
 
     def __len__(self) -> int:
         return len(self.index)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         sid, loc = self.index[idx]
-        sh, s_sh = self._get(sid)
+        sh, s_sh, d_sh = self._get(sid)
         pid = int(sh["prompt_id"][loc])
         t_txt, t_val = self.text_embeds[pid].float(), self.text_valid[pid]
+        pi = self.parsed[pid]
         if self.grounding_mode == "oracle_role":
-            seg, pi = sh["seg_ids"][loc], self.parsed[pid]
+            seg = sh["seg_ids"][loc]
             s_rel = torch.full(
                 (seg.shape[0], int(t_txt.shape[0])), -2.0, dtype=torch.float32
             )
@@ -1003,9 +1200,12 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         else:
             assert s_sh is not None
             s_rel = s_sh[loc].float()
-        p_scene = sh["p_scene"][loc].float()
-        conf = sh["conf"][loc].float()
-        scene_valid = sh["scene_valid"][loc]
+        geom_src = d_sh if d_sh is not None else sh
+        p_scene = geom_src["p_scene"][loc].float()
+        n_scene = geom_src["n_scene"][loc].float()
+        log_rho = geom_src["log_rho"][loc].float()
+        conf = geom_src["conf"][loc].float()
+        scene_valid = geom_src["scene_valid"][loc]
         if self.depth_noise_std_m > 0.0:
             nw = min(self.n_wrist, int(p_scene.shape[0]))
             bias = torch.zeros_like(p_scene)
@@ -1027,6 +1227,18 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             conf = conf.clone()
             scene_valid[self.n_wrist :] = False
             conf[self.n_wrist :] = 0.0
+        if (
+            self.entity_rand_prob > 0.0
+            and float(torch.rand(())) < self.entity_rand_prob
+        ):
+            t_txt = t_txt.clone()
+            for span in (pi["target_indices"], pi["dest_indices"]):
+                if not span:
+                    continue
+                idx_t = torch.tensor(span, dtype=torch.long)
+                mean_n = t_txt[idx_t].norm(dim=-1).mean().clamp_min(1e-3)
+                code = F.normalize(torch.randn((1, t_txt.shape[-1])), dim=-1) * mean_n
+                t_txt[idx_t] = code
         if self.text_drop_prob > 0.0:
             keep = (torch.rand((int(t_txt.shape[0]), 1)) >= self.text_drop_prob).to(
                 t_txt.dtype
@@ -1034,8 +1246,8 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             t_txt = t_txt * keep
         return {
             "p_scene": p_scene,
-            "n_scene": sh["n_scene"][loc].float(),
-            "log_rho": sh["log_rho"][loc].float(),
+            "n_scene": n_scene,
+            "log_rho": log_rho,
             "conf": conf,
             "scene_valid": scene_valid,
             "s_rel": s_rel,

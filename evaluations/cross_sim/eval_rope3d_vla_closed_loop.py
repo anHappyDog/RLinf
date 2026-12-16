@@ -112,32 +112,20 @@ def _upsample_frustum_outputs(
     *,
     mask_non_overlap: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Upsample frustum predictions, using normalized masked bilinear if requested."""
-    from torch.nn import functional as F
+    """Single-item wrapper around ``upsample_frustum_outputs``."""
+    from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
+        upsample_frustum_outputs,
+    )
 
-    if not mask_non_overlap:
-        dm = F.interpolate(depth_m, hw, mode="bilinear", align_corners=False)[0, 0]
-        nc = F.interpolate(normal_cam, hw, mode="bilinear", align_corners=False)[0]
-        cf = F.interpolate(confidence, hw, mode="bilinear", align_corners=False)[0, 0]
-        return dm, nc, cf
-    ov_lr = overlap_mask.to(dtype=depth_m.dtype)
-    ov = F.interpolate(ov_lr, hw, mode="nearest")[0, 0] > 0.5
-    den = F.interpolate(ov_lr, hw, mode="bilinear", align_corners=False)[0, 0]
-    ok = ov & (den > 1e-6)
-    safe_den = den.clamp_min(1e-6)
-    dm_num = F.interpolate(depth_m * ov_lr, hw, mode="bilinear", align_corners=False)[
-        0, 0
-    ]
-    nc_num = F.interpolate(
-        normal_cam * ov_lr, hw, mode="bilinear", align_corners=False
-    )[0]
-    cf_num = F.interpolate(
-        confidence * ov_lr, hw, mode="bilinear", align_corners=False
-    )[0, 0]
-    dm = torch.where(ok, dm_num / safe_den, torch.zeros_like(dm_num))
-    nc = torch.where(ok[None], nc_num / safe_den[None], torch.zeros_like(nc_num))
-    cf = torch.where(ok, cf_num / safe_den, torch.zeros_like(cf_num))
-    return dm, nc, cf
+    dm, nc, cf = upsample_frustum_outputs(
+        depth_m,
+        normal_cam,
+        confidence,
+        overlap_mask,
+        hw,
+        mask_non_overlap=mask_non_overlap,
+    )
+    return dm[0], nc[0], cf[0]
 
 
 class DepthAdapter:
@@ -294,10 +282,11 @@ class RoPE3DClosedLoopAgent:
         self.model.load_state_dict(
             {e3m._strip_key(k): v for k, v in sd.items()}, strict=True
         )
-        if cfg.text_dim > 256 and args.vlm_model_path is None:
+        txt_vlm = getattr(args, "text_embed_vlm_path", None) or args.vlm_model_path
+        if cfg.text_dim > 256 and txt_vlm is None:
             raise ValueError(
                 f"Checkpoint text_dim={cfg.text_dim} requires --vlm-model-path "
-                "to avoid silent random hash text embeddings"
+                "or --text-embed-vlm-path to avoid silent random hash text embeddings"
             )
         self.depth = DepthAdapter(
             args.depth_source,
@@ -348,9 +337,13 @@ class RoPE3DClosedLoopAgent:
 
     def _get_text(self, prompt: str) -> dict[str, Any]:
         if prompt not in self._text_cache:
+            txt_vlm = (
+                getattr(self.args, "text_embed_vlm_path", None)
+                or self.args.vlm_model_path
+            )
             tc = extract_vlm_text_embeddings(
                 [prompt],
-                vlm_model_path=self.args.vlm_model_path,
+                vlm_model_path=txt_vlm,
                 max_tokens=self.args.max_text_tokens,
                 fallback_dim=self.model.config.text_dim,
             )
@@ -1173,6 +1166,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--shuffle-source", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
     )
     ap.add_argument("--vlm-model-path", type=Path, default=None)
+    ap.add_argument("--text-embed-vlm-path", type=Path, default=None)
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--vlm-refresh-every", type=int, default=4)
     ap.add_argument("--warp-cached-vlm-s", action="store_true")

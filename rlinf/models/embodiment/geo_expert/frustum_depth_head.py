@@ -484,3 +484,36 @@ def compute_frustum_loss(
         "depth_l1_mm": l1_mm.detach(),
         "normal_deg": n_deg.detach(),
     }
+
+
+def upsample_frustum_outputs(
+    depth_m: torch.Tensor,
+    normal_cam: torch.Tensor,
+    confidence: torch.Tensor,
+    overlap_mask: torch.Tensor,
+    hw: tuple[int, int],
+    *,
+    mask_non_overlap: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Upsample frustum predictions ``[B, ...]`` with optional normalized overlap masking."""
+    if not mask_non_overlap:
+        dm = F.interpolate(depth_m, hw, mode="bilinear", align_corners=False)[:, 0]
+        nc = F.interpolate(normal_cam, hw, mode="bilinear", align_corners=False)
+        cf = F.interpolate(confidence, hw, mode="bilinear", align_corners=False)[:, 0]
+        return dm, nc, cf
+    ov_lr = overlap_mask.to(dtype=depth_m.dtype)
+    ov = F.interpolate(ov_lr, hw, mode="nearest")[:, 0] > 0.5
+    den = F.interpolate(ov_lr, hw, mode="bilinear", align_corners=False)[:, 0]
+    ok = ov & (den > 1e-6)
+    safe_den = den.clamp_min(1e-6)
+    dm_num = F.interpolate(depth_m * ov_lr, hw, mode="bilinear", align_corners=False)[
+        :, 0
+    ]
+    nc_num = F.interpolate(normal_cam * ov_lr, hw, mode="bilinear", align_corners=False)
+    cf_num = F.interpolate(
+        confidence * ov_lr, hw, mode="bilinear", align_corners=False
+    )[:, 0]
+    dm = torch.where(ok, dm_num / safe_den, torch.zeros_like(dm_num))
+    nc = torch.where(ok[:, None], nc_num / safe_den[:, None], torch.zeros_like(nc_num))
+    cf = torch.where(ok, cf_num / safe_den, torch.zeros_like(cf_num))
+    return dm, nc, cf

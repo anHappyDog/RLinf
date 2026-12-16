@@ -36,6 +36,8 @@ class RoPE3DVlaConfig:
     use_obs_axes: bool = True
     use_text_pos: bool = False
     text_ctx_drop_prob: float = 0.0
+    tie_text_proj: bool = False
+    use_text_rope1d: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -238,13 +240,18 @@ def lift_multiview_depth_to_tokens(
 class VisualFirewallFusion(nn.Module):
     """Absolute-gated Visual Firewall with separate LayerNorm geom/semantic branches."""
 
-    def __init__(self, dim: int, text_dim: int) -> None:
+    def __init__(self, dim: int, text_dim: int, *, tie_text_proj: bool = False) -> None:
         super().__init__()
+        self.tie_text_proj = bool(tie_text_proj)
         self.fg_bias = nn.Parameter(torch.tensor(0.5))
         self.log_fg_temp = nn.Parameter(torch.tensor(math.log(0.5)))
         self.log_sem_temp = nn.Parameter(torch.zeros(1))
-        self.t_bg = nn.Parameter(torch.randn(1, 1, text_dim) * 0.02)
-        self.geom_branch, self.sem_branch = _ln_mlp(10, dim), _ln_mlp(text_dim, dim)
+        sem_in = dim if self.tie_text_proj else text_dim
+        self.t_bg = nn.Parameter(torch.randn(1, 1, sem_in) * 0.02)
+        self.geom_branch = _ln_mlp(10, dim)
+        self.sem_branch: nn.Module = (
+            nn.LayerNorm(dim) if self.tie_text_proj else _ln_mlp(text_dim, dim)
+        )
 
     def compute_gate(
         self, s_rel: torch.Tensor, text_valid: torch.Tensor
@@ -298,6 +305,41 @@ class RoPE3D(nn.Module):
         return x * cos.to(x.dtype) + xr * sin.to(x.dtype)
 
 
+class TextOrderBlock(nn.Module):
+    """Single shift-invariant 1D-RoPE self-attention layer for static text tokens."""
+
+    def __init__(self, dim: int, heads: int) -> None:
+        super().__init__()
+        self.heads, self.hdim = heads, dim // heads
+        inv_f = 1.0 / (
+            10000.0 ** (torch.arange(0, self.hdim, 2, dtype=torch.float64) / self.hdim)
+        )
+        self.register_buffer("inv_freq", inv_f, persistent=False)
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.qn = nn.RMSNorm(self.hdim, eps=1e-6)
+        self.kn = nn.RMSNorm(self.hdim, eps=1e-6)
+        self.proj = nn.Linear(dim, dim)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Contextualize Path-B text tokens with relative 1D-RoPE order."""
+        b, m, d = x.shape
+        pos = torch.arange(m, device=x.device, dtype=torch.float64)[:, None]
+        ang = pos * self.inv_freq[None, :]
+        cos = ang.cos().to(x.dtype).repeat_interleave(2, -1)[None, None]
+        sin = ang.sin().to(x.dtype).repeat_interleave(2, -1)[None, None]
+        q, k, v = self.qkv(self.norm(x)).view(b, m, 3, self.heads, self.hdim).unbind(2)
+        q = RoPE3D.apply(self.qn(q).transpose(1, 2), cos, sin).to(v.dtype)
+        k = RoPE3D.apply(self.kn(k).transpose(1, 2), cos, sin).to(v.dtype)
+        safe_v = valid | ~valid.any(dim=-1, keepdim=True)
+        amask = None if bool(safe_v.all()) else safe_v[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v.transpose(1, 2), attn_mask=amask)
+        delta = self.proj(out.transpose(1, 2).reshape(b, m, d))
+        return x + delta * valid[..., None].to(x.dtype)
+
+
 class DiTBlock(nn.Module):
     """AdaLN-Zero DiT block with QK-Norm, 3D RoPE, and SDPA FlashAttention."""
 
@@ -348,7 +390,9 @@ class RoPE3DActionDiT(nn.Module):
         act_scale = torch.ones(c.action_dim, dtype=torch.float32)
         act_scale[:3] = 20.0
         self.register_buffer("action_scale", act_scale, persistent=False)
-        self.firewall = VisualFirewallFusion(c.dim, c.text_dim)
+        self.firewall = VisualFirewallFusion(
+            c.dim, c.text_dim, tie_text_proj=c.tie_text_proj
+        )
         ee_dim = 22 if c.use_obs_axes else 16
         self.ee_proj, self.text_proj = (
             _ln_mlp(ee_dim, c.dim),
@@ -361,6 +405,7 @@ class RoPE3DActionDiT(nn.Module):
             if c.use_text_pos
             else None
         )
+        self.text_order = TextOrderBlock(c.dim, c.heads) if c.use_text_rope1d else None
         self.t_mlp = nn.Sequential(
             nn.Linear(256, c.dim), nn.SiLU(), nn.Linear(c.dim, c.dim)
         )
@@ -392,16 +437,16 @@ class RoPE3DActionDiT(nn.Module):
             (ps, p_norm, torch.log(p_norm + 1e-3), ns, obs["log_rho"], obs["conf"]),
             -1,
         )
-        ts = self.firewall(gm, obs["s_rel"], obs["t_txt"], tv) * sv[..., None].to(
-            ps.dtype
-        )
+        t_proj = self.text_proj(obs["t_txt"])
+        fw_txt = t_proj if self.config.tie_text_proj else obs["t_txt"]
+        ts = self.firewall(gm, obs["s_rel"], fw_txt, tv) * sv[..., None].to(ps.dtype)
         ee_in = (
             torch.cat((r6, obs["grip"], obs["prev_delta"], oe), -1)
             if self.config.use_obs_axes
             else torch.cat((r6, obs["grip"], obs["prev_delta"]), -1)
         )
         te = self.ee_proj(ee_in)
-        tt = self.text_proj(obs["t_txt"])
+        tt = t_proj
         if self.text_pos is not None:
             if m > self.text_pos.shape[1]:
                 raise ValueError(
@@ -412,6 +457,8 @@ class RoPE3DActionDiT(nn.Module):
         if self.training and self.config.text_ctx_drop_prob > 0.0:
             keep = torch.rand((b, m), device=dev) >= self.config.text_ctx_drop_prob
             tv_ctx = tv & keep
+        if self.text_order is not None:
+            tt = self.text_order(tt, tv_ctx)
         tt = tt * tv_ctx[..., None].to(ps.dtype)
         z_m = torch.zeros((b, m, 3), device=dev, dtype=ps.dtype)
         rc = torch.ones((b, n + ke + m), device=dev, dtype=torch.bool)
