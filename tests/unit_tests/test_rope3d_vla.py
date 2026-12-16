@@ -518,3 +518,222 @@ def test_default_param_count_and_train_eval_smoke(tmp_path: Path) -> None:
     )
     assert ch_o.shape == (8, 10) and ch_s.shape == (8, 10)
     assert float(np.abs(ch_o - ch_s).max()) > 1e-5
+
+
+def test_vlm_head_profile_joint_scale_and_calibration(tmp_path: Path) -> None:
+    """Calibrated head profile isolates target heads, avoids stopword blowup, and validates inputs."""
+    import types
+
+    from rlinf.models.embodiment.rope3d_vla import (
+        VlmHeadProfile,
+        extract_vlm_s_for_views,
+        load_vlm_head_profile,
+        score_vlm_grounding_heads,
+    )
+
+    with pytest.raises(ValueError, match="non-empty"):
+        VlmHeadProfile(heads=())
+    with pytest.raises(ValueError, match="Invalid"):
+        VlmHeadProfile(heads=((-1, 0),))
+    with pytest.raises(ValueError, match="Invalid"):
+        VlmHeadProfile(heads=((True, 0),))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid"):
+        VlmHeadProfile.from_dict({"heads": [[2.9, 1]]})
+    with pytest.raises(ValueError, match="joint_scale"):
+        VlmHeadProfile.from_dict({"heads": [[2, 1]], "joint_scale": "false"})
+
+    # Calibration head scoring picks the exact head attending to target_mask.
+    ap = torch.full((4, 3, 4, 4), 1.0 / 16.0)
+    an = torch.full((4, 3, 4, 4), 1.0 / 16.0)
+    mask = torch.zeros((4, 4), dtype=torch.bool)
+    mask[1:3, 1:3] = True
+    ap[2, 1, 1:3, 1:3] = 0.25
+    scores = score_vlm_grounding_heads(ap, an, mask)
+    assert scores.shape == (4, 3)
+    best = int(scores.reshape(-1).argmax().item())
+    assert (best // 3, best % 3) == (2, 1)
+    with pytest.raises(ValueError, match="target_mask"):
+        score_vlm_grounding_heads(ap, an, torch.zeros((4, 4), dtype=torch.bool))
+
+    # Mock VLM: 4 layers x 3 heads, 4 visual tokens (2x2), 2 user tokens (tok0=stopword, tok1=entity).
+    class _MockTok:
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return 99
+
+    class _MockProc:
+        tokenizer = _MockTok()
+
+        def apply_chat_template(self, msg, tokenize=False, add_generation_prompt=True):
+            return msg[0]["content"][1]["text"]
+
+        def __call__(self, text, images, return_tensors="pt"):
+            is_null = text[0] == "Describe the image."
+            # Layout: [img x 4 (id=10), sep (11), tok0, tok1, im_end (99)]
+            t_ids = [10, 10, 10, 10, 11, 20, 21, 99]
+            return types.SimpleNamespace(
+                data={
+                    "input_ids": torch.tensor([t_ids], dtype=torch.long),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                    "is_null": is_null,
+                },
+                to=lambda dev: {
+                    "input_ids": torch.tensor([t_ids], dtype=torch.long, device=dev),
+                    "image_grid_thw": torch.tensor(
+                        [[1, 2, 2]], dtype=torch.long, device=dev
+                    ),
+                    "is_null": is_null,
+                },
+            )
+
+    class _MockVlm(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.config = types.SimpleNamespace(
+                model_type="mock_vl",
+                image_token_id=10,
+                text_config=types.SimpleNamespace(
+                    num_hidden_layers=4, num_attention_heads=3
+                ),
+                vision_config=types.SimpleNamespace(spatial_merge_size=1),
+            )
+
+        def forward(
+            self, input_ids, image_grid_thw, is_null=False, **kwargs
+        ) -> types.SimpleNamespace:
+            attns = []
+            for l_i in range(4):
+                a = torch.full((1, 3, 8, 8), 0.25)
+                if not is_null:
+                    # Unselected noisy head with huge spurious peak at wrong patch 3
+                    a[0, 0, 5:7, 3] = 100.0
+                    # Selected grounding head (layer=2, head=1):
+                    # tok0 (stopword, idx 5): tiny 1e-3 ripple; tok1 (entity, idx 6): strong peak at patch 0
+                    if l_i == 2:
+                        a[0, 1, 5, 0] = 0.25 + 1e-3
+                        a[0, 1, 6, 0] = 0.90
+                        a[0, 1, 6, 1:4] = 0.03
+                attns.append(a)
+            return types.SimpleNamespace(attentions=tuple(attns))
+
+    vlm, proc = _MockVlm(), _MockProc()
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    prof = VlmHeadProfile(heads=((2, 1),), joint_scale=True, model_type="mock_vl")
+    p_file = tmp_path / "profile.json"
+    p_file.write_text(json.dumps(prof.to_dict()), encoding="utf-8")
+    loaded = load_vlm_head_profile(p_file)
+    assert loaded == prof
+
+    # With joint_scale=True: entity token (1) vastly dominates stopword token (0) at patch (0,0)
+    z_joint = extract_vlm_s_for_views(
+        vlm, proc, [rgb], "the mug", max_tokens=4, head_profile=loaded
+    )[0]
+    assert z_joint.shape == (2, 2, 4)
+    assert float(z_joint[0, 0, 1]) > 1.5
+    assert float(z_joint[0, 0, 0].abs()) < 0.2
+
+    # With joint_scale=False: stopword tiny 1e-3 ripple gets blown up to the same peak as entity!
+    prof_per_tok = VlmHeadProfile(
+        heads=((2, 1),), joint_scale=False, model_type="mock_vl"
+    )
+    z_per = extract_vlm_s_for_views(
+        vlm, proc, [rgb], "the mug", max_tokens=4, head_profile=prof_per_tok
+    )[0]
+    assert float(z_per[0, 0, 0]) > 1.4
+
+    # Backward compatibility: head_profile=None uses mid-layer all-head mean + per-token norm.
+    z_legacy = extract_vlm_s_for_views(
+        vlm, proc, [rgb], "the mug", max_tokens=4, head_profile=None
+    )[0]
+    assert z_legacy.shape == (2, 2, 4)
+    # Noisy head 0 dominates patch (1,1) = index 3 under legacy all-head mean.
+    assert float(z_legacy[1, 1, 0]) > 1.0 and float(z_legacy[1, 1, 1]) > 1.0
+
+    # Checkpoint -> Eval auto-load, CLI override, and train cache-vs-CLI mismatch check.
+    from evaluations.cross_sim import eval_rope3d_vla_closed_loop as ev
+    from examples.sft import train_rope3d_vla as tr
+
+    cfg_sm = RoPE3DVlaConfig(dim=64, depth=1, heads=4, text_dim=32, action_horizon=8)
+    ckpt_dir = tr.save_checkpoint(
+        tmp_path / "run",
+        10,
+        RoPE3DActionDiT(cfg_sm),
+        cfg_sm,
+        "live_vlm_s",
+        head_profile=prof,
+    )
+    assert (ckpt_dir / "actor" / "vlm_head_profile.json").is_file()
+    ag_auto = ev.RoPE3DClosedLoopAgent(
+        ev.parse_args(
+            [
+                "--env",
+                "mujoco_dp",
+                "--ckpt",
+                str(ckpt_dir),
+                "--grounding-mode",
+                "oracle_role",
+                "--device",
+                "cpu",
+                "--precision",
+                "fp32",
+                "--out-json",
+                str(tmp_path / "a.json"),
+            ]
+        )
+    )
+    assert ag_auto.head_profile == prof
+
+    alt_p = tmp_path / "alt_profile.json"
+    alt_prof = VlmHeadProfile(heads=((1, 2),), joint_scale=False, model_type="mock_vl")
+    alt_p.write_text(json.dumps(alt_prof.to_dict()), encoding="utf-8")
+    ag_ovr = ev.RoPE3DClosedLoopAgent(
+        ev.parse_args(
+            [
+                "--env",
+                "mujoco_dp",
+                "--ckpt",
+                str(ckpt_dir),
+                "--vlm-head-profile",
+                str(alt_p),
+                "--grounding-mode",
+                "oracle_role",
+                "--device",
+                "cpu",
+                "--precision",
+                "fp32",
+                "--out-json",
+                str(tmp_path / "b.json"),
+            ]
+        )
+    )
+    assert ag_ovr.head_profile == alt_prof
+
+    cache_dir = tmp_path / "s_cache"
+    cache_dir.mkdir()
+    (cache_dir / "vlm_head_profile.json").write_text(
+        json.dumps(prof.to_dict()), encoding="utf-8"
+    )
+    assert tr.resolve_train_head_profile("live_vlm_s", cache_dir, None) == prof
+    assert tr.resolve_train_head_profile("live_vlm_s", cache_dir, p_file) == prof
+    with pytest.raises(ValueError, match="disagrees"):
+        tr.resolve_train_head_profile("live_vlm_s", cache_dir, alt_p)
+
+    # Mismatched model_type and out-of-range head must raise ValueError.
+    with pytest.raises(ValueError, match="model_type"):
+        extract_vlm_s_for_views(
+            vlm,
+            proc,
+            [rgb],
+            "the mug",
+            max_tokens=4,
+            head_profile=VlmHeadProfile(heads=((2, 1),), model_type="other_vl"),
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        extract_vlm_s_for_views(
+            vlm,
+            proc,
+            [rgb],
+            "the mug",
+            max_tokens=4,
+            head_profile=VlmHeadProfile(heads=((9, 0),), model_type="mock_vl"),
+        )

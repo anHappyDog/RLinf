@@ -13,6 +13,7 @@ import os
 import re
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +212,93 @@ def extract_vlm_text_embeddings(
     return {"embeds": embs, "valid_mask": valid, "parsed": parsed, "text_dim": tdim}
 
 
+@dataclass(frozen=True)
+class VlmHeadProfile:
+    """Calibrated VLM text-to-vision grounding heads and normalization contract."""
+
+    heads: tuple[tuple[int, int], ...]
+    joint_scale: bool = True
+    model_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.heads:
+            raise ValueError("VlmHeadProfile.heads must be non-empty")
+        for pair in self.heads:
+            if (
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                    for v in pair
+                )
+            ):
+                raise ValueError(f"Invalid (layer, head) pair: {pair!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize profile to a JSON-compatible dictionary."""
+        return {
+            "heads": [[l_i, h_i] for l_i, h_i in self.heads],
+            "joint_scale": bool(self.joint_scale),
+            "model_type": self.model_type,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> VlmHeadProfile:
+        """Deserialize and validate profile from a dictionary."""
+        raw = data.get("heads")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("VlmHeadProfile requires a non-empty 'heads' list")
+        parsed: list[tuple[int, int]] = []
+        for item in raw:
+            if (
+                not isinstance(item, (list, tuple))
+                or len(item) != 2
+                or not all(
+                    isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                    for v in item
+                )
+            ):
+                raise ValueError(f"Invalid head entry: {item!r}")
+            parsed.append((item[0], item[1]))
+        js = data.get("joint_scale", True)
+        if not isinstance(js, bool):
+            raise ValueError(f"joint_scale must be bool, got {js!r}")
+        mt = data.get("model_type")
+        if mt is not None and not isinstance(mt, str):
+            raise ValueError(f"model_type must be str or None, got {mt!r}")
+        return cls(heads=tuple(parsed), joint_scale=js, model_type=mt)
+
+
+def load_vlm_head_profile(path: str | Path) -> VlmHeadProfile:
+    """Load and validate a ``VlmHeadProfile`` JSON file."""
+    data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return VlmHeadProfile.from_dict(data)
+
+
+def score_vlm_grounding_heads(
+    attn_prompt: torch.Tensor,
+    attn_null: torch.Tensor,
+    target_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute per-head target-vs-background z-contrast ``[L, H]`` for calibration."""
+    if attn_prompt.ndim != 4 or attn_null.shape != attn_prompt.shape:
+        raise ValueError("Expected matching [L, H, gh, gw] attention tensors")
+    mg = target_mask.to(device=attn_prompt.device, dtype=torch.bool)
+    if mg.shape != attn_prompt.shape[-2:] or not mg.any() or mg.all():
+        raise ValueError("target_mask must match [gh, gw] with both fg and bg pixels")
+    pp = attn_prompt.float()
+    pn = attn_null.float()
+    pp = pp / pp.sum((-2, -1), keepdim=True).clamp_min(1e-12)
+    pn = pn / pn.sum((-2, -1), keepdim=True).clamp_min(1e-12)
+    df = pp - pn
+    fg = df[:, :, mg].mean(-1)
+    bg = df[:, :, ~mg].mean(-1)
+    sd = df.flatten(-2).std(-1).clamp_min(1e-6)
+    return (fg - bg) / sd
+
+
 @torch.inference_mode()
 def extract_vlm_s_for_views(
     model: Any,
@@ -220,16 +308,30 @@ def extract_vlm_s_for_views(
     *,
     max_tokens: int = 32,
     null_prompt: str = NULL_PROMPT,
+    head_profile: VlmHeadProfile | None = None,
 ) -> list[torch.Tensor]:
-    """Run sink-removed mid-layer 1-step prefill ``text->vision`` scalar relevance."""
+    """Run sink-removed 1-step prefill ``text->vision`` scalar relevance."""
     from PIL import Image
 
     dev = next(model.parameters()).device
-    nl = int(getattr(model.config, "text_config", model.config).num_hidden_layers)
+    tcfg = getattr(model.config, "text_config", model.config)
+    nl = int(tcfg.num_hidden_layers)
+    nh = int(tcfg.num_attention_heads)
     sl, ms = (
         slice(nl // 3, (2 * nl) // 3),
         int(model.config.vision_config.spatial_merge_size),
     )
+    if head_profile is not None:
+        mt = getattr(model.config, "model_type", None)
+        if head_profile.model_type is not None and mt != head_profile.model_type:
+            raise ValueError(
+                f"VlmHeadProfile model_type={head_profile.model_type!r} != {mt!r}"
+            )
+        for l_i, h_i in head_profile.heads:
+            if not (0 <= l_i < nl and 0 <= h_i < nh):
+                raise ValueError(
+                    f"Head {(l_i, h_i)} out of range for layers={nl}, heads={nh}"
+                )
     im_end = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
     out_m: list[torch.Tensor] = []
 
@@ -259,11 +361,20 @@ def extract_vlm_s_for_views(
             int(inp["image_grid_thw"][0, 1]) // ms,
             int(inp["image_grid_thw"][0, 2]) // ms,
         )
-        a = torch.stack(
-            [la[0][:, t0:t1, v0:v1].float().mean(0) for la in out.attentions[sl]]
-        ).mean(0)
+        if head_profile is not None:
+            a = torch.stack(
+                [
+                    out.attentions[l_i][0, h_i, t0:t1, v0:v1].float()
+                    for l_i, h_i in head_profile.heads
+                ]
+            ).mean(0)
+        else:
+            a = torch.stack(
+                [la[0][:, t0:t1, v0:v1].float().mean(0) for la in out.attentions[sl]]
+            ).mean(0)
         return a.reshape(t1 - t0, gh, gw)
 
+    use_joint = bool(head_profile.joint_scale) if head_profile is not None else False
     for rgb in rgb_views:
         img = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
         ap, an = _pf(img, prompt), _pf(img, null_prompt).mean(0)
@@ -272,9 +383,12 @@ def extract_vlm_s_for_views(
             1e-12
         )
         df = pp - pn[None]
-        z = (df - df.mean((-2, -1), keepdim=True)) / df.std(
-            (-2, -1), keepdim=True
-        ).clamp_min(1e-6)
+        if use_joint:
+            z = (df - df.mean()) / df.std().clamp_min(1e-6)
+        else:
+            z = (df - df.mean((-2, -1), keepdim=True)) / df.std(
+                (-2, -1), keepdim=True
+            ).clamp_min(1e-6)
         z = z.clamp(-6.0, 6.0).permute(1, 2, 0)
         if z.shape[-1] < max_tokens:
             z = F.pad(z, (0, max_tokens - z.shape[-1]), value=-2.0)
@@ -549,12 +663,26 @@ def build_vlm_s_cache(
     rank: int = 0,
     world_size: int = 1,
     device: str = "cuda:0",
+    head_profile: VlmHeadProfile | None = None,
+    s_rel_subdir: str | None = None,
 ) -> None:
     """Compute aligned ``s_rel_shard_XXXX.pt`` using frozen VLM sink-removed prefill."""
     import transformers
     from transformers import AutoConfig, AutoProcessor
 
     root = Path(shard_dir).expanduser().resolve()
+    out_root = root / s_rel_subdir if s_rel_subdir else root
+    out_root.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        prof_p = out_root / "vlm_head_profile.json"
+        if head_profile is not None:
+            tmp_p = prof_p.with_name(f".{prof_p.name}.tmp.{os.getpid()}")
+            tmp_p.write_text(
+                json.dumps(head_profile.to_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+            os.replace(tmp_p, prof_p)
+        elif prof_p.is_file():
+            prof_p.unlink()
     mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     prompts = [
         p["prompt"]
@@ -614,6 +742,7 @@ def build_vlm_s_cache(
                         [wf[st], ef[st]],
                         prompts[int(sh["prompt_id"][i])],
                         max_tokens=mt,
+                        head_profile=head_profile,
                     )
                     rw = (
                         F.interpolate(
@@ -631,7 +760,7 @@ def build_vlm_s_cache(
                     )
                     last = torch.cat((rw, re_), 0).half()
                 s_out[i] = last
-        torch.save(s_out, root / f"s_rel_shard_{sid:04d}.pt")
+        torch.save(s_out, out_root / f"s_rel_shard_{sid:04d}.pt")
 
 
 class TaskBalancedSampler(Sampler[int]):
@@ -697,6 +826,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         depth_noise_std_m: float = 0.0,
         conf_drop_prob: float = 0.0,
         ext_drop_prob: float = 0.0,
+        s_rel_subdir: str | None = None,
         cache_shards: int = 8,
     ) -> None:
         if grounding_mode not in ("oracle_role", "live_vlm_s"):
@@ -712,6 +842,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             Path(shard_dir).expanduser().resolve(),
             grounding_mode,
         )
+        self.s_rel_root = self.root / s_rel_subdir if s_rel_subdir else self.root
         self.oracle_noise_std, self.cache_shards = (
             float(oracle_noise_std),
             max(1, cache_shards),
@@ -753,7 +884,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         )
         sr = (
             torch.load(
-                self.root / f"s_rel_shard_{sid:04d}.pt",
+                self.s_rel_root / f"s_rel_shard_{sid:04d}.pt",
                 map_location="cpu",
                 weights_only=False,
             )

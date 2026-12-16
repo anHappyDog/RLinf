@@ -65,10 +65,12 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     SEG_TARGET,
     RoPE3DActionDiT,
     RoPE3DVlaConfig,
+    VlmHeadProfile,
     compute_observer_axes_base,
     extract_vlm_s_for_views,
     extract_vlm_text_embeddings,
     lift_multiview_depth_to_tokens,
+    load_vlm_head_profile,
 )
 
 
@@ -250,6 +252,14 @@ class RoPE3DClosedLoopAgent:
         )
         self.vlm_model: Any = None
         self.vlm_proc: Any = None
+        prof_path = args.vlm_head_profile or (
+            root / "vlm_head_profile.json"
+            if (root / "vlm_head_profile.json").is_file()
+            else None
+        )
+        self.head_profile: VlmHeadProfile | None = (
+            load_vlm_head_profile(prof_path) if prof_path is not None else None
+        )
         need_vlm = args.grounding_mode == "live_vlm_s" or (
             args.grounding_mode == "shuffled_s" and args.shuffle_source == "live_vlm_s"
         )
@@ -323,6 +333,7 @@ class RoPE3DClosedLoopAgent:
                 [wrist_f.rgb, ext_f.rgb],
                 prompt,
                 max_tokens=self.args.max_text_tokens,
+                head_profile=self.head_profile,
             )
             if self.dev.type == "cuda":
                 torch.cuda.synchronize(self.dev)
@@ -981,6 +992,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--shuffle-source", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
     )
     ap.add_argument("--vlm-model-path", type=Path, default=None)
+    ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--vlm-refresh-every", type=int, default=4)
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
     ap.add_argument("--depth-ckpt", type=Path, default=None)

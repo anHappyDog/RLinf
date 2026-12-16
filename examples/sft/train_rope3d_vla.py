@@ -30,8 +30,10 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     RoPE3DShardDataset,
     RoPE3DVlaConfig,
     TaskBalancedSampler,
+    VlmHeadProfile,
     build_shard_cache,
     build_vlm_s_cache,
+    load_vlm_head_profile,
 )
 
 _OBS_KEYS = (
@@ -97,6 +99,7 @@ def save_checkpoint(
     cfg: RoPE3DVlaConfig,
     grounding_mode: str,
     ema: WeightEma | None = None,
+    head_profile: VlmHeadProfile | None = None,
 ) -> Path:
     """Save checkpoint with atomic ``CHECKPOINT_COMPLETE.json``."""
     step_dir = output_dir / f"global_step_{step}"
@@ -104,6 +107,11 @@ def save_checkpoint(
     w_dir = actor_dir / "model_state_dict"
     w_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(actor_dir / "config.json", json.dumps(cfg.to_dict(), indent=2) + "\n")
+    if head_profile is not None:
+        _atomic_write(
+            actor_dir / "vlm_head_profile.json",
+            json.dumps(head_profile.to_dict(), indent=2) + "\n",
+        )
     w_path = w_dir / "full_weights.pt"
     tmp_w = w_path.with_name(f".full_weights.tmp.{os.getpid()}.pt")
     raw_sd = {k: v.detach().cpu() for k, v in _unwrap(model).state_dict().items()}
@@ -140,6 +148,29 @@ def _init_ddp() -> tuple[int, int, torch.device]:
     return 0, 1, torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 
+def resolve_train_head_profile(
+    grounding_mode: str,
+    s_rel_root: Path,
+    cli_profile_path: Path | None,
+) -> VlmHeadProfile | None:
+    """Resolve and cross-check cache vs CLI ``VlmHeadProfile`` contract."""
+    cli_prof = (
+        load_vlm_head_profile(cli_profile_path)
+        if cli_profile_path is not None
+        else None
+    )
+    if grounding_mode != "live_vlm_s":
+        return cli_prof
+    cache_p = s_rel_root / "vlm_head_profile.json"
+    cache_prof = load_vlm_head_profile(cache_p) if cache_p.is_file() else None
+    if cli_prof is not None and cache_prof is not None and cli_prof != cache_prof:
+        raise ValueError(
+            f"CLI --vlm-head-profile disagrees with cache {cache_p}: "
+            f"{cli_prof} != {cache_prof}"
+        )
+    return cli_prof or cache_prof
+
+
 def train(args: argparse.Namespace) -> None:
     """Run DDP BF16 training with step-50 and step-500 health logging."""
     rank, world, dev = _init_ddp()
@@ -151,6 +182,10 @@ def train(args: argparse.Namespace) -> None:
         depth_noise_std_m=args.depth_noise_std_m,
         conf_drop_prob=args.conf_drop_prob,
         ext_drop_prob=args.ext_drop_prob,
+        s_rel_subdir=args.s_rel_subdir,
+    )
+    head_profile = resolve_train_head_profile(
+        args.grounding_mode, ds.s_rel_root, args.vlm_head_profile
     )
     cfg = RoPE3DVlaConfig(
         dim=args.dim,
@@ -262,7 +297,13 @@ def train(args: argparse.Namespace) -> None:
                 t_win, win_steps = time.perf_counter(), 0
             if rank == 0 and (step % args.save_every == 0 or step == args.max_steps):
                 ckpt = save_checkpoint(
-                    out_dir, step, model, cfg, args.grounding_mode, ema=ema
+                    out_dir,
+                    step,
+                    model,
+                    cfg,
+                    args.grounding_mode,
+                    ema=ema,
+                    head_profile=head_profile,
                 )
                 print(f"[RoPE3D-VLA] saved checkpoint -> {ckpt}", flush=True)
     if world > 1:
@@ -280,6 +321,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--shard-dir", type=Path, required=True)
     ap.add_argument("--output-dir", type=Path, default=None)
     ap.add_argument("--vlm-model-path", type=Path, default=None)
+    ap.add_argument("--vlm-head-profile", type=Path, default=None)
+    ap.add_argument("--s-rel-subdir", type=str, default=None)
     ap.add_argument(
         "--grounding-mode", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
     )
@@ -345,6 +388,11 @@ def main(argv: list[str] | None = None) -> None:
             if torch.cuda.is_available()
             else "cpu"
         )
+        hp = (
+            load_vlm_head_profile(args.vlm_head_profile)
+            if args.vlm_head_profile is not None
+            else None
+        )
         build_vlm_s_cache(
             args.shard_dir,
             args.vlm_model_path,
@@ -352,6 +400,8 @@ def main(argv: list[str] | None = None) -> None:
             rank=rk,
             world_size=ws,
             device=dev,
+            head_profile=hp,
+            s_rel_subdir=args.s_rel_subdir,
         )
         print(f"[RoPE3D-VLA] rank {rk}/{ws} finished VLM scalar cache", flush=True)
         return

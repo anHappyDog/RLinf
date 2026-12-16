@@ -19,12 +19,15 @@ from .dataset import (
     SEG_TARGET,
     RoPE3DShardDataset,
     TaskBalancedSampler,
+    VlmHeadProfile,
     build_shard_cache,
     build_vlm_s_cache,
     compute_ee_local_action_chunk,
     extract_vlm_s_for_views,
     extract_vlm_text_embeddings,
+    load_vlm_head_profile,
     parse_entity_token_roles,
+    score_vlm_grounding_heads,
 )
 from .model import (
     DiTBlock,
@@ -48,6 +51,7 @@ __all__ = [
     "SEG_TARGET",
     "TaskBalancedSampler",
     "VisualFirewallFusion",
+    "VlmHeadProfile",
     "build_shard_cache",
     "build_vlm_s_cache",
     "canonicalize_se2z",
@@ -57,5 +61,7 @@ __all__ = [
     "extract_vlm_s_for_views",
     "extract_vlm_text_embeddings",
     "lift_multiview_depth_to_tokens",
+    "load_vlm_head_profile",
     "parse_entity_token_roles",
+    "score_vlm_grounding_heads",
 ]
