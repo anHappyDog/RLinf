@@ -219,7 +219,8 @@ def train(args: argparse.Namespace) -> None:
         args.num_planes,
         args.volume_channels,
         args.head_channels,
-        shift_equivariant=bool(args.shift_equivariant),
+        shift_equivariant=bool(args.shift_equivariant or args.local_residual),
+        local_residual=bool(args.local_residual),
     )
     raw = fdh.FrustumDepthHead(cfg).to(dev)
     head: torch.nn.Module = DDP(raw, device_ids=[lrk]) if ddp else raw
@@ -286,6 +287,7 @@ def train(args: argparse.Namespace) -> None:
                 gt_v,
                 gt_normal_cam=gt_n,
                 gt_normal_valid=gt_nv,
+                log_d=ld if cfg.local_residual else None,
                 conf_err_thresh_m=cfg.conf_err_thresh_m,
             )
         ls["loss"].backward()
@@ -331,10 +333,12 @@ def train(args: argparse.Namespace) -> None:
 def eval_probe_pack(args: argparse.Namespace) -> dict[str, Any]:
     """Evaluate a trained checkpoint on the 70-scene cross-sim probe_pack."""
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ck = Path(args.ckpt).parent if Path(args.ckpt).is_file() else Path(args.ckpt)
+    ck_arg = Path(args.ckpt)
+    ck = ck_arg.parent if ck_arg.is_file() else ck_arg
     cfg = fdh.FrustumDepthConfig.from_dict(json.loads((ck / "config.json").read_text()))
     head = fdh.FrustumDepthHead(cfg).to(dev).eval()
-    sd_w = torch.load(ck / "model.pt", map_location="cpu", weights_only=True)
+    w_p = ck_arg if ck_arg.is_file() else (ck / "model.pt")
+    sd_w = torch.load(w_p, map_location="cpu", weights_only=True)
     head.load_state_dict(sd_w)
     dino, mu, sd = _load_dino(args.dinov2_dir, dev)
     ents = g3p._load_pack_entries(args.pack_dir)
@@ -472,6 +476,7 @@ def main() -> int:
     ap.add_argument("--build-cache", action="store_true")
     ap.add_argument("--eval-probe-pack", action="store_true")
     ap.add_argument("--shift-equivariant", action="store_true")
+    ap.add_argument("--local-residual", action="store_true")
     specs = (
         "cache-dir:P: dinov2-dir:P: out-dir:P: ckpt:P: pack-dir:P: out-json:P: "
         "frames-per-episode:i:8 max-episodes-per-dataset:i:0 val-ratio:f:0.05 "

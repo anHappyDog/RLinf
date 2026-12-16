@@ -26,11 +26,14 @@ class FrustumDepthConfig:
     min_src_depth_m: float = 0.02
     conf_err_thresh_m: float = 0.015
     shift_equivariant: bool = False
+    local_residual: bool = False
+    local_window_radius: int = 4
 
     def __post_init__(self) -> None:
         if (
             min(self.num_planes, self.volume_channels, self.head_channels) < 2
             or self.num_3d_blocks < 1
+            or self.local_window_radius < 0
         ):
             raise ValueError("Invalid FrustumDepthConfig dimensions")
 
@@ -177,11 +180,19 @@ def compute_cam_fd_normals(
 
 
 class _ResBlock(nn.Module):
-    def __init__(self, conv_cls: type[nn.Module], ch: int, dil: Any = 1) -> None:
+    def __init__(
+        self,
+        conv_cls: type[nn.Module],
+        ch: int,
+        dil: Any = 1,
+        padding_mode: str = "zeros",
+    ) -> None:
         super().__init__()
-        self.c1 = conv_cls(ch, ch, 3, padding=dil, dilation=dil, bias=False)
+        self.c1 = conv_cls(
+            ch, ch, 3, padding=dil, dilation=dil, padding_mode=padding_mode, bias=False
+        )
         self.n1, self.n2 = _gn(ch), _gn(ch)
-        self.c2 = conv_cls(ch, ch, 3, padding=1, bias=False)
+        self.c2 = conv_cls(ch, ch, 3, padding=1, padding_mode=padding_mode, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.silu(x + self.n2(self.c2(F.silu(self.n1(self.c1(x))))))
@@ -194,13 +205,26 @@ class FrustumDepthHead(nn.Module):
         super().__init__()
         self.config = config or FrustumDepthConfig()
         c3, c2 = self.config.volume_channels, self.config.head_channels
-        dils = ((1, 1, 1), (2, 1, 1), (4, 1, 1))
+        lr = bool(self.config.local_residual)
+        pm = "replicate" if lr else "zeros"
+        dils = (
+            ((1, 1, 1), (1, 1, 1), (1, 1, 1))
+            if lr
+            else ((1, 1, 1), (2, 1, 1), (4, 1, 1))
+        )
         n3 = self.config.num_3d_blocks
-        b3 = [_ResBlock(nn.Conv3d, c3, dils[min(i, 2)]) for i in range(n3)]
+        b3 = [_ResBlock(nn.Conv3d, c3, dils[min(i, 2)], pm) for i in range(n3)]
         self.trunk3d = nn.Sequential(
-            nn.Conv3d(4, c3, 3, padding=1, bias=False), _gn(c3), nn.SiLU(), *b3
+            nn.Conv3d(4, c3, 3, padding=1, padding_mode=pm, bias=False),
+            _gn(c3),
+            nn.SiLU(),
+            *b3,
         )
         self.prob_head = nn.Conv3d(c3, 1, 1)
+        if lr:
+            self.corr_scale = nn.Parameter(torch.tensor(12.0))
+            nn.init.zeros_(self.prob_head.weight)
+            nn.init.zeros_(self.prob_head.bias)
         self.head2d = nn.Sequential(
             nn.Conv2d(c3 + 4, c2, 3, padding=1, bias=False),
             _gn(c2),
@@ -217,7 +241,7 @@ class FrustumDepthHead(nn.Module):
         if volume.ndim != 5 or volume.shape[1] != 4:
             raise ValueError(f"Expected [B, 4, D, H, W], got {tuple(volume.shape)}")
         v_in = volume
-        if self.config.shift_equivariant:
+        if self.config.shift_equivariant or self.config.local_residual:
             v_in = torch.stack(
                 (
                     volume[:, 0],
@@ -229,12 +253,22 @@ class FrustumDepthHead(nn.Module):
             )
         f3 = self.trunk3d(v_in)
         logits = self.prob_head(f3).squeeze(1)
+        if self.config.local_residual:
+            logits = self.corr_scale * volume[:, 0] + logits
         vp = volume[:, 1] > 0.0
         ov = vp.any(dim=1, keepdim=True)
         mlog = torch.where(ov & (~vp), torch.full_like(logits, -1e4), logits)
         probs = F.softmax(mlog.float(), dim=1)
         ld = log_d.to(device=probs.device, dtype=torch.float32)[:, :, None, None]
-        depth_m = torch.exp((probs * ld).sum(dim=1, keepdim=True))
+        if self.config.local_residual:
+            pk = mlog.detach().argmax(dim=1, keepdim=True)
+            idx = torch.arange(mlog.shape[1], device=mlog.device).view(1, -1, 1, 1)
+            win = (idx - pk).abs() <= int(self.config.local_window_radius)
+            wlog = torch.where(win & (vp | (~ov)), mlog, torch.full_like(mlog, -1e4))
+            wprobs = F.softmax(wlog.float(), dim=1)
+            depth_m = torch.exp((wprobs * ld).sum(dim=1, keepdim=True))
+        else:
+            depth_m = torch.exp((probs * ld).sum(dim=1, keepdim=True))
 
         f2 = (f3 * probs.to(f3.dtype).unsqueeze(1)).sum(dim=2)
         dt = f2.dtype
@@ -264,6 +298,7 @@ def compute_frustum_loss(
     *,
     gt_normal_cam: torch.Tensor | None = None,
     gt_normal_valid: torch.Tensor | None = None,
+    log_d: torch.Tensor | None = None,
     conf_err_thresh_m: float = 0.015,
     weights: tuple[float, float, float, float] = (1.0, 0.5, 0.5, 0.5),
 ) -> dict[str, torch.Tensor]:
@@ -276,6 +311,13 @@ def compute_frustum_loss(
     ) * 0.0
     lp, lg = torch.log(dh.clamp_min(1e-4)), torch.log(gd.clamp_min(1e-4))
     l_dep = F.smooth_l1_loss(lp[ov_v], lg[ov_v], beta=0.05) if ov_v.any() else zero
+    if log_d is not None and ov_v.any():
+        ld_v = log_d.to(device=dh.device, dtype=torch.float32)[:, :, None, None]
+        step_ld = (ld_v[:, 1:] - ld_v[:, :-1]).mean(dim=1, keepdim=True).clamp_min(1e-4)
+        lg_s = torch.where(ov_v, lg, 0.0)
+        tgt_p = F.softmax(-0.5 * ((ld_v - lg_s) / (1.5 * step_ld)) ** 2, dim=1)
+        l_ce = -(tgt_p * pred["probs"].float().clamp_min(1e-7).log()).sum(1, True)
+        l_dep = l_dep + 0.25 * l_ce[ov_v].mean()
     l1_mm = (dh.detach()[ov_v] - gd[ov_v]).abs().mean() * 1e3 if ov_v.any() else zero
 
     l_grad = zero

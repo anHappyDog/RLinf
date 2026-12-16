@@ -184,3 +184,54 @@ def test_config_roundtrip_and_invalid() -> None:
     assert FrustumDepthConfig.from_dict(cfg.to_dict()) == cfg
     with pytest.raises(ValueError, match="Invalid"):
         FrustumDepthConfig(num_planes=1)
+
+
+def test_local_residual_depth_shift_equivariance() -> None:
+    """Shifting a peaked volume along depth shifts predicted log-depth equivariantly."""
+    torch.manual_seed(3)
+    d_n, shift = 32, 4
+    head = FrustumDepthHead(
+        FrustumDepthConfig(
+            num_planes=d_n,
+            volume_channels=8,
+            head_channels=8,
+            num_3d_blocks=2,
+            local_residual=True,
+            local_window_radius=3,
+        )
+    ).eval()
+    # Non-zero random weights in prob_head to test trained-state equivariance too.
+    with torch.no_grad():
+        head.prob_head.weight.normal_(0.0, 0.2)
+    ld = torch.linspace(math.log(0.1), math.log(1.6), d_n).view(1, d_n)
+    step_ld = float((ld[0, 1] - ld[0, 0]).item())
+    idx = torch.arange(d_n, dtype=torch.float32).view(1, d_n, 1, 1)
+    vol_a = torch.zeros(1, 4, d_n, 6, 8)
+    vol_a[:, 0] = torch.exp(-0.5 * ((idx - 12.0) / 1.5) ** 2)
+    vol_a[:, 1] = 1.0
+    vol_a[:, 2] = ld.view(1, d_n, 1, 1)
+    vol_a[:, 3] = 0.5
+    vol_b = vol_a.clone()
+    vol_b[:, 0] = torch.exp(-0.5 * ((idx - (12.0 + shift)) / 1.5) ** 2)
+
+    out_a, out_b = head(vol_a, ld), head(vol_b, ld)
+    diff = (
+        torch.log(out_b["depth_m"]) - torch.log(out_a["depth_m"]) - shift * step_ld
+    ).abs()
+    assert diff.max().item() < 1e-4
+
+    # Verify gradients flow through both local depth and full-prob auxiliary loss,
+    # even when masked-out gt_depth_m pixels contain NaN/inf.
+    head.train()
+    out_t = head(vol_a, ld)
+    gt_d = torch.full_like(out_t["depth_m"], 0.35)
+    gt_v = torch.ones_like(out_t["depth_m"], dtype=torch.bool)
+    gt_d[:, :, 0, 0] = float("nan")
+    gt_v[:, :, 0, 0] = False
+    losses = compute_frustum_loss(out_t, gt_d, gt_v, log_d=ld)
+    losses["loss"].backward()
+    assert torch.isfinite(losses["loss"])
+    assert head.prob_head.weight.grad is not None
+    assert torch.isfinite(head.prob_head.weight.grad).all()
+    assert head.prob_head.weight.grad.abs().sum() > 0
+    assert torch.isfinite(head.corr_scale.grad).all()
