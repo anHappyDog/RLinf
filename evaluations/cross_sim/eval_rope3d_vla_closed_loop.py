@@ -347,6 +347,7 @@ class RoPE3DClosedLoopAgent:
             confidences=confs,
             s_rel_maps=s_maps,
             seg_maps=segs,
+            device=self.dev,
         )
         if use_vlm:
             s_rel = toks["s_rel"].to(self.dev)
@@ -438,13 +439,16 @@ def _rollout_loop(
     rng, (prev_p, prev_r) = np.random.default_rng(seed), ee_fn()
     prev_d = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
     cached_s: list[torch.Tensor] | None = None
-    step, ci = 0, 0
+    step, ci, last_ran = 0, 0, 1
     while step < max_steps:
         ext_f, wri_f = capture_fn()
         cur_p, cur_r = ee_fn()
         if ci > 0:
+            # Normalize multi-step chunk displacement to approximate 1-step delta scale.
+            step_div = max(1, last_ran)
+            dp_1 = (cur_p - prev_p) / float(step_div)
             prev_d = np.concatenate(
-                (cur_r.T @ (cur_p - prev_p), rotation_to_6d(cur_r.T @ prev_r))
+                (cur_r.T @ dp_1, rotation_to_6d(cur_r.T @ prev_r))
             ).astype(np.float32)
         prev_p, prev_r = cur_p.copy(), cur_r.copy()
         gn = float(np.clip(gw_fn() / max(max_gw, 1e-6), 0.0, 1.0))
@@ -454,7 +458,8 @@ def _rollout_loop(
         for k, v in lc.items():
             lats[k].append(v)
         ran, done = exec_fn(chunk, agent.args.exec_horizon)
-        step, ci = step + max(1, ran), ci + 1
+        last_ran = max(1, ran)
+        step, ci = step + last_ran, ci + 1
         if done:
             break
     return lats
@@ -697,8 +702,10 @@ def _run_ms3_or_libero(
                 ],
             )
             tracker = contract.LiftHoldTracker(
-                float(libero_env._get_libero_body_pos(env, tname)[2]),
-                {n: float(libero_env._get_libero_body_pos(env, n)[2]) for n in dnames},
+                initial_target_z=float(libero_env._get_libero_body_pos(env, tname)[2]),
+                initial_distractor_z={
+                    n: float(libero_env._get_libero_body_pos(env, n)[2]) for n in dnames
+                },
                 control_freq_hz=20.0,
             )
 
@@ -772,10 +779,14 @@ def _run_ms3_or_libero(
                     )
                     obs, _, _, _ = env.step(act)
                     if tracker.update(
-                        obs["robot0_eef_pos"].astype(np.float64),
-                        libero_env._get_libero_body_pos(env, tname),
-                        {n: libero_env._get_libero_body_pos(env, n) for n in dnames},
-                        libero_env._check_libero_gripper_contact(env, lg, rg, tgids),
+                        tcp_pos=obs["robot0_eef_pos"].astype(np.float64),
+                        target_pos=libero_env._get_libero_body_pos(env, tname),
+                        distractor_positions={
+                            n: libero_env._get_libero_body_pos(env, n) for n in dnames
+                        },
+                        target_in_contact=libero_env._check_libero_gripper_contact(
+                            env, lg, rg, tgids
+                        ),
                     ):
                         return k + 1, True
                 return n20, False
@@ -822,8 +833,10 @@ def _run_ms3_or_libero(
                 if j != int(case["target_idx"])
             }
             tracker = contract.LiftHoldTracker(
-                float(ta.pose.p[0, 2].item()),
-                {k: float(a.pose.p[0, 2].item()) for k, a in dists.items()},
+                initial_target_z=float(ta.pose.p[0, 2].item()),
+                initial_distractor_z={
+                    k: float(a.pose.p[0, 2].item()) for k, a in dists.items()
+                },
                 control_freq_hz=15.0,
             )
             prompt = str(
@@ -889,13 +902,19 @@ def _run_ms3_or_libero(
                     )
                     pnow = maniskill_env._get_ms_state(env)[0]
                     if tracker.update(
-                        pnow,
-                        ta.pose.p[0].detach().cpu().numpy().astype(np.float64),
-                        {
+                        tcp_pos=pnow,
+                        target_pos=ta.pose.p[0]
+                        .detach()
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64),
+                        distractor_positions={
                             kd: a.pose.p[0].detach().cpu().numpy().astype(np.float64)
                             for kd, a in dists.items()
                         },
-                        maniskill_env._check_ms_finger_contact(env, ta),
+                        target_in_contact=maniskill_env._check_ms_finger_contact(
+                            env, ta
+                        ),
                     ):
                         return k + 1, True
                 return he, False
@@ -959,7 +978,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
     ap.add_argument("--depth-ckpt", type=Path, default=None)
     ap.add_argument("--dinov2-model-path", type=Path, default=None)
-    ap.add_argument("--exec-horizon", type=int, default=8)
+    ap.add_argument("--exec-horizon", type=int, default=4)
     ap.add_argument("--ode-steps", type=int, default=10)
     ap.add_argument("--max-text-tokens", type=int, default=32)
     ap.add_argument("--max-steps", type=int, default=0)

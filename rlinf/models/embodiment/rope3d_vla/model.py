@@ -148,6 +148,7 @@ def lift_multiview_depth_to_tokens(
     s_rel_maps: OSeq = None,
     seg_maps: OSeq = None,
     depth_jump_m: float = 0.03,
+    device: torch.device | str | None = None,
 ) -> dict[str, torch.Tensor]:
     """Lift calibrated multi-view depths to 3D tokens (default 32x32 + 16x16 = 1280)."""
     nv = len(depths_m)
@@ -159,7 +160,7 @@ def lift_multiview_depth_to_tokens(
     keys = ("p_scene", "n_scene", "log_rho", "conf", "scene_valid", "s_rel", "seg_ids")
     res: dict[str, list[torch.Tensor]] = {k: [] for k in keys}
     for vi in range(nv):
-        d = _f32(depths_m[vi])
+        d = _f32(depths_m[vi], device)
         dev, (h, w), (gh, gw) = d.device, (int(d.shape[0]), int(d.shape[1])), grids[vi]
         c2b, intr = _f32(cam2base_cv[vi], dev), _f32(intrinsics[vi], dev)
         pts, fdn, val = compute_fd_normals_base(d, intr, c2b, depth_jump_m)
@@ -229,7 +230,7 @@ class VisualFirewallFusion(nn.Module):
         self.log_fg_temp = nn.Parameter(torch.tensor(math.log(0.5)))
         self.log_sem_temp = nn.Parameter(torch.zeros(1))
         self.t_bg = nn.Parameter(torch.randn(1, 1, text_dim) * 0.02)
-        self.geom_branch, self.sem_branch = _ln_mlp(5, dim), _ln_mlp(text_dim, dim)
+        self.geom_branch, self.sem_branch = _ln_mlp(10, dim), _ln_mlp(text_dim, dim)
 
     def compute_gate(
         self, s_rel: torch.Tensor, text_valid: torch.Tensor
@@ -330,6 +331,9 @@ class RoPE3DActionDiT(nn.Module):
         super().__init__()
         c = self.config = config or RoPE3DVlaConfig()
         self.rope = RoPE3D(c.dim // c.heads)
+        act_scale = torch.ones(c.action_dim, dtype=torch.float32)
+        act_scale[:3] = 20.0
+        self.register_buffer("action_scale", act_scale, persistent=False)
         self.firewall = VisualFirewallFusion(c.dim, c.text_dim)
         self.ee_proj, self.text_proj = _ln_mlp(22, c.dim), _ln_mlp(c.text_dim, c.dim)
         self.act_proj = nn.Linear(c.action_dim, c.dim)
@@ -355,7 +359,11 @@ class RoPE3DActionDiT(nn.Module):
         ps, ns, pe, r6, oe = canonicalize_se2z(
             obs["p_scene"], obs["n_scene"], obs["p_ee"], obs["r_ee"], obs["obs_axes"]
         )
-        gm = torch.cat((ns, obs["log_rho"], obs["conf"]), -1)
+        p_norm = ps.norm(dim=-1, keepdim=True)
+        gm = torch.cat(
+            (ps, p_norm, torch.log(p_norm + 1e-3), ns, obs["log_rho"], obs["conf"]),
+            -1,
+        )
         ts = self.firewall(gm, obs["s_rel"], obs["t_txt"], tv) * sv[..., None].to(
             ps.dtype
         )
@@ -417,7 +425,8 @@ class RoPE3DActionDiT(nn.Module):
         noise: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute subspace-balanced Flow-Matching MSE with stratified time sampling."""
-        b, h, da, dev, af = *actions.shape, actions.device, actions.float()
+        b, h, da, dev = *actions.shape, actions.device
+        af = actions.float() * self.action_scale.to(dev)
         k = self.config.num_t_samples if (t is None and noise is None) else 1
         eps = (
             torch.randn((b, k, h, da), device=dev)
@@ -483,4 +492,4 @@ class RoPE3DActionDiT(nn.Module):
                 + dt
                 * self._decode(ctx, x, torch.full((b,), i * dt, device=dev)).float()
             )
-        return x
+        return x / self.action_scale.to(dev)

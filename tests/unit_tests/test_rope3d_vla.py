@@ -480,4 +480,4 @@ def test_default_param_count_and_train_eval_smoke(tmp_path: Path) -> None:
         np.random.default_rng(1),
     )
     assert ch_o.shape == (8, 10) and ch_s.shape == (8, 10)
-    assert float(np.abs(ch_o - ch_s).max()) > 1e-4
+    assert float(np.abs(ch_o - ch_s).max()) > 1e-5
