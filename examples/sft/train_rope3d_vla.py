@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""DDP BF16 trainer and shard/VLM-scalar cache CLI for ``RoPE3DActionDiT``."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
+    RoPE3DActionDiT,
+    RoPE3DShardDataset,
+    RoPE3DVlaConfig,
+    TaskBalancedSampler,
+    build_shard_cache,
+    build_vlm_s_cache,
+)
+
+_OBS_KEYS = (
+    "p_scene",
+    "n_scene",
+    "log_rho",
+    "conf",
+    "scene_valid",
+    "s_rel",
+    "t_txt",
+    "text_valid_mask",
+    "p_ee",
+    "r_ee",
+    "grip",
+    "prev_delta",
+    "obs_axes",
+)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _unwrap(model: torch.nn.Module) -> torch.nn.Module:
+    raw = model
+    while isinstance(raw, DDP) or hasattr(raw, "_orig_mod"):
+        raw = raw.module if isinstance(raw, DDP) else raw._orig_mod
+    return raw
+
+
+class WeightEma:
+    """Exponential moving average of model weights with warmup."""
+
+    def __init__(self, model: torch.nn.Module, decay: float) -> None:
+        self.decay = float(decay)
+        raw = _unwrap(model)
+        self.shadow = {k: v.detach().clone() for k, v in raw.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module, step: int) -> None:
+        """Update shadow weights at ``step``."""
+        d = min(self.decay, float(1 + step) / float(10 + step))
+        for k, v in _unwrap(model).state_dict().items():
+            dst = self.shadow[k]
+            src = v.detach().to(device=dst.device, dtype=dst.dtype)
+            if dst.is_floating_point():
+                dst.lerp_(src, 1.0 - d)
+            else:
+                dst.copy_(src)
+
+    def cpu_state_dict(self) -> dict[str, torch.Tensor]:
+        """Return CPU copy of EMA state dict."""
+        return {k: v.detach().cpu() for k, v in self.shadow.items()}
+
+
+def save_checkpoint(
+    output_dir: Path,
+    step: int,
+    model: torch.nn.Module,
+    cfg: RoPE3DVlaConfig,
+    grounding_mode: str,
+    ema: WeightEma | None = None,
+) -> Path:
+    """Save checkpoint with atomic ``CHECKPOINT_COMPLETE.json``."""
+    step_dir = output_dir / f"global_step_{step}"
+    actor_dir = step_dir / "actor"
+    w_dir = actor_dir / "model_state_dict"
+    w_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write(actor_dir / "config.json", json.dumps(cfg.to_dict(), indent=2) + "\n")
+    w_path = w_dir / "full_weights.pt"
+    tmp_w = w_path.with_name(f".full_weights.tmp.{os.getpid()}.pt")
+    raw_sd = {k: v.detach().cpu() for k, v in _unwrap(model).state_dict().items()}
+    torch.save(ema.cpu_state_dict() if ema is not None else raw_sd, tmp_w)
+    os.replace(tmp_w, w_path)
+    marker = {
+        "global_step": int(step),
+        "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "actor_path": str(actor_dir.resolve()),
+        "model_type": "RoPE3DActionDiT",
+        "grounding_mode": grounding_mode,
+        "ema_decay": float(ema.decay) if ema is not None else 0.0,
+    }
+    _atomic_write(step_dir / "CHECKPOINT_COMPLETE.json", json.dumps(marker) + "\n")
+    return step_dir
+
+
+def _lr_at(step: int, max_steps: int, warmup: int, lr: float, min_lr: float) -> float:
+    if warmup > 0 and step < warmup:
+        return lr * float(step + 1) / float(warmup)
+    prog = min(1.0, float(step - warmup) / float(max(1, max_steps - warmup)))
+    return min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+
+
+def _init_ddp() -> tuple[int, int, torch.device]:
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+        local = int(os.environ.get("LOCAL_RANK", "0"))
+        dist.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local)
+            return rank, world, torch.device(f"cuda:{local}")
+        return rank, world, torch.device("cpu")
+    return 0, 1, torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
+def train(args: argparse.Namespace) -> None:
+    """Run DDP BF16 training with step-50 and step-500 health logging."""
+    rank, world, dev = _init_ddp()
+    torch.manual_seed(args.seed + rank)
+    ds = RoPE3DShardDataset(
+        args.shard_dir,
+        grounding_mode=args.grounding_mode,
+        oracle_noise_std=args.oracle_noise_std,
+    )
+    cfg = RoPE3DVlaConfig(
+        dim=args.dim,
+        depth=args.depth,
+        heads=args.heads,
+        text_dim=int(ds.manifest["text_dim"]),
+        action_horizon=int(ds.manifest["action_horizon"]),
+        num_t_samples=args.num_t_samples,
+    )
+    model: torch.nn.Module = RoPE3DActionDiT(cfg).to(dev)
+    if args.resume_ckpt:
+        sd = torch.load(args.resume_ckpt, map_location="cpu", weights_only=True)
+        model.load_state_dict(sd, strict=True)
+    if world > 1:
+        model = DDP(model, device_ids=[dev.index] if dev.type == "cuda" else None)
+
+    sampler = TaskBalancedSampler(
+        ds.group_indices, num_replicas=world, rank=rank, seed=args.seed
+    )
+    loader = DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        sampler=sampler,
+        num_workers=args.num_workers,
+        pin_memory=(dev.type == "cuda"),
+        drop_last=True,
+    )
+    opt = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        betas=(0.9, 0.95),
+    )
+    ema = WeightEma(model, args.ema_decay) if args.ema_decay > 0 else None
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        np_m = sum(p.numel() for p in _unwrap(model).parameters()) / 1e6
+        print(
+            f"[RoPE3D-VLA] params={np_m:.2f}M samples={len(ds)} "
+            f"groups={ds.manifest['group_counts']} mode={args.grounding_mode}",
+            flush=True,
+        )
+
+    use_amp = dev.type == "cuda" and args.precision == "bf16"
+    step, epoch, win_steps, t_win = 0, 0, 0, time.perf_counter()
+    metrics_log = out_dir / "train_metrics.jsonl"
+    model.train()
+    while step < args.max_steps:
+        sampler.set_epoch(epoch)
+        epoch += 1
+        for batch in loader:
+            if step >= args.max_steps:
+                break
+            lr = _lr_at(step, args.max_steps, args.warmup_steps, args.lr, args.min_lr)
+            for pg in opt.param_groups:
+                pg["lr"] = lr
+            obs = {k: batch[k].to(dev, non_blocking=True) for k in _OBS_KEYS}
+            acts = batch["actions"].to(dev, non_blocking=True)
+            amask = batch["action_mask"].to(dev, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
+                loss, m = model(obs, actions=acts, action_mask=amask)
+            loss.backward()
+            gn = float(
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            )
+            opt.step()
+            step += 1
+            win_steps += 1
+            if ema is not None:
+                ema.update(model, step)
+            is_h = step in (50, 500)
+            if rank == 0 and (
+                is_h
+                or step == 1
+                or step % args.log_every == 0
+                or step == args.max_steps
+            ):
+                s_it = max(time.perf_counter() - t_win, 1e-6) / max(win_steps, 1)
+                hbm = (
+                    torch.cuda.max_memory_allocated(dev) / 1e9
+                    if dev.type == "cuda"
+                    else 0.0
+                )
+                rec: dict[str, Any] = {
+                    "step": step,
+                    "epoch": epoch,
+                    "lr": round(lr, 7),
+                    "train/loss": round(float(m["loss"]), 5),
+                    "pos3": round(float(m["pos3"]), 5),
+                    "rot6": round(float(m["rot6"]), 5),
+                    "grip1": round(float(m["grip1"]), 5),
+                    "grad_norm": round(gn, 4),
+                    "s/it": round(s_it, 4),
+                    "peak_hbm_gb": round(hbm, 2),
+                }
+                tag = f" [HEALTH step={step}]" if is_h else ""
+                print(
+                    f"step={step:05d}{tag} loss={rec['train/loss']:.4f} "
+                    f"pos3={rec['pos3']:.4f} rot6={rec['rot6']:.4f} "
+                    f"grip1={rec['grip1']:.4f} gn={rec['grad_norm']:.2f} "
+                    f"s/it={rec['s/it']:.3f} hbm={rec['peak_hbm_gb']:.1f}G",
+                    flush=True,
+                )
+                with metrics_log.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                t_win, win_steps = time.perf_counter(), 0
+            if rank == 0 and (step % args.save_every == 0 or step == args.max_steps):
+                ckpt = save_checkpoint(
+                    out_dir, step, model, cfg, args.grounding_mode, ema=ema
+                )
+                print(f"[RoPE3D-VLA] saved checkpoint -> {ckpt}", flush=True)
+    if world > 1:
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for cache building and DDP training."""
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--build-shard-cache", action="store_true")
+    ap.add_argument("--build-vlm-s-cache", action="store_true")
+    ap.add_argument("--dataset-dirs", nargs="+", default=[])
+    ap.add_argument("--task-groups", nargs="+", default=None)
+    ap.add_argument("--shard-dir", type=Path, required=True)
+    ap.add_argument("--output-dir", type=Path, default=None)
+    ap.add_argument("--vlm-model-path", type=Path, default=None)
+    ap.add_argument(
+        "--grounding-mode", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
+    )
+    ap.add_argument("--sample-stride", type=int, default=2)
+    ap.add_argument("--keyframe-stride", type=int, default=1)
+    ap.add_argument("--shard-size", type=int, default=512)
+    ap.add_argument("--action-horizon", type=int, default=8)
+    ap.add_argument("--max-text-tokens", type=int, default=32)
+    ap.add_argument("--dim", type=int, default=512)
+    ap.add_argument("--depth", type=int, default=10)
+    ap.add_argument("--heads", type=int, default=8)
+    ap.add_argument("--num-t-samples", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--max-steps", type=int, default=20000)
+    ap.add_argument("--warmup-steps", type=int, default=500)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--min-lr", type=float, default=1e-5)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument("--oracle-noise-std", type=float, default=0.25)
+    ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--save-every", type=int, default=2500)
+    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--resume-ckpt", type=Path, default=None)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Entry point for shard building, VLM scalar caching, or DDP training."""
+    args = parse_args(argv)
+    if args.build_shard_cache:
+        if not args.dataset_dirs:
+            raise ValueError("--dataset-dirs is required with --build-shard-cache")
+        out = build_shard_cache(
+            args.dataset_dirs,
+            args.shard_dir,
+            task_groups=args.task_groups,
+            vlm_model_path=args.vlm_model_path,
+            sample_stride=args.sample_stride,
+            action_horizon=args.action_horizon,
+            max_text_tokens=args.max_text_tokens,
+            shard_size=args.shard_size,
+            num_workers=args.num_workers,
+        )
+        print(f"[RoPE3D-VLA] built shard cache -> {out}", flush=True)
+        return
+    if args.build_vlm_s_cache:
+        if args.vlm_model_path is None:
+            raise ValueError("--vlm-model-path is required with --build-vlm-s-cache")
+        rk, ws = (
+            int(os.environ.get("RANK", "0")),
+            int(os.environ.get("WORLD_SIZE", "1")),
+        )
+        dev = (
+            f"cuda:{os.environ.get('LOCAL_RANK', '0')}"
+            if torch.cuda.is_available()
+            else "cpu"
+        )
+        build_vlm_s_cache(
+            args.shard_dir,
+            args.vlm_model_path,
+            keyframe_stride=args.keyframe_stride,
+            rank=rk,
+            world_size=ws,
+            device=dev,
+        )
+        print(f"[RoPE3D-VLA] rank {rk}/{ws} finished VLM scalar cache", flush=True)
+        return
+    if args.output_dir is None:
+        raise ValueError("--output-dir is required for training")
+    train(args)
+
+
+if __name__ == "__main__":
+    main()

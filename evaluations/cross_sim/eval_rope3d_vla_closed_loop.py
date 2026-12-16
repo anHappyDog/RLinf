@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Closed-loop evaluator for ``RoPE3DActionDiT`` across MuJoCo, ManiSkill3, and LIBERO."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+import json
+import os
+import sys
+import time
+import types
+from collections import Counter
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+
+def _prepare_standalone_imports() -> None:
+    if importlib.util.find_spec("ray") is not None:
+        return
+    pkgs = (
+        "rlinf",
+        "rlinf.models",
+        "rlinf.models.embodiment",
+        "rlinf.data",
+        "rlinf.data.datasets",
+        "rlinf.data.datasets.openpi_official",
+    )
+    for pkg in pkgs:
+        if pkg not in sys.modules:
+            mod = types.ModuleType(pkg)
+            mod.__path__ = [str(_REPO_ROOT / Path(*pkg.split(".")))]  # type: ignore[attr-defined]
+            sys.modules[pkg] = mod
+
+
+_prepare_standalone_imports()
+
+from evaluations.cross_sim import (  # noqa: E402
+    contract,
+    libero_env,
+    libero_robotiq_gripper,
+    maniskill_env,
+    stress_test,
+)
+from evaluations.cross_sim import eval_three_module_closed_loop as e3m  # noqa: E402
+from evaluations.cross_sim import geometry_3d_probe as g3d  # noqa: E402
+from rlinf.data.datasets.openpi_official.action_space import (  # noqa: E402
+    rotation_to_6d,
+)
+from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
+    SEG_DEST,
+    SEG_TARGET,
+    RoPE3DActionDiT,
+    RoPE3DVlaConfig,
+    compute_observer_axes_base,
+    extract_vlm_s_for_views,
+    extract_vlm_text_embeddings,
+    lift_multiview_depth_to_tokens,
+)
+
+
+def _lat_stats(xs: list[float]) -> dict[str, float | None]:
+    if not xs:
+        return {"mean_ms": None, "p50_ms": None, "p95_ms": None}
+    a = np.asarray(xs, dtype=np.float64)
+    return {
+        "mean_ms": round(float(a.mean()), 2),
+        "p50_ms": round(float(np.percentile(a, 50)), 2),
+        "p95_ms": round(float(np.percentile(a, 95)), 2),
+    }
+
+
+def _map_bucket(raw: str, ok: bool, wrong_lift: bool, contact: bool) -> str:
+    if ok:
+        return "success"
+    low = raw.lower()
+    if "error" in low:
+        return "error"
+    if wrong_lift or "wrong" in low:
+        return "wrong_target"
+    if any(k in low for k in ("place", "drop", "stack", "dest")):
+        return "place_fail"
+    if any(k in low for k in ("grasp", "slip", "lift")) or (
+        not contact and "timeout" not in low
+    ):
+        return "grasp_fail"
+    return "timeout"
+
+
+class DepthAdapter:
+    """Adapter supporting ``gt`` simulator depth or Track 1 ``FrustumDepthHead``."""
+
+    def __init__(
+        self,
+        source: str,
+        ckpt_path: Path | None,
+        dev: torch.device,
+        dinov2_path: Path | None = None,
+    ) -> None:
+        self.source, self.dev, self.model, self.dino = source, dev, None, None
+        self._mu = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
+        self._sd = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
+        if source == "frustum_head":
+            if ckpt_path is None:
+                raise ValueError(
+                    "--depth-ckpt required for --depth-source frustum_head"
+                )
+            from transformers import AutoModel
+
+            from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
+                FrustumDepthConfig,
+                FrustumDepthHead,
+            )
+
+            root = ckpt_path.parent if ckpt_path.is_file() else ckpt_path
+            if (root / "actor").is_dir():
+                root = root / "actor"
+            cfg_p = root / "config.json"
+            cfg = (
+                FrustumDepthConfig.from_dict(json.loads(cfg_p.read_text("utf-8")))
+                if cfg_p.is_file()
+                else FrustumDepthConfig()
+            )
+            w_p = ckpt_path if ckpt_path.is_file() else (root / "model.pt")
+            if not w_p.is_file():
+                w_p = root / "model_state_dict" / "full_weights.pt"
+            self.model = FrustumDepthHead(cfg).to(dev).eval()
+            sd = torch.load(w_p, map_location="cpu", weights_only=True)
+            self.model.load_state_dict({e3m._strip_key(k): v for k, v in sd.items()})
+            self.dino = (
+                AutoModel.from_pretrained(str(dinov2_path or g3d.DEFAULT_DINOV2_DIR))
+                .to(dev)
+                .eval()
+            )
+
+    @torch.inference_mode()
+    def predict(
+        self, frames: list[e3m.MultiModalFrame]
+    ) -> tuple[
+        list[np.ndarray], list[np.ndarray | None], list[np.ndarray | None], float
+    ]:
+        """Return ``(depths_m, normals_base, confs, latency_ms)``."""
+        t0, n = time.perf_counter(), len(frames)
+        if self.source == "gt":
+            ds = [np.asarray(f.depth_m, dtype=np.float32) for f in frames]
+            return ds, [None] * n, [None] * n, (time.perf_counter() - t0) * 1e3
+        from torch.nn import functional as F
+
+        from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
+            build_frustum_cost_volume,
+        )
+
+        rgbs = np.stack([f.rgb for f in frames])
+        ho, wo = int(rgbs.shape[1]), int(rgbs.shape[2])
+        x = torch.from_numpy(rgbs).permute(0, 3, 1, 2).to(self.dev).float() / 255.0
+        x = F.interpolate(x, (364, 644), mode="bicubic", antialias=True).clamp(0, 1)
+        with torch.amp.autocast(
+            self.dev.type, dtype=torch.bfloat16, enabled=self.dev.type == "cuda"
+        ):
+            tok = self.dino(pixel_values=(x - self._mu) / self._sd).last_hidden_state[
+                :, 1:
+            ]
+        feats = F.normalize(
+            tok.float().transpose(1, 2).reshape(1, n, -1, 26, 46), dim=2
+        )
+        intrs = torch.tensor(
+            [f.intrinsics for f in frames], device=self.dev, dtype=torch.float32
+        )[None]
+        c2bs = torch.tensor(
+            np.stack([f.cam2base_cv for f in frames]),
+            device=self.dev,
+            dtype=torch.float32,
+        )[None]
+        ds_out, ns_out, cs_out = [], [], []
+        for vi in range(n):
+            srcs = [j for j in range(n) if j != vi]
+            dr = (0.08, 1.5) if vi == 0 else (0.25, 2.5)
+            vol, ld, _ = build_frustum_cost_volume(
+                feats,
+                intrs,
+                c2bs,
+                ref_idx=vi,
+                src_indices=srcs,
+                orig_hw=(ho, wo),
+                depth_range=dr,
+                num_planes=self.model.config.num_planes,
+            )
+            pred = self.model(vol, ld)
+            dm = F.interpolate(
+                pred["depth_m"], (ho, wo), mode="bilinear", align_corners=False
+            )[0, 0]
+            nc = F.interpolate(
+                pred["normal_cam"], (ho, wo), mode="bilinear", align_corners=False
+            )[0]
+            nb = (
+                F.normalize(nc, dim=0, eps=1e-6).permute(1, 2, 0)
+                @ c2bs[0, vi, :3, :3].T
+            )
+            cf = F.interpolate(
+                pred["confidence"], (ho, wo), mode="bilinear", align_corners=False
+            )[0, 0]
+            ds_out.append(dm.cpu().numpy())
+            ns_out.append(nb.cpu().numpy())
+            cs_out.append(cf.cpu().numpy())
+        if self.dev.type == "cuda":
+            torch.cuda.synchronize(self.dev)
+        return ds_out, ns_out, cs_out, (time.perf_counter() - t0) * 1e3
+
+
+class RoPE3DClosedLoopAgent:
+    """Policy, grounding, and depth runner for closed-loop evaluation."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.dev = torch.device(
+            args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        )
+        self.use_amp = self.dev.type == "cuda" and args.precision == "bf16"
+        ckpt = Path(args.ckpt).expanduser().resolve()
+        if ckpt.name == "full_weights.pt":
+            root = ckpt.parent.parent
+        else:
+            root = ckpt / "actor" if (ckpt / "actor").is_dir() else ckpt
+        cfg = RoPE3DVlaConfig.from_dict(
+            json.loads((root / "config.json").read_text(encoding="utf-8"))
+        )
+        w_p = (
+            ckpt if ckpt.is_file() else (root / "model_state_dict" / "full_weights.pt")
+        )
+        self.model = RoPE3DActionDiT(cfg).to(self.dev).eval()
+        sd = torch.load(w_p, map_location="cpu", weights_only=True)
+        self.model.load_state_dict(
+            {e3m._strip_key(k): v for k, v in sd.items()}, strict=True
+        )
+        self.depth = DepthAdapter(
+            args.depth_source, args.depth_ckpt, self.dev, args.dinov2_model_path
+        )
+        self.vlm_model: Any = None
+        self.vlm_proc: Any = None
+        need_vlm = args.grounding_mode == "live_vlm_s" or (
+            args.grounding_mode == "shuffled_s" and args.shuffle_source == "live_vlm_s"
+        )
+        if need_vlm:
+            if args.vlm_model_path is None:
+                raise ValueError("--vlm-model-path is required for live_vlm_s")
+            import transformers
+            from transformers import AutoConfig, AutoProcessor
+
+            mp = str(args.vlm_model_path.expanduser().resolve())
+            mtype = AutoConfig.from_pretrained(mp).model_type
+            cls_name = (
+                "Qwen2_5_VLForConditionalGeneration"
+                if mtype == "qwen2_5_vl"
+                else "Qwen3VLForConditionalGeneration"
+            )
+            cls = getattr(transformers, cls_name, None)
+            if cls is None:
+                raise ImportError(
+                    f"{cls_name} unavailable in transformers=={transformers.__version__}"
+                )
+            self.vlm_model = cls.from_pretrained(
+                mp,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="eager",
+                device_map=str(self.dev),
+            ).eval()
+            self.vlm_proc = AutoProcessor.from_pretrained(mp)
+        self._text_cache: dict[str, dict[str, Any]] = {}
+
+    def _get_text(self, prompt: str) -> dict[str, Any]:
+        if prompt not in self._text_cache:
+            tc = extract_vlm_text_embeddings(
+                [prompt],
+                vlm_model_path=self.args.vlm_model_path,
+                max_tokens=self.args.max_text_tokens,
+                fallback_dim=self.model.config.text_dim,
+            )
+            self._text_cache[prompt] = {
+                "t_txt": tc["embeds"][0].float().to(self.dev),
+                "valid": tc["valid_mask"][0].to(self.dev),
+                "parsed": tc["parsed"][0],
+            }
+        return self._text_cache[prompt]
+
+    @torch.inference_mode()
+    def predict_chunk(
+        self,
+        wrist_f: e3m.MultiModalFrame,
+        ext_f: e3m.MultiModalFrame,
+        prompt: str,
+        ee_p: np.ndarray,
+        ee_r: np.ndarray,
+        grip_norm: float,
+        prev_delta: np.ndarray,
+        chunk_idx: int,
+        cached_s: list[torch.Tensor] | None,
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, list[torch.Tensor] | None, dict[str, float]]:
+        """Predict one 10D action chunk and return ``(chunk, cached_s, latencies)``."""
+        txt = self._get_text(prompt)
+        depths, norms, confs, d_ms = self.depth.predict([wrist_f, ext_f])
+        v_ms, use_vlm, s_maps = 0.0, self.vlm_model is not None, cached_s
+        if use_vlm and (
+            s_maps is None or chunk_idx % max(1, self.args.vlm_refresh_every) == 0
+        ):
+            t0 = time.perf_counter()
+            s_maps = extract_vlm_s_for_views(
+                self.vlm_model,
+                self.vlm_proc,
+                [wrist_f.rgb, ext_f.rgb],
+                prompt,
+                max_tokens=self.args.max_text_tokens,
+            )
+            if self.dev.type == "cuda":
+                torch.cuda.synchronize(self.dev)
+            v_ms = (time.perf_counter() - t0) * 1e3
+        segs = (
+            None
+            if use_vlm
+            else [
+                np.where(
+                    f.target_mask, SEG_TARGET, np.where(f.dest_mask, SEG_DEST, 0)
+                ).astype(np.uint8)
+                for f in (wrist_f, ext_f)
+            ]
+        )
+        tp0 = time.perf_counter()
+        toks = lift_multiview_depth_to_tokens(
+            depths,
+            [wrist_f.cam2base_cv, ext_f.cam2base_cv],
+            [wrist_f.intrinsics, ext_f.intrinsics],
+            grid_sizes=((32, 32), (16, 16)),
+            normals_base=norms,
+            confidences=confs,
+            s_rel_maps=s_maps,
+            seg_maps=segs,
+        )
+        if use_vlm:
+            s_rel = toks["s_rel"].to(self.dev)
+        else:
+            seg, pi = toks["seg_ids"], txt["parsed"]
+            s_rel = torch.full(
+                (seg.shape[0], self.args.max_text_tokens), -2.0, device=self.dev
+            )
+            tr = torch.nonzero(seg == SEG_TARGET, as_tuple=False).squeeze(-1)
+            if tr.numel() > 0 and pi["target_indices"]:
+                s_rel[
+                    tr[:, None],
+                    torch.tensor(pi["target_indices"], device=self.dev)[None, :],
+                ] = 4.0
+            dr = torch.nonzero(seg == SEG_DEST, as_tuple=False).squeeze(-1)
+            if dr.numel() > 0 and pi["dest_indices"]:
+                s_rel[
+                    dr[:, None],
+                    torch.tensor(pi["dest_indices"], device=self.dev)[None, :],
+                ] = 4.0
+        if self.args.grounding_mode == "shuffled_s":
+            s_rel = s_rel[
+                torch.from_numpy(rng.permutation(s_rel.shape[0])).to(self.dev)
+            ]
+        obs_ax = compute_observer_axes_base(
+            torch.as_tensor(ext_f.cam2base_cv, dtype=torch.float32, device=self.dev)
+        )
+        obs = {
+            "p_scene": toks["p_scene"][None].to(self.dev),
+            "n_scene": toks["n_scene"][None].to(self.dev),
+            "log_rho": toks["log_rho"][None].to(self.dev),
+            "conf": toks["conf"][None].to(self.dev),
+            "scene_valid": toks["scene_valid"][None].to(self.dev),
+            "s_rel": s_rel[None],
+            "t_txt": txt["t_txt"][None],
+            "text_valid_mask": txt["valid"][None],
+            "p_ee": torch.as_tensor(ee_p, dtype=torch.float32, device=self.dev).view(
+                1, 1, 3
+            ),
+            "r_ee": torch.as_tensor(ee_r, dtype=torch.float32, device=self.dev).view(
+                1, 1, 3, 3
+            ),
+            "grip": torch.tensor(
+                [[[float(grip_norm)]]], dtype=torch.float32, device=self.dev
+            ),
+            "prev_delta": torch.as_tensor(
+                prev_delta, dtype=torch.float32, device=self.dev
+            ).view(1, 1, 9),
+            "obs_axes": obs_ax.view(1, 1, 6),
+        }
+        with torch.amp.autocast(
+            self.dev.type, dtype=torch.bfloat16, enabled=self.use_amp
+        ):
+            chunk = (
+                self.model.sample_actions(obs, num_steps=self.args.ode_steps)[0]
+                .float()
+                .cpu()
+                .numpy()
+            )
+        if self.dev.type == "cuda":
+            torch.cuda.synchronize(self.dev)
+        p_ms = (time.perf_counter() - tp0) * 1e3
+        return (
+            chunk,
+            s_maps,
+            {
+                "depth_ms": d_ms,
+                "vlm_ms": v_ms,
+                "policy_ms": p_ms,
+                "total_ms": d_ms + v_ms + p_ms,
+            },
+        )
+
+
+def _rollout_loop(
+    agent: RoPE3DClosedLoopAgent,
+    prompt: str,
+    max_steps: int,
+    max_gw: float,
+    capture_fn: Callable[[], tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]],
+    ee_fn: Callable[[], tuple[np.ndarray, np.ndarray]],
+    gw_fn: Callable[[], float],
+    exec_fn: Callable[[np.ndarray, int], tuple[int, bool]],
+    seed: int,
+) -> dict[str, list[float]]:
+    lats: dict[str, list[float]] = {
+        k: [] for k in ("depth_ms", "vlm_ms", "policy_ms", "total_ms")
+    }
+    rng, (prev_p, prev_r) = np.random.default_rng(seed), ee_fn()
+    prev_d = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
+    cached_s: list[torch.Tensor] | None = None
+    step, ci = 0, 0
+    while step < max_steps:
+        ext_f, wri_f = capture_fn()
+        cur_p, cur_r = ee_fn()
+        if ci > 0:
+            prev_d = np.concatenate(
+                (cur_r.T @ (cur_p - prev_p), rotation_to_6d(cur_r.T @ prev_r))
+            ).astype(np.float32)
+        prev_p, prev_r = cur_p.copy(), cur_r.copy()
+        gn = float(np.clip(gw_fn() / max(max_gw, 1e-6), 0.0, 1.0))
+        chunk, cached_s, lc = agent.predict_chunk(
+            wri_f, ext_f, prompt, cur_p, cur_r, gn, prev_d, ci, cached_s, rng
+        )
+        for k, v in lc.items():
+            lats[k].append(v)
+        ran, done = exec_fn(chunk, agent.args.exec_horizon)
+        step, ci = step + max(1, ran), ci + 1
+        if done:
+            break
+    return lats
+
+
+def _run_mujoco_dp(agent: RoPE3DClosedLoopAgent, ep_idx: int) -> dict[str, Any]:
+    e3m._ensure_vla_sim_datagen_importable()
+    from vla_sim_datagen.backends import get_backend
+    from vla_sim_datagen.config import get_preset
+    from vla_sim_datagen.embodiments import get_embodiment
+    from vla_sim_datagen.geometry import cam2world_gl_to_cv
+    from vla_sim_datagen.randomizers import build_default_randomization_pipeline
+    from vla_sim_datagen.scene.builder import SceneBuilder
+    from vla_sim_datagen.scene.catalog import TextureLibrary
+    from vla_sim_datagen.tasks import TrajectoryRecorder, get_task
+
+    from evaluations.vla_sim.rollout import (
+        EE_LOCAL_REPRESENTATION,
+        classify_failure_bucket,
+        compute_ee_controller_target,
+        decode_action_chunk_world,
+    )
+
+    ep_seed = agent.args.seed + ep_idx
+    dp_cfg = get_preset(
+        agent.args.task_suite, embodiment=agent.args.robot_uid or "fr3_robotiq2f85"
+    )
+    if agent.args.target_dz_cm != 0.0:
+        dz = agent.args.target_dz_cm / 100.0
+        dp_cfg.randomization.table_z_offset_range_m = (dz, dz)
+    max_steps = agent.args.max_steps or int(dp_cfg.task.max_policy_steps)
+    rw, rh = (
+        int(dp_cfg.embodiment.render_size[0]),
+        int(dp_cfg.embodiment.render_size[1]),
+    )
+    emb, backend, task = (
+        get_embodiment(dp_cfg.embodiment),
+        get_backend(dp_cfg.runtime.backend_name),
+        get_task(dp_cfg),
+    )
+    tlib = getattr(task, "_tex_lib", None) or TextureLibrary(
+        dp_cfg.task.textures_dir_path, dp_cfg.randomization.texture_size
+    )
+    rng = np.random.default_rng(ep_seed)
+    rp = build_default_randomization_pipeline(dp_cfg, tlib)
+    sp = rp.sample_phase(["surface"], rng, {})["surface"]
+    sr = rp.get("surface")
+    layout = task.sample_layout(rng, emb, sr)
+    ws = dp_cfg.workspace
+    cx, cy = (
+        0.5 * (ws.workspace_xy_min[0] + ws.workspace_xy_max[0]),
+        0.5 * (ws.workspace_xy_min[1] + ws.workspace_xy_max[1]),
+    )
+    tz = sr.support_surface_z(cx, cy)
+    ctx = {
+        "table_z_offset_m": sp["table_z_offset_m"],
+        "table_z_center": tz,
+        "wall_aabbs": sp.get("wall_aabbs", []),
+        "robot_base_pose": emb.base_pose_matrix(),
+        "critical_corners_world": layout.critical_corners_world,
+        "workspace_center_world": [cx, cy, tz + 0.03],
+        "sightline_points": emb.default_sightline_points(),
+        "supports_midair_recovery": layout.supports_midair_recovery,
+        "target_entity": layout.target_name,
+        "midair_dest_xy": layout.midair_dest_xy,
+        "midair_dest_top_z": layout.midair_dest_top_z,
+    }
+    rp.sample_phase(["visual", "camera", "dynamics", "initial_state"], rng, ctx)
+    bp, scene = SceneBuilder(dp_cfg).build_blueprint(
+        emb, layout.objects, layout.receptacle, rp, rng, cabinet=layout.cabinet
+    )
+    use_egl = bool(dp_cfg.runtime.egl) and os.environ.get("MUJOCO_GL") != "osmesa"
+    with backend.build_world(bp, emb, egl=use_egl) as world:
+        anchors = [
+            (
+                world.get_body_pose(o.name)[0],
+                float(world.get_body_pose(o.name)[0][2] + o.asset.half_extents[2]),
+            )
+            for o in layout.objects
+        ]
+        ctx.update({"built_scene": scene, "anchor_objects": anchors})
+        rp.apply_initial_state(world, emb, ctx, rng)
+        rec = TrajectoryRecorder(
+            world, scene, layout, render_size=(rw, rh), sim_t0=0.0, defer_rendering=True
+        )
+        b2w = np.asarray(emb.base_pose_matrix(), dtype=np.float64)
+        w2b, cls_ent = e3m.se3_inv(b2w), rec._geometry_class_entities()
+
+        def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
+            cams = (scene.primary_cam_name, scene.wrist_cam_name)
+            rgbs = [world.render_rgb(c, rw, rh) for c in cams]
+            dmms, segs = world.render_geometry_multi(cams, rw, rh, cls_ent)
+            fs = []
+            for i, c in enumerate(cams):
+                pos, rgl = world.get_camera_world_pose(c)
+                c2b = w2b @ cam2world_gl_to_cv(e3m._make_se3(rgl, pos))
+                intr = tuple(float(v) for v in world.get_camera_intrinsics(c, rw, rh))
+                fs.append(
+                    e3m.MultiModalFrame(
+                        rgbs[i],
+                        dmms[i].astype(np.float64) * 1e-3,
+                        segs[i] == 1,
+                        segs[i] == 2,
+                        segs[i] == 3,
+                        intr,
+                        c2b,
+                    )
+                )
+            return fs[0], fs[1]
+
+        def _ee() -> tuple[np.ndarray, np.ndarray]:
+            ee = emb.get_ee_pose(world)
+            m = w2b @ e3m._make_se3(ee.rot, ee.pos)
+            return m[:3, 3], m[:3, :3]
+
+        def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
+            ea, qa = emb.get_ee_pose(world), emb.get_arm_qpos(world)
+            dec = decode_action_chunk_world(
+                raw,
+                action_representation=EE_LOCAL_REPRESENTATION,
+                anchor_ee_pos=ea.pos,
+                anchor_ee_rot=ea.rot,
+                anchor_qpos=qa,
+                base_pose_matrix=b2w,
+                expected_horizon=int(raw.shape[0]),
+                expected_action_dim=10,
+                arm_dof=emb.arm_dof,
+            )
+            ran = 0
+            for k in range(max(1, min(eh, int(raw.shape[0])))):
+                qc, _, _ = compute_ee_controller_target(
+                    emb,
+                    world,
+                    dec.target_positions[k],
+                    dec.target_rotations[k],
+                    controller="ik",
+                )
+                rec.step_and_record(
+                    emb.make_command(
+                        qc, float(np.clip(dec.gripper_closedness[k], 0.0, 1.0))
+                    ),
+                    "rope3d_vla",
+                    is_hold=False,
+                )
+                ran += 1
+            return ran, False
+
+        lats = _rollout_loop(
+            agent,
+            str(layout.prompt),
+            max_steps,
+            0.0868,
+            _cap,
+            _ee,
+            lambda: float(emb.get_gripper_width(world)),
+            _exec,
+            ep_seed,
+        )
+        verdict = task.verify(world, scene, layout, rec, True, "")
+        wl = bool(any(rec.post_wrong_object_lift))
+        rb = classify_failure_bucket(
+            strict_success=verdict.strict_success,
+            failure_mode=verdict.status,
+            task_type=dp_cfg.task.task_type,
+            approach_5cm=bool(rec.min_tcp_target_distance_m <= 0.05),
+            correct_target_contact_ever=rec.correct_target_contact_ever,
+            wrong_object_lift=wl,
+            wrong_object_contact_ever=bool(rec.wrong_grasp_objects),
+        )
+        return {
+            "case_id": f"dp_{agent.args.task_suite}_{ep_idx:03d}_s{ep_seed}",
+            "prompt": str(layout.prompt),
+            "success": bool(verdict.strict_success),
+            "failure_bucket": _map_bucket(
+                rb,
+                bool(verdict.strict_success),
+                wl,
+                bool(rec.correct_target_contact_ever),
+            ),
+            "raw_bucket": rb,
+            "latency": {k: _lat_stats(v) for k, v in lats.items()},
+        }
+
+
+def _run_ms3_or_libero(
+    agent: RoPE3DClosedLoopAgent, case: dict[str, Any]
+) -> dict[str, Any]:
+    need_d, env = agent.args.depth_source == "gt", None
+    try:
+        if agent.args.env == "libero":
+            libero_env._ensure_libero_importable()
+            from libero.libero import benchmark, get_libero_path
+
+            ruid = agent.args.robot_uid or libero_robotiq_gripper.LIBERO_ROBOTIQ_UID
+            rot180, max_gw = (
+                libero_env._wrist_rotate_180_for_libero(agent.args.camera_view),
+                libero_env._max_open_width_for_libero(ruid),
+            )
+            cont_g = ruid == libero_robotiq_gripper.LIBERO_ROBOTIQ_UID
+            b = benchmark.get_benchmark_dict()[case["suite"]]()
+            env = libero_env._make_libero_env(
+                os.path.join(get_libero_path("bddl_files"), case["bddl_rel"]),
+                robot_uid=ruid,
+                camera_heights=360,
+                camera_widths=640,
+            )
+            sd_ep = int(case["task_id"]) * 100 + int(case["init_idx"])
+            obs = libero_env._reset_libero_episode(
+                env,
+                seed=sd_ep,
+                init_state=b.get_task_init_states(int(case["task_id"]))[
+                    int(case["init_idx"])
+                ],
+                robot_uid=ruid,
+                camera_view=agent.args.camera_view,
+                settle_steps=10,
+            )
+            sim = env.env.sim
+            bid = sim.model.body_name2id("robot0_base")
+            bp, br = (
+                sim.data.body_xpos[bid].astype(np.float64).copy(),
+                sim.data.body_xmat[bid].reshape(3, 3).astype(np.float64).copy(),
+            )
+            tname, prompt = (
+                case["target_object"],
+                str(case.get("prompt") or f"Pick up {case['target_object']}."),
+            )
+            lg, rg = libero_env._resolve_gripper_finger_geom_ids(env)
+            pads = libero_robotiq_gripper.resolve_libero_pad_geom_ids(env)
+            tgids, rob_g = (
+                libero_env._resolve_object_geom_ids(env, tname),
+                e3m.sop._resolve_libero_robot_geom_ids(env),
+            )
+            dnames = case.get(
+                "distractor_objects",
+                [
+                    n
+                    for n in case["all_objects"]
+                    if n != tname and "basket" not in n and "plate" not in n
+                ],
+            )
+            tracker = contract.LiftHoldTracker(
+                float(libero_env._get_libero_body_pos(env, tname)[2]),
+                {n: float(libero_env._get_libero_body_pos(env, n)[2]) for n in dnames},
+                control_freq_hz=20.0,
+            )
+
+            def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
+                return (
+                    e3m._capture_libero_multimodal(
+                        env,
+                        "agentview",
+                        tgids,
+                        rob_g,
+                        rotate_wrist_180=rot180,
+                        need_depth=need_d,
+                    ),
+                    e3m._capture_libero_multimodal(
+                        env,
+                        "robot0_eye_in_hand",
+                        tgids,
+                        rob_g,
+                        rotate_wrist_180=rot180,
+                        need_depth=need_d,
+                    ),
+                )
+
+            def _ee() -> tuple[np.ndarray, np.ndarray]:
+                return br.T @ (
+                    obs["robot0_eef_pos"].astype(np.float64) - bp
+                ), contract.panda_rot_to_d18_rot(
+                    br.T @ Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix()
+                )
+
+            def _gw() -> float:
+                return float(
+                    libero_robotiq_gripper.get_libero_gripper_width_m(
+                        env, obs, robot_uid=ruid, pad_geom_ids=pads
+                    )
+                )
+
+            def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
+                nonlocal obs
+                cp, cr, qc = (
+                    obs["robot0_eef_pos"].astype(np.float64),
+                    Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix(),
+                    obs["robot0_joint_pos"].astype(np.float64),
+                )
+                dec = contract.decode_d18_ee_local_for_panda(
+                    raw,
+                    anchor_panda_pos=cp,
+                    anchor_panda_rot=cr,
+                    anchor_qpos=qc,
+                    expected_horizon=int(raw.shape[0]),
+                )
+                hs = max(1, min(eh, int(raw.shape[0])))
+                n20 = max(1, int(round(hs * 20.0 / 15.0)))
+                p20, r20, g20 = libero_env._resample_chunk_for_20hz(
+                    cp,
+                    cr,
+                    float(np.clip(1.0 - _gw() / max_gw, 0, 1)),
+                    dec.target_positions[:hs],
+                    dec.target_rotations[:hs],
+                    dec.gripper_closedness[:hs],
+                    n_out=n20,
+                )
+                for k in range(n20):
+                    act = libero_env._osc_pose_feedback_action(
+                        obs["robot0_eef_pos"].astype(np.float64),
+                        Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix(),
+                        p20[k],
+                        r20[k],
+                        float(g20[k]),
+                        continuous_gripper=cont_g,
+                    )
+                    obs, _, _, _ = env.step(act)
+                    if tracker.update(
+                        obs["robot0_eef_pos"].astype(np.float64),
+                        libero_env._get_libero_body_pos(env, tname),
+                        {n: libero_env._get_libero_body_pos(env, n) for n in dnames},
+                        libero_env._check_libero_gripper_contact(env, lg, rg, tgids),
+                    ):
+                        return k + 1, True
+                return n20, False
+
+            lats = _rollout_loop(
+                agent,
+                prompt,
+                agent.args.max_steps or 460,
+                max_gw,
+                _cap,
+                _ee,
+                _gw,
+                _exec,
+                sd_ep,
+            )
+        else:
+            ruid = agent.args.robot_uid or "fr3_robotiq_2f85_wristcam"
+            max_gw = 0.080 if ("panda" in ruid and "robotiq" not in ruid) else 0.086
+            env = maniskill_env._make_single_episode_env(
+                case, camera_view=agent.args.camera_view, robot_uid=ruid
+            )
+            if agent.args.target_dz_cm != 0.0:
+                stress_test.apply_maniskill_elevation(
+                    env,
+                    seed=int(case["seed"]),
+                    target_dz_cm=float(agent.args.target_dz_cm),
+                )
+            else:
+                env.reset(seed=int(case["seed"]))
+            obs = maniskill_env.settle_maniskill_env(env, settle_steps=10)
+            rot180 = maniskill_env._wrist_rotate_180_for_env(env)
+            ta = env.unwrapped.obj_actors[int(case["target_idx"])]
+            tseg, rsegs = (
+                int(ta.per_scene_id[0].item()),
+                {
+                    int(lk.per_scene_id[0].item())
+                    for lk in env.unwrapped.agent.robot.links
+                },
+            )
+            _, _, _, _, rpw, rrw = maniskill_env._get_ms_state(env)
+            dists = {
+                f"obj_{j}": env.unwrapped.obj_actors[j]
+                for j in range(len(env.unwrapped.obj_actors))
+                if j != int(case["target_idx"])
+            }
+            tracker = contract.LiftHoldTracker(
+                float(ta.pose.p[0, 2].item()),
+                {k: float(a.pose.p[0, 2].item()) for k, a in dists.items()},
+                control_freq_hz=15.0,
+            )
+            prompt = str(
+                case.get("prompt")
+                or f"Pick up the {case['objects'][int(case['target_idx'])]['name']}."
+            )
+
+            def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
+                return (
+                    e3m._capture_maniskill_multimodal(
+                        env,
+                        obs,
+                        "base_camera",
+                        tseg,
+                        rsegs,
+                        rpw,
+                        rrw,
+                        rotate_wrist_180=rot180,
+                        need_depth=need_d,
+                    ),
+                    e3m._capture_maniskill_multimodal(
+                        env,
+                        obs,
+                        "hand_camera",
+                        tseg,
+                        rsegs,
+                        rpw,
+                        rrw,
+                        rotate_wrist_180=rot180,
+                        need_depth=need_d,
+                    ),
+                )
+
+            def _ee() -> tuple[np.ndarray, np.ndarray]:
+                st = maniskill_env._get_ms_state(env)
+                return rrw.T @ (st[0] - rpw), contract.panda_rot_to_d18_rot(
+                    rrw.T @ st[1]
+                )
+
+            def _gw() -> float:
+                return float(maniskill_env._get_ms_state(env)[3])
+
+            def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
+                nonlocal obs
+                cp, cr, qc, _, rpn, rrn = maniskill_env._get_ms_state(env)
+                dec = contract.decode_d18_ee_local_for_panda(
+                    raw,
+                    anchor_panda_pos=cp,
+                    anchor_panda_rot=cr,
+                    anchor_qpos=qc,
+                    expected_horizon=int(raw.shape[0]),
+                )
+                he = max(1, min(eh, int(raw.shape[0])))
+                for k in range(he):
+                    obs, _, _, _, _ = env.step(
+                        maniskill_env._world_pose_to_ms_action(
+                            dec.target_positions[k],
+                            dec.target_rotations[k],
+                            float(dec.gripper_closedness[k]),
+                            rpn,
+                            rrn,
+                        )
+                    )
+                    pnow = maniskill_env._get_ms_state(env)[0]
+                    if tracker.update(
+                        pnow,
+                        ta.pose.p[0].detach().cpu().numpy().astype(np.float64),
+                        {
+                            kd: a.pose.p[0].detach().cpu().numpy().astype(np.float64)
+                            for kd, a in dists.items()
+                        },
+                        maniskill_env._check_ms_finger_contact(env, ta),
+                    ):
+                        return k + 1, True
+                return he, False
+
+            lats = _rollout_loop(
+                agent,
+                prompt,
+                agent.args.max_steps or 380,
+                max_gw,
+                _cap,
+                _ee,
+                _gw,
+                _exec,
+                int(case["seed"]),
+            )
+        m = dataclasses.asdict(tracker.finalize())
+        return {
+            "case_id": str(case["case_id"]),
+            "prompt": prompt,
+            "success": bool(m["strict_success"]),
+            "failure_bucket": _map_bucket(
+                str(m["failure_bucket"]),
+                bool(m["strict_success"]),
+                bool(m.get("wrong_object_lift")),
+                bool(m.get("ever_target_contact")),
+            ),
+            "raw_bucket": str(m["failure_bucket"]),
+            "latency": {k: _lat_stats(v) for k, v in lats.items()},
+        }
+    finally:
+        if env is not None:
+            env.close()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for closed-loop evaluation."""
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--env",
+        choices=("mujoco_dp", "maniskill", "maniskill3", "libero"),
+        required=True,
+    )
+    ap.add_argument("--task-suite", default="all")
+    ap.add_argument(
+        "--camera-view", choices=("native", "d18_aligned"), default="d18_aligned"
+    )
+    ap.add_argument("--robot-uid", default=None)
+    ap.add_argument("--target-dz-cm", type=float, default=0.0)
+    ap.add_argument("--panel-path", type=Path, default=None)
+    ap.add_argument("--ckpt", type=Path, required=True)
+    ap.add_argument(
+        "--grounding-mode",
+        choices=("oracle_role", "live_vlm_s", "shuffled_s"),
+        default="oracle_role",
+    )
+    ap.add_argument(
+        "--shuffle-source", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
+    )
+    ap.add_argument("--vlm-model-path", type=Path, default=None)
+    ap.add_argument("--vlm-refresh-every", type=int, default=4)
+    ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
+    ap.add_argument("--depth-ckpt", type=Path, default=None)
+    ap.add_argument("--dinov2-model-path", type=Path, default=None)
+    ap.add_argument("--exec-horizon", type=int, default=8)
+    ap.add_argument("--ode-steps", type=int, default=10)
+    ap.add_argument("--max-text-tokens", type=int, default=32)
+    ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--out-json", type=Path, required=True)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run closed-loop evaluation and write strict JSON summary."""
+    args = parse_args(argv)
+    if args.env == "maniskill":
+        args.env = "maniskill3"
+    agent = RoPE3DClosedLoopAgent(args)
+    episodes: list[dict[str, Any]] = []
+    if args.env == "mujoco_dp":
+        episodes = [_run_mujoco_dp(agent, i) for i in range(args.limit)]
+    else:
+        pp = args.panel_path or (
+            g3d.DEFAULT_LIBERO_PANEL if args.env == "libero" else g3d.DEFAULT_MS3_PANEL
+        )
+        panel = json.loads(pp.read_text(encoding="utf-8"))
+        cases = [
+            c
+            for c in panel["cases"]
+            if args.task_suite == "all" or c["suite"] == args.task_suite
+        ][: args.limit]
+        episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+    n_ok = sum(1 for e in episodes if e["success"])
+    all_lat = {
+        k: [
+            e["latency"][k]["mean_ms"]
+            for e in episodes
+            if e["latency"][k]["mean_ms"] is not None
+        ]
+        for k in ("depth_ms", "vlm_ms", "policy_ms", "total_ms")
+    }
+    report = {
+        "env": args.env,
+        "task_suite": args.task_suite,
+        "grounding_mode": args.grounding_mode,
+        "depth_source": args.depth_source,
+        "n_episodes": len(episodes),
+        "success_count": n_ok,
+        "success_rate_pct": round(100.0 * n_ok / max(len(episodes), 1), 2),
+        "failure_breakdown": dict(Counter(e["failure_bucket"] for e in episodes)),
+        "latency_ms": {k: _lat_stats(v) for k, v in all_lat.items()},
+        "episodes": episodes,
+    }
+    e3m.save_strict_json(args.out_json, report)
+    print(json.dumps({k: v for k, v in report.items() if k != "episodes"}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

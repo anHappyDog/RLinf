@@ -1,0 +1,186 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for strictly-firewalled FrustumDepthHead."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
+    FrustumDepthConfig,
+    FrustumDepthHead,
+    build_frustum_cost_volume,
+    compute_cam_fd_normals,
+    compute_frustum_loss,
+)
+
+
+def _make_synthetic_rig(
+    batch: int = 2,
+    num_views: int = 3,
+    feat_c: int = 16,
+    feat_hw: tuple[int, int] = (8, 12),
+    orig_hw: tuple[int, int] = (176, 312),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(7)
+    feats = torch.randn(batch, num_views, feat_c, *feat_hw, generator=g)
+    intr = (
+        torch.tensor(
+            [260.0, 260.0, orig_hw[1] / 2.0, orig_hw[0] / 2.0], dtype=torch.float32
+        )
+        .view(1, 1, 4)
+        .expand(batch, num_views, 4)
+        .clone()
+    )
+    c2b = (
+        torch.eye(4, dtype=torch.float32)
+        .view(1, 1, 4, 4)
+        .repeat(batch, num_views, 1, 1)
+    )
+    c2b[:, 1, 0, 3] = 0.08
+    c2b[:, 2, 1, 3] = 0.06
+    c2b[:, :, 2, 3] = 0.5
+    return feats, intr, c2b
+
+
+def test_se3_and_world_z_invariance() -> None:
+    """Rigid world SE(3) shift (+1.5,-0.8,+0.15 m) & 180-deg yaw leaves outputs identical."""
+    torch.manual_seed(0)
+    feats, intr, c2b = _make_synthetic_rig()
+    head = FrustumDepthHead(
+        FrustumDepthConfig(
+            num_planes=16, volume_channels=16, head_channels=16, num_3d_blocks=2
+        )
+    ).eval()
+
+    vol_a, ld_a, ov_a = build_frustum_cost_volume(
+        feats,
+        intr,
+        c2b,
+        ref_idx=0,
+        src_indices=(1, 2),
+        orig_hw=(176, 312),
+        depth_range=(0.1, 1.5),
+        num_planes=16,
+    )
+    out_a = head(vol_a, ld_a)
+
+    theta = math.pi
+    rot_z = torch.tensor(
+        [
+            [math.cos(theta), -math.sin(theta), 0.0, 1.5],
+            [math.sin(theta), math.cos(theta), 0.0, -0.8],
+            [0.0, 0.0, 1.0, 0.15],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    c2b_b = torch.matmul(rot_z.view(1, 1, 4, 4), c2b)
+    vol_b, ld_b, ov_b = build_frustum_cost_volume(
+        feats,
+        intr,
+        c2b_b,
+        ref_idx=0,
+        src_indices=(1, 2),
+        orig_hw=(176, 312),
+        depth_range=(0.1, 1.5),
+        num_planes=16,
+    )
+    out_b = head(vol_b, ld_b)
+
+    assert torch.equal(ov_a, ov_b)
+    assert (vol_a - vol_b).abs().max().item() < 1e-5
+    assert (out_a["depth_m"] - out_b["depth_m"]).abs().max().item() < 1e-5
+    assert (out_a["normal_cam"] - out_b["normal_cam"]).abs().max().item() < 1e-5
+    assert (out_a["confidence"] - out_b["confidence"]).abs().max().item() < 1e-5
+
+
+def test_outputs_bounds_and_loss_gradients() -> None:
+    """Output shapes, metric bounds, unit normals (n_z<0), and finite gradients."""
+    torch.manual_seed(1)
+    feats, intr, c2b = _make_synthetic_rig()
+    d_min, d_max = 0.08, 1.2
+    vol, ld, _ = build_frustum_cost_volume(
+        feats,
+        intr,
+        c2b,
+        ref_idx=0,
+        src_indices=(1, 2),
+        orig_hw=(176, 312),
+        depth_range=(d_min, d_max),
+        num_planes=16,
+    )
+    head = FrustumDepthHead(
+        FrustumDepthConfig(
+            num_planes=16, volume_channels=16, head_channels=16, num_3d_blocks=2
+        )
+    )
+    out = head(vol, ld)
+    depth_m, normal_cam, conf = out["depth_m"], out["normal_cam"], out["confidence"]
+
+    assert depth_m.shape == (2, 1, 8, 12)
+    assert normal_cam.shape == (2, 3, 8, 12)
+    assert conf.shape == (2, 1, 8, 12)
+    assert depth_m.min().item() >= d_min - 1e-5
+    assert depth_m.max().item() <= d_max + 1e-5
+    assert (normal_cam.norm(dim=1) - 1.0).abs().max().item() < 1e-5
+    assert (normal_cam[:, 2] < 0.0).all()
+    assert conf.min().item() >= 0.0 and conf.max().item() <= 1.0
+
+    gt_d = torch.full((2, 1, 8, 12), 0.55)
+    gt_v = torch.ones((2, 1, 8, 12), dtype=torch.bool)
+    gt_n, gt_nv = compute_cam_fd_normals(gt_d, intr[:, 0], orig_hw=(176, 312))
+    losses = compute_frustum_loss(
+        out, gt_d, gt_v, gt_normal_cam=gt_n, gt_normal_valid=gt_nv
+    )
+    losses["loss"].backward()
+    assert torch.isfinite(losses["loss"])
+    assert any(
+        p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+        for p in head.parameters()
+    )
+
+
+def test_non_overlap_pixels_supervised_to_zero_confidence() -> None:
+    """Pixels with zero multi-view overlap must receive confidence target 0.0."""
+    torch.manual_seed(2)
+    head = FrustumDepthHead(
+        FrustumDepthConfig(
+            num_planes=8, volume_channels=8, head_channels=8, num_3d_blocks=1
+        )
+    )
+    vol = torch.zeros(1, 4, 8, 6, 8)
+    ld = torch.linspace(math.log(0.1), math.log(1.0), 8).view(1, 8)
+    vol[:, 2] = ld.view(1, 8, 1, 1)
+    # Left half has overlap=0; right half has overlap=1.
+    vol[:, 1, :, :, 4:] = 1.0
+    out = head(vol, ld)
+    assert not out["overlap_mask"][:, :, :, :4].any()
+    assert out["overlap_mask"][:, :, :, 4:].all()
+
+    # Exact depth everywhere, yet left half (non-overlap) must push conf_logits downward.
+    gt_d = out["depth_m"].detach().clone()
+    gt_v = torch.ones_like(gt_d, dtype=torch.bool)
+    out["conf_logits"].retain_grad()
+    losses = compute_frustum_loss(out, gt_d, gt_v)
+    losses["loss"].backward()
+    grad_non_ov = out["conf_logits"].grad[:, :, :, :4]
+    grad_ov = out["conf_logits"].grad[:, :, :, 4:]
+    assert (grad_non_ov > 0.0).all(), (
+        "Non-overlap logits should receive positive grad (pushing conf -> 0)"
+    )
+    assert (grad_ov < 0.0).all(), (
+        "Accurate overlap logits should receive negative grad (pushing conf -> 1)"
+    )
+
+
+def test_config_roundtrip_and_invalid() -> None:
+    """Config serializes cleanly and rejects invalid dimensions."""
+    cfg = FrustumDepthConfig(num_planes=32, volume_channels=24, head_channels=32)
+    assert FrustumDepthConfig.from_dict(cfg.to_dict()) == cfg
+    with pytest.raises(ValueError, match="Invalid"):
+        FrustumDepthConfig(num_planes=1)

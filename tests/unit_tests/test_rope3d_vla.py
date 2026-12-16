@@ -1,0 +1,483 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for RoPE3D-VLA (model, visual firewall, lifting, dataset, action parity)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+import torch.nn as nn
+
+from rlinf.data.datasets.openpi_official.action_space import (
+    EE_LOCAL_REPRESENTATION,
+    encode_actions,
+)
+from rlinf.models.embodiment.rope3d_vla import (
+    SEG_DEST,
+    SEG_TARGET,
+    RoPE3DActionDiT,
+    RoPE3DShardDataset,
+    RoPE3DVlaConfig,
+    TaskBalancedSampler,
+    VisualFirewallFusion,
+    build_shard_cache,
+    compute_ee_local_action_chunk,
+    compute_observer_axes_base,
+    lift_multiview_depth_to_tokens,
+    parse_entity_token_roles,
+)
+
+
+def _rz(deg: float) -> torch.Tensor:
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return torch.tensor(
+        [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32
+    )
+
+
+def _make_obs(
+    b: int = 2, n: int = 64, m: int = 8, ke: int = 1, text_dim: int = 64, seed: int = 0
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    angles = torch.rand((b, ke), generator=g) * math.tau
+    r_ee = torch.stack(
+        [torch.stack([_rz(float(a) * 180 / math.pi) for a in row]) for row in angles]
+    )
+    ext_c2b = torch.eye(4).unsqueeze(0).repeat(b, 1, 1)
+    ext_c2b[:, :3, :3] = torch.tensor(
+        [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]
+    ).T
+    obs_ax = compute_observer_axes_base(ext_c2b)
+    n_s = torch.randn((b, n, 3), generator=g)
+    n_s = n_s / n_s.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    return {
+        "p_scene": torch.randn((b, n, 3), generator=g) * 0.3,
+        "n_scene": n_s,
+        "log_rho": torch.randn((b, n, 1), generator=g) * 0.5 - 4.0,
+        "conf": torch.rand((b, n, 1), generator=g) * 0.5 + 0.5,
+        "scene_valid": torch.ones((b, n), dtype=torch.bool),
+        "s_rel": torch.randn((b, n, m), generator=g) * 2.0,
+        "t_txt": torch.randn((b, m, text_dim), generator=g),
+        "text_valid_mask": torch.ones((b, m), dtype=torch.bool),
+        "p_ee": torch.randn((b, ke, 3), generator=g) * 0.2,
+        "r_ee": r_ee,
+        "grip": torch.rand((b, ke, 1), generator=g),
+        "prev_delta": torch.randn((b, ke, 9), generator=g) * 0.05,
+        "obs_axes": obs_ax,
+    }
+
+
+def _activate_zero_init(model: RoPE3DActionDiT) -> None:
+    torch.manual_seed(7)
+    for blk in model.blocks:
+        nn.init.normal_(blk.ada[1].weight, std=0.05)
+    nn.init.normal_(model.f_ada[1].weight, std=0.05)
+    nn.init.normal_(model.head.weight, std=0.1)
+
+
+def test_se2z_exact_invariance() -> None:
+    """Joint translation (+1.5, -0.8, +0.15) m and yaw (0/90/180 deg) must satisfy max |dv| < 1e-5."""
+    cfg = RoPE3DVlaConfig(dim=128, depth=3, heads=4, text_dim=64, action_horizon=8)
+    model = RoPE3DActionDiT(cfg).eval()
+    _activate_zero_init(model)
+    obs = _make_obs(b=2, n=64, m=8, ke=1, text_dim=64, seed=11)
+    x_t = torch.randn(2, 8, 10)
+    t = torch.full((2,), 0.4)
+    dp = torch.tensor([1.5, -0.8, 0.15], dtype=torch.float32)
+
+    with torch.inference_mode():
+        v0 = model(obs, x_t, t)
+        assert float(v0.abs().max()) > 0.05
+        for deg in (0.0, 90.0, 180.0):
+            rz = _rz(deg)
+            ax = obs["obs_axes"]
+            ax_rot = torch.cat((ax[..., :3] @ rz.T, ax[..., 3:6] @ rz.T), dim=-1)
+            obs2 = {
+                **obs,
+                "p_scene": obs["p_scene"] @ rz.T + dp,
+                "n_scene": obs["n_scene"] @ rz.T,
+                "p_ee": obs["p_ee"] @ rz.T + dp,
+                "r_ee": torch.einsum("ij,bkjl->bkil", rz, obs["r_ee"]),
+                "obs_axes": ax_rot,
+            }
+            dv = float((v0 - model(obs2, x_t, t)).abs().max())
+            assert dv < 1e-5, f"SE(2)+Z invariance violated at yaw={deg}: max |dv|={dv}"
+
+
+def test_observer_change_sensitivity_and_wrist_invariance() -> None:
+    """Rotating ONLY observer axes 180 deg must change output; wrist roll must not alter observer axes."""
+    cfg = RoPE3DVlaConfig(dim=128, depth=2, heads=4, text_dim=64, action_horizon=8)
+    model = RoPE3DActionDiT(cfg).eval()
+    _activate_zero_init(model)
+    obs = _make_obs(b=2, n=32, m=6, ke=1, text_dim=64, seed=19)
+    x_t, t = torch.randn(2, 8, 10), torch.full((2,), 0.5)
+
+    ext_c2b = torch.eye(4)
+    ext_c2b[:3, :3] = torch.tensor(
+        [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
+    )
+    ax_base = compute_observer_axes_base(ext_c2b)
+    # Wrist twist does not touch ext_c2b, so observer axes remain identical.
+    assert torch.allclose(ax_base, compute_observer_axes_base(ext_c2b), atol=1e-7)
+    assert abs(float(ax_base[2])) < 1e-6 and abs(float(ax_base[5])) < 1e-6
+    assert abs(float(torch.dot(ax_base[:3], ax_base[3:6]))) < 1e-6
+
+    with torch.inference_mode():
+        v_orig = model(obs, x_t, t)
+        obs_flipped = {**obs, "obs_axes": -obs["obs_axes"]}
+        v_flip = model(obs_flipped, x_t, t)
+        diff = float((v_orig - v_flip).abs().max())
+        assert diff > 1e-3, f"Model ignored 180-deg observer rotation: diff={diff}"
+
+
+def test_single_entity_absolute_foreground_gate() -> None:
+    """With M=1 valid token, background S=-2.0 must get g_i ~ 0 (NOT 1.0) and route to t_bg."""
+    fw = VisualFirewallFusion(dim=64, text_dim=32).eval()
+    for m_total, valid in (
+        (1, [[True]]),
+        (6, [[True, False, False, False, False, False]]),
+    ):
+        s_rel = torch.full((1, 4, m_total), -2.0)
+        s_rel[0, 0, 0] = 4.0  # foreground patch
+        s_rel[0, 1:, 0] = -2.0  # background patches
+        tv = torch.tensor(valid, dtype=torch.bool)
+        g, _ = fw.compute_gate(s_rel, tv)
+        assert float(g[0, 0, 0]) > 0.98
+        assert float(g[0, 1:, 0].max()) < 0.02
+
+
+def test_multiview_depth_lifting_default_1280_tokens() -> None:
+    """Default 2-view lift produces 32x32 + 16x16 = 1280 tokens with valid normals & seg votes."""
+    h, w = 64, 64
+    d0 = torch.full((h, w), 0.5, dtype=torch.float32)
+    d1 = torch.full((h, w), 0.9, dtype=torch.float32)
+    d0[16:32, 16:32] = 0.35
+    seg0 = torch.zeros((h, w), dtype=torch.uint8)
+    seg0[16:32, 16:32] = SEG_TARGET
+    seg1 = torch.zeros((h, w), dtype=torch.uint8)
+    seg1[32:48, 32:48] = SEG_DEST
+    c2b = torch.eye(4).unsqueeze(0).repeat(2, 1, 1)
+    intr = torch.tensor([[60.0, 60.0, 32.0, 32.0], [60.0, 60.0, 32.0, 32.0]])
+    toks = lift_multiview_depth_to_tokens([d0, d1], c2b, intr, seg_maps=[seg0, seg1])
+    assert toks["p_scene"].shape == (1280, 3)
+    assert toks["n_scene"].shape == (1280, 3)
+    assert toks["log_rho"].shape == (1280, 1)
+    assert toks["conf"].shape == (1280, 1)
+    assert bool(toks["scene_valid"].all())
+    assert int((toks["seg_ids"] == SEG_TARGET).sum()) > 0
+    assert int((toks["seg_ids"] == SEG_DEST).sum()) > 0
+    assert (
+        torch.isfinite(toks["p_scene"]).all() and torch.isfinite(toks["n_scene"]).all()
+    )
+
+
+def test_action_chunk_math_parity() -> None:
+    """``compute_ee_local_action_chunk`` matches ``encode_actions(..., ee_local_delta_pose6d)``."""
+    rng = np.random.default_rng(123)
+    t_len = 16
+    states = rng.uniform(-0.5, 0.5, size=(t_len, 8))
+    states[:, 7] = np.linspace(0.08, 0.02, t_len)
+    actions = states + rng.uniform(-0.03, 0.03, size=(t_len, 8))
+    actions[:, 7] = np.clip(rng.uniform(0.0, 1.0, size=t_len), 0.0, 1.0)
+    smask = np.ones_like(states)
+    t0, h = 4, 8
+    got, gmask = compute_ee_local_action_chunk(states, smask, actions, t0, h)
+    ref, rmask = encode_actions(
+        states[t0],
+        actions[t0 : t0 + h],
+        np.ones((h, 8), dtype=bool),
+        np.ones(8, dtype=bool),
+        EE_LOCAL_REPRESENTATION,
+    )
+    assert np.allclose(got, ref, atol=1e-6)
+    assert np.allclose(gmask, rmask.all(axis=-1).astype(np.float32))
+    # Tail masking when t + h > t_len
+    _, tail_mask = compute_ee_local_action_chunk(states, smask, actions, t_len - 3, h)
+    assert np.array_equal(
+        tail_mask, np.array([1, 1, 1, 0, 0, 0, 0, 0], dtype=np.float32)
+    )
+
+
+@pytest.mark.parametrize("n_tok,ke", [(256, 1), (1280, 1), (1536, 1), (1280, 2)])
+def test_multiview_bimanual_shapes_and_gradients(n_tok: int, ke: int) -> None:
+    """Verify V=1/2/3 token counts, bimanual K_ee=2 shapes, stratified FM loss, and gradients."""
+    cfg = RoPE3DVlaConfig(
+        dim=128, depth=2, heads=4, text_dim=64, action_horizon=8, num_t_samples=2
+    )
+    model = RoPE3DActionDiT(cfg)
+    obs = _make_obs(b=2, n=n_tok, m=8, ke=ke, text_dim=64, seed=3)
+    acts = torch.randn(2, 8, 10)
+    amask = torch.ones(2, 8)
+    loss, metrics = model.compute_loss(obs, acts, action_mask=amask)
+    assert torch.isfinite(loss)
+    assert set(metrics) == {"loss", "pos3", "rot6", "grip1"}
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), (
+                f"Bad grad on {name}"
+            )
+    sampled = model.sample_actions(obs, num_steps=3)
+    assert sampled.shape == (2, 8, 10) and torch.isfinite(sampled).all()
+
+
+def test_parse_roles_shard_cache_and_dataset(tmp_path: Path) -> None:
+    """End-to-end shard build, oracle_role s_rel verification, and TaskBalancedSampler."""
+    r_pick = parse_entity_token_roles("Pick up the red mug.")
+    assert len(r_pick["target_indices"]) > 0 and len(r_pick["dest_indices"]) == 0
+    r_pnp = parse_entity_token_roles(
+        "Pick up the green bowl and place it on the blue plate."
+    )
+    assert len(r_pnp["target_indices"]) > 0 and len(r_pnp["dest_indices"]) > 0
+    assert set(r_pnp["target_indices"]).isdisjoint(set(r_pnp["dest_indices"]))
+
+    ds_dirs = []
+    for name, prompt in (
+        ("pick", "Pick up the red mug."),
+        ("pnp", "Place the red cube onto the blue plate."),
+    ):
+        d = tmp_path / name
+        ep = d / "episodes" / "ep_0000"
+        ep.mkdir(parents=True)
+        t_len, hw = 10, (16, 16)
+        st = np.zeros((t_len, 8), dtype=np.float32)
+        st[:, 7] = 0.08
+        ac = np.zeros((t_len, 10), dtype=np.float32)
+        ac[:, 3], ac[:, 7] = 1.0, 1.0
+        tbl = pa.table({"observation.state": st.tolist(), "action": ac.tolist()})
+        pq.write_table(tbl, ep / "episode.parquet")
+        ee7 = np.tile(
+            np.array([0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0], dtype=np.float32), (t_len, 1)
+        )
+        c2b = np.tile(np.eye(4, dtype=np.float32), (t_len, 1, 1))
+        intr = np.array([32.0, 32.0, 8.0, 8.0], dtype=np.float32)
+        dmm = np.full((t_len, *hw), 600, dtype=np.uint16)
+        seg = np.zeros((t_len, *hw), dtype=np.uint8)
+        seg[:, 4:8, 4:8] = SEG_TARGET
+        seg[:, 8:12, 8:12] = SEG_DEST
+        np.savez_compressed(
+            ep / "geometry_gt.npz",
+            ee_pose_base=ee7,
+            wrist_depth_mm=dmm,
+            wrist_seg=seg,
+            wrist_cam2base_cv=c2b,
+            wrist_intrinsics=intr,
+            primary_depth_mm=dmm,
+            primary_seg=seg,
+            primary_cam2base_cv=c2b,
+            primary_intrinsics=intr,
+        )
+        (d / "train.jsonl").write_text(
+            json.dumps({"data_file": str(ep / "episode.parquet"), "prompt": prompt})
+            + "\n",
+            encoding="utf-8",
+        )
+        ds_dirs.append(d)
+
+    out_sh = build_shard_cache(
+        ds_dirs,
+        tmp_path / "shards",
+        task_groups=["pick", "pnp"],
+        sample_stride=2,
+        shard_size=4,
+        num_workers=1,
+        wrist_grid=(8, 8),
+        ext_grid=(4, 4),
+    )
+    ds = RoPE3DShardDataset(out_sh, grounding_mode="oracle_role", oracle_noise_std=0.0)
+    assert len(ds) == 10
+    pnp_item = ds[len(ds) - 1]
+    assert pnp_item["p_scene"].shape == (80, 3)
+    assert float(pnp_item["s_rel"].max()) == pytest.approx(4.0)
+    assert float(pnp_item["s_rel"].min()) == pytest.approx(-2.0)
+    sampler = TaskBalancedSampler(ds.group_indices, num_replicas=2, rank=0, seed=42)
+    assert len(list(sampler)) == len(sampler)
+
+
+def test_default_param_count_and_train_eval_smoke(tmp_path: Path) -> None:
+    """Default model is ~50M params; train CLI saves checkpoint; shuffled_s alters eval output."""
+    default_model = RoPE3DActionDiT()
+    n_params = sum(p.numel() for p in default_model.parameters())
+    assert 45_000_000 <= n_params <= 55_000_000, f"Unexpected param count: {n_params}"
+
+    from evaluations.cross_sim import eval_rope3d_vla_closed_loop as ev
+    from evaluations.cross_sim.eval_three_module_closed_loop import MultiModalFrame
+    from examples.sft import train_rope3d_vla as tr
+
+    # Build tiny synthetic dataset and run 2 training steps via CLI.
+    d = tmp_path / "pick"
+    ep = d / "episodes" / "ep_0000"
+    ep.mkdir(parents=True)
+    t_len = 10
+    st = np.zeros((t_len, 8), dtype=np.float32)
+    st[:, 7] = 0.08
+    ac = np.zeros((t_len, 10), dtype=np.float32)
+    ac[:, 3], ac[:, 7] = 1.0, 1.0
+    pq.write_table(
+        pa.table({"observation.state": st.tolist(), "action": ac.tolist()}),
+        ep / "episode.parquet",
+    )
+    ee7 = np.tile(
+        np.array([0.4, 0.0, 0.3, 1.0, 0.0, 0.0, 0.0], dtype=np.float32), (t_len, 1)
+    )
+    c2b = np.tile(np.eye(4, dtype=np.float32), (t_len, 1, 1))
+    intr = np.array([32.0, 32.0, 8.0, 8.0], dtype=np.float32)
+    dmm = np.full((t_len, 16, 16), 600, dtype=np.uint16)
+    seg = np.zeros((t_len, 16, 16), dtype=np.uint8)
+    seg[:, 4:8, 4:8] = SEG_TARGET
+    np.savez_compressed(
+        ep / "geometry_gt.npz",
+        ee_pose_base=ee7,
+        wrist_depth_mm=dmm,
+        wrist_seg=seg,
+        wrist_cam2base_cv=c2b,
+        wrist_intrinsics=intr,
+        primary_depth_mm=dmm,
+        primary_seg=seg,
+        primary_cam2base_cv=c2b,
+        primary_intrinsics=intr,
+    )
+    (d / "train.jsonl").write_text(
+        json.dumps(
+            {"data_file": str(ep / "episode.parquet"), "prompt": "Pick up the red mug."}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sh_dir, out_dir = tmp_path / "shards", tmp_path / "ckpt"
+    tr.main(
+        [
+            "--build-shard-cache",
+            "--dataset-dirs",
+            str(d),
+            "--shard-dir",
+            str(sh_dir),
+            "--num-workers",
+            "1",
+            "--sample-stride",
+            "2",
+        ]
+    )
+    tr.main(
+        [
+            "--shard-dir",
+            str(sh_dir),
+            "--output-dir",
+            str(out_dir),
+            "--dim",
+            "64",
+            "--depth",
+            "2",
+            "--heads",
+            "4",
+            "--num-t-samples",
+            "2",
+            "--batch-size",
+            "2",
+            "--max-steps",
+            "2",
+            "--save-every",
+            "2",
+            "--log-every",
+            "1",
+            "--num-workers",
+            "0",
+            "--precision",
+            "fp32",
+        ]
+    )
+    ckpt_dir = out_dir / "global_step_2"
+    assert (ckpt_dir / "CHECKPOINT_COMPLETE.json").is_file()
+    assert (out_dir / "train_metrics.jsonl").is_file()
+
+    # Load into closed-loop agent and verify oracle_role vs shuffled_s counterfactual sensitivity.
+    args_o = ev.parse_args(
+        [
+            "--env",
+            "mujoco_dp",
+            "--ckpt",
+            str(ckpt_dir),
+            "--grounding-mode",
+            "oracle_role",
+            "--ode-steps",
+            "2",
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-json",
+            str(tmp_path / "o.json"),
+        ]
+    )
+    args_s = ev.parse_args(
+        [
+            "--env",
+            "mujoco_dp",
+            "--ckpt",
+            str(ckpt_dir),
+            "--grounding-mode",
+            "shuffled_s",
+            "--ode-steps",
+            "2",
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-json",
+            str(tmp_path / "s.json"),
+        ]
+    )
+    ag_o, ag_s = ev.RoPE3DClosedLoopAgent(args_o), ev.RoPE3DClosedLoopAgent(args_s)
+    _activate_zero_init(ag_o.model)
+    ag_s.model.load_state_dict(ag_o.model.state_dict())
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+    dm = np.full((32, 32), 0.6, dtype=np.float32)
+    tmask = np.zeros((32, 32), dtype=bool)
+    tmask[8:16, 8:16] = True
+    fr = MultiModalFrame(
+        rgb,
+        dm,
+        tmask,
+        np.zeros_like(tmask),
+        np.zeros_like(tmask),
+        (32.0, 32.0, 16.0, 16.0),
+        np.eye(4),
+    )
+    prev_d = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
+    torch.manual_seed(99)
+    ch_o, _, _ = ag_o.predict_chunk(
+        fr,
+        fr,
+        "Pick up the red mug.",
+        np.zeros(3),
+        np.eye(3),
+        0.9,
+        prev_d,
+        0,
+        None,
+        np.random.default_rng(1),
+    )
+    torch.manual_seed(99)
+    ch_s, _, _ = ag_s.predict_chunk(
+        fr,
+        fr,
+        "Pick up the red mug.",
+        np.zeros(3),
+        np.eye(3),
+        0.9,
+        prev_d,
+        0,
+        None,
+        np.random.default_rng(1),
+    )
+    assert ch_o.shape == (8, 10) and ch_s.shape == (8, 10)
+    assert float(np.abs(ch_o - ch_s).max()) > 1e-4

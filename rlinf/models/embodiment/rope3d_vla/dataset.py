@@ -1,0 +1,790 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Shard/VLM-scalar cache builders, dataset, and balanced sampler for RoPE3D-VLA."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+import re
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset, Sampler
+
+from rlinf.data.datasets.openpi_official.action_space import (
+    EE_LOCAL_REPRESENTATION,
+    encode_actions,
+    rotation_to_6d,
+)
+
+from .model import compute_observer_axes_base, lift_multiview_depth_to_tokens
+
+SEG_TARGET, SEG_DEST = 1, 2
+DEFAULT_MAX_GRIPPER_WIDTH_M = 0.0868
+NULL_PROMPT = "Describe the image."
+_STOP = frozenset(
+    "the a an of and to in on onto into inside at from with it that this up down "
+    "over above next top pick grasp grab lift place put stack move drop set then".split()
+)
+_SPLIT_RE = re.compile(
+    r"\b(?:and\s+(?:place|put|stack|drop|move|set)\b.*?"
+    r"\b(?:onto|on top of|into|inside|over|above|next to|on|in|to)\b|"
+    r"(?:onto|on top of|into|inside|over|above)\b)",
+    re.IGNORECASE,
+)
+_PREP_RE = re.compile(
+    r"\b(?:onto|on top of|into|inside|over|above|next to|on|in|to)\b", re.IGNORECASE
+)
+_SHARD_TENSOR_KEYS = (
+    "p_scene",
+    "n_scene",
+    "log_rho",
+    "conf",
+    "scene_valid",
+    "seg_ids",
+    "p_ee",
+    "r_ee",
+    "grip",
+    "prev_delta",
+    "obs_axes",
+    "actions",
+    "action_mask",
+)
+
+
+def _quat_to_mat(q: np.ndarray) -> np.ndarray:
+    w, x, y, z = (float(v) for v in np.asarray(q, dtype=np.float64).reshape(4))
+    s = 2.0 / max(w * w + x * x + y * y + z * z, 1e-12)
+    wx, wy, wz, xx, xy, xz = (
+        w * x * s,
+        w * y * s,
+        w * z * s,
+        x * x * s,
+        x * y * s,
+        x * z * s,
+    )
+    yy, yz, zz = y * y * s, y * z * s, z * z * s
+    r0, r1, r2 = (
+        [1 - yy - zz, xy - wz, xz + wy],
+        [xy + wz, 1 - xx - zz, yz - wx],
+        [xz - wy, yz + wx, 1 - xx - yy],
+    )
+    return np.array([r0, r1, r2], dtype=np.float64)
+
+
+def _spans(text: str, off: int = 0) -> list[tuple[int, int]]:
+    return [
+        (off + m.start(), off + m.end())
+        for m in re.finditer(r"[A-Za-z0-9]+", text)
+        if m.group(0).lower() not in _STOP
+    ]
+
+
+def parse_entity_token_roles(
+    prompt: str, tokenizer: Any | None = None, *, max_tokens: int = 32
+) -> dict[str, Any]:
+    """Parse prompt into token IDs, valid mask, and target/dest content token indices."""
+    clean = prompt.strip()
+    ms = _SPLIT_RE.search(clean)
+    if ms is not None:
+        src_s, dst_s, dst_off = clean[: ms.start()], clean[ms.end() :], ms.end()
+    elif re.match(r"^\s*(?:place|put|stack|move|drop|set)\b", clean, re.IGNORECASE):
+        mp_ = _PREP_RE.search(clean)
+        src_s, dst_s, dst_off = (
+            (clean[: mp_.start()], clean[mp_.end() :], mp_.end())
+            if mp_
+            else (clean, "", len(clean))
+        )
+    else:
+        src_s, dst_s, dst_off = clean, "", len(clean)
+    src_sp, dst_sp = (
+        _spans(src_s) or [(0, len(clean))],
+        (_spans(dst_s, dst_off) if dst_s.strip() else []),
+    )
+    if tokenizer is not None:
+        enc = tokenizer(
+            clean,
+            return_offsets_mapping=True,
+            add_special_tokens=False,
+            truncation=True,
+            max_length=max_tokens,
+        )
+        raw_ids, offsets = list(enc["input_ids"]), list(enc["offset_mapping"])
+    else:
+        ws = list(re.finditer(r"\S+", clean))[:max_tokens]
+        raw_ids = [
+            int.from_bytes(
+                hashlib.blake2b(w.group(0).lower().encode(), digest_size=4).digest(),
+                "little",
+            )
+            % 65536
+            for w in ws
+        ]
+        offsets = [(w.start(), w.end()) for w in ws]
+    n = len(raw_ids)
+    t_idx = [
+        i
+        for i, (a, b) in enumerate(offsets)
+        if any(b > c0 and a < c1 for c0, c1 in src_sp)
+    ]
+    d_idx = [
+        i
+        for i, (a, b) in enumerate(offsets)
+        if any(b > c0 and a < c1 for c0, c1 in dst_sp)
+    ]
+    return {
+        "prompt": clean,
+        "input_ids": raw_ids + [0] * (max_tokens - n),
+        "valid_mask": [True] * n + [False] * (max_tokens - n),
+        "target_indices": t_idx or list(range(n)),
+        "dest_indices": d_idx,
+        "num_tokens": n,
+    }
+
+
+def _load_embed_weight(vlm_path: Path) -> torch.Tensor:
+    from safetensors import safe_open
+
+    idx_p = vlm_path / "model.safetensors.index.json"
+    if idx_p.is_file():
+        wm = json.loads(idx_p.read_text(encoding="utf-8"))["weight_map"]
+        k = next(k for k in wm if k.endswith("embed_tokens.weight"))
+        with safe_open(vlm_path / wm[k], framework="pt", device="cpu") as f:
+            return f.get_tensor(k)
+    with safe_open(vlm_path / "model.safetensors", framework="pt", device="cpu") as f:
+        return f.get_tensor(
+            next(k for k in f.keys() if k.endswith("embed_tokens.weight"))
+        )
+
+
+def extract_vlm_text_embeddings(
+    prompts: Sequence[str],
+    *,
+    vlm_model_path: str | Path | None = None,
+    max_tokens: int = 32,
+    fallback_dim: int = 256,
+) -> dict[str, Any]:
+    """Build frozen prompt text embeddings shared by oracle and live VLM modes."""
+    tok, ew = None, None
+    if vlm_model_path is not None:
+        from transformers import AutoTokenizer
+
+        mp_ = Path(vlm_model_path).expanduser().resolve()
+        tok, ew = (
+            AutoTokenizer.from_pretrained(str(mp_), use_fast=True),
+            _load_embed_weight(mp_),
+        )
+        tdim = int(ew.shape[1])
+    else:
+        tdim = int(fallback_dim)
+    parsed = [parse_entity_token_roles(p, tok, max_tokens=max_tokens) for p in prompts]
+    embs = torch.zeros((len(parsed), max_tokens, tdim), dtype=torch.float16)
+    valid = torch.zeros((len(parsed), max_tokens), dtype=torch.bool)
+    for i, it in enumerate(parsed):
+        n = it["num_tokens"]
+        if not n:
+            continue
+        valid[i, :n] = True
+        if ew is not None:
+            embs[i, :n] = ew[torch.tensor(it["input_ids"][:n], dtype=torch.long)].to(
+                torch.float16
+            )
+        else:
+            for j, tid in enumerate(it["input_ids"][:n]):
+                v = torch.randn(
+                    (tdim,), generator=torch.Generator().manual_seed(int(tid) + 1)
+                )
+                embs[i, j] = (v / v.norm().clamp_min(1e-6)).to(torch.float16)
+    return {"embeds": embs, "valid_mask": valid, "parsed": parsed, "text_dim": tdim}
+
+
+@torch.inference_mode()
+def extract_vlm_s_for_views(
+    model: Any,
+    processor: Any,
+    rgb_views: Sequence[np.ndarray],
+    prompt: str,
+    *,
+    max_tokens: int = 32,
+    null_prompt: str = NULL_PROMPT,
+) -> list[torch.Tensor]:
+    """Run sink-removed mid-layer 1-step prefill ``text->vision`` scalar relevance."""
+    from PIL import Image
+
+    dev = next(model.parameters()).device
+    nl = int(getattr(model.config, "text_config", model.config).num_hidden_layers)
+    sl, ms = (
+        slice(nl // 3, (2 * nl) // 3),
+        int(model.config.vision_config.spatial_merge_size),
+    )
+    im_end = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
+    out_m: list[torch.Tensor] = []
+
+    def _pf(img: Image.Image, text: str) -> torch.Tensor:
+        msg = [
+            {
+                "role": "user",
+                "content": [{"type": "image"}, {"type": "text", "text": text}],
+            }
+        ]
+        txt = processor.apply_chat_template(
+            msg, tokenize=False, add_generation_prompt=True
+        )
+        inp = processor(text=[txt], images=[img], return_tensors="pt").to(dev)
+        out = model(
+            **inp, output_attentions=True, output_hidden_states=False, use_cache=False
+        )
+        ids = inp["input_ids"][0]
+        vi = torch.where(ids == model.config.image_token_id)[0]
+        v0, v1 = int(vi[0]), int(vi[-1]) + 1
+        ends = torch.where(ids[v1:] == im_end)[0]
+        t0, t1 = (
+            v1 + 1,
+            (v1 + int(ends[0]) if ends.numel() > 0 else int(ids.shape[0]) - 1),
+        )
+        gh, gw = (
+            int(inp["image_grid_thw"][0, 1]) // ms,
+            int(inp["image_grid_thw"][0, 2]) // ms,
+        )
+        a = torch.stack(
+            [la[0][:, t0:t1, v0:v1].float().mean(0) for la in out.attentions[sl]]
+        ).mean(0)
+        return a.reshape(t1 - t0, gh, gw)
+
+    for rgb in rgb_views:
+        img = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
+        ap, an = _pf(img, prompt), _pf(img, null_prompt).mean(0)
+        pn = an / an.sum().clamp_min(1e-12)
+        pp = ap[:max_tokens] / ap[:max_tokens].sum((-2, -1), keepdim=True).clamp_min(
+            1e-12
+        )
+        df = pp - pn[None]
+        z = (df - df.mean((-2, -1), keepdim=True)) / df.std(
+            (-2, -1), keepdim=True
+        ).clamp_min(1e-6)
+        z = z.clamp(-6.0, 6.0).permute(1, 2, 0)
+        if z.shape[-1] < max_tokens:
+            z = F.pad(z, (0, max_tokens - z.shape[-1]), value=-2.0)
+        out_m.append(z.cpu())
+    return out_m
+
+
+def compute_ee_local_action_chunk(
+    states_raw: np.ndarray,
+    state_masks_raw: np.ndarray,
+    actions_raw: np.ndarray,
+    t: int,
+    action_horizon: int = 8,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact 10D ``ee_local_delta_pose6d`` chunk matching ``build_geo_action_shards``."""
+    tl, aw = int(actions_raw.shape[0]), int(actions_raw.shape[-1])
+    src = t + np.arange(action_horizon, dtype=np.int64)
+    val = src < tl
+    raw = actions_raw[np.minimum(src, tl - 1)]
+    if aw == 10:
+        ok = val & np.isfinite(raw).all(-1)
+        return np.where(ok[:, None], raw, 0.0).astype(np.float32), ok.astype(np.float32)
+    a10, m10 = encode_actions(
+        states_raw[t],
+        raw,
+        val[:, None] & np.isfinite(raw),
+        state_masks_raw[t].astype(bool) & np.isfinite(states_raw[t]),
+        EE_LOCAL_REPRESENTATION,
+    )
+    ok = m10.all(-1)
+    return np.where(ok[:, None], a10, 0.0).astype(np.float32), ok.astype(np.float32)
+
+
+def _discover_episodes(ds_dir: Path) -> tuple[list[Path], dict[str, str]]:
+    root, prompts = ds_dir.expanduser().resolve(), {}
+    for name in ("train.jsonl", "val.jsonl", "test.jsonl"):
+        if (jp := root / name).is_file():
+            for ln in jp.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    r = json.loads(ln)
+                    if isinstance(r.get("data_file"), str):
+                        prompts[Path(r["data_file"]).parent.name] = str(
+                            r.get("prompt") or r.get("task") or ""
+                        )
+    ep_r = root / "episodes" if (root / "episodes").is_dir() else root
+    eps = [
+        c
+        for c in sorted(ep_r.iterdir())
+        if c.is_dir()
+        and (c / "geometry_gt.npz").is_file()
+        and (c / "episode.parquet").is_file()
+    ]
+    return eps, prompts
+
+
+def _ep_worker(args: tuple[Any, ...]) -> list[dict[str, Any]]:
+    import pyarrow.parquet as pq
+
+    ep, prompt, gid, stride, hor, wg, eg, mgw, inc_h = args
+    os.environ["OMP_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+    tbl = pq.read_table(ep / "episode.parquet")
+    cols = set(tbl.column_names)
+    st = np.asarray(tbl["observation.state"].to_pylist(), dtype=np.float64)
+    ac = np.asarray(tbl["action"].to_pylist(), dtype=np.float64)
+    sm = (
+        np.asarray(tbl["observation.state_mask"].to_pylist(), dtype=np.float64)
+        if "observation.state_mask" in cols
+        else np.isfinite(st).astype(np.float64)
+    )
+    hld = (
+        np.asarray(tbl["source.post_policy_hold"].to_pylist(), dtype=bool)
+        if "source.post_policy_hold" in cols
+        else np.zeros(len(st), dtype=bool)
+    )
+    if not prompt and (ep / "meta.json").is_file():
+        m = json.loads((ep / "meta.json").read_text(encoding="utf-8"))
+        prompt = str(m.get("prompt") or m.get("task") or "")
+    out: list[dict[str, Any]] = []
+    with np.load(ep / "geometry_gt.npz") as g:
+        ee7 = np.asarray(g["ee_pose_base"], dtype=np.float64)
+        ecam = "primary" if "primary_depth_mm" in g.files else "auxiliary"
+        wd, ws, wc, wi = (
+            g["wrist_depth_mm"],
+            g["wrist_seg"],
+            g["wrist_cam2base_cv"],
+            g["wrist_intrinsics"],
+        )
+        ed, es, ec, ei = (
+            g[f"{ecam}_depth_mm"],
+            g[f"{ecam}_seg"],
+            g[f"{ecam}_cam2base_cv"],
+            g[f"{ecam}_intrinsics"],
+        )
+        for t in range(0, len(ee7), max(1, stride)):
+            if (not inc_h and bool(hld[t])) or not (
+                np.isfinite(ee7[t]).all() and np.isfinite(st[t]).all()
+            ):
+                continue
+            a10, am = compute_ee_local_action_chunk(st, sm, ac, t, hor)
+            if not bool(am.any()):
+                continue
+            rc, pc = _quat_to_mat(ee7[t, 3:7]), ee7[t, :3]
+            if t > 0 and np.isfinite(ee7[t - 1]).all():
+                rp = _quat_to_mat(ee7[t - 1, 3:7])
+                pd = np.concatenate(
+                    (rc.T @ (pc - ee7[t - 1, :3]), rotation_to_6d(rc.T @ rp))
+                ).astype(np.float32)
+            else:
+                pd = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
+            tk = lift_multiview_depth_to_tokens(
+                [wd[t].astype(np.float32) * 1e-3, ed[t].astype(np.float32) * 1e-3],
+                [wc[t], ec[t]],
+                [wi[t] if wi.ndim == 2 else wi, ei[t] if ei.ndim == 2 else ei],
+                grid_sizes=(wg, eg),
+                seg_maps=[ws[t], es[t]],
+            )
+            out.append(
+                {
+                    "p_scene": tk["p_scene"].half(),
+                    "n_scene": tk["n_scene"].half(),
+                    "log_rho": tk["log_rho"].half(),
+                    "conf": tk["conf"].half(),
+                    "scene_valid": tk["scene_valid"],
+                    "seg_ids": tk["seg_ids"],
+                    "p_ee": torch.as_tensor(pc, dtype=torch.float32)[None],
+                    "r_ee": torch.as_tensor(rc, dtype=torch.float32)[None],
+                    "grip": torch.tensor(
+                        [[float(np.clip(st[t, -1] / mgw, 0, 1))]], dtype=torch.float32
+                    ),
+                    "prev_delta": torch.from_numpy(pd)[None],
+                    "obs_axes": compute_observer_axes_base(
+                        torch.as_tensor(ec[t], dtype=torch.float32)
+                    )[None],
+                    "actions": torch.from_numpy(a10),
+                    "action_mask": torch.from_numpy(am),
+                    "prompt": prompt,
+                    "task_group_id": gid,
+                    "episode_dir": str(ep),
+                    "step_idx": t,
+                    "ext_cam": ecam,
+                }
+            )
+    return out
+
+
+def build_shard_cache(
+    dataset_dirs: Sequence[str | Path],
+    output_dir: str | Path,
+    *,
+    task_groups: Sequence[str] | None = None,
+    vlm_model_path: str | Path | None = None,
+    sample_stride: int = 2,
+    action_horizon: int = 8,
+    max_text_tokens: int = 32,
+    shard_size: int = 512,
+    num_workers: int = 8,
+    wrist_grid: tuple[int, int] = (32, 32),
+    ext_grid: tuple[int, int] = (16, 16),
+    max_gripper_width_m: float = DEFAULT_MAX_GRIPPER_WIDTH_M,
+    include_hold_steps: bool = False,
+) -> Path:
+    """Pre-build chunked ``.pt`` 3D-token shards and frozen VLM text cache."""
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    groups = list(task_groups) if task_groups else [Path(d).name for d in dataset_dirs]
+    jobs = [
+        (
+            ep,
+            pm.get(ep.name, ""),
+            gid,
+            sample_stride,
+            action_horizon,
+            wrist_grid,
+            ext_grid,
+            max_gripper_width_m,
+            include_hold_steps,
+        )
+        for gid, dd in enumerate(dataset_dirs)
+        for eps, pm in [_discover_episodes(Path(dd))]
+        for ep in eps
+    ]
+    p2i: dict[str, int] = {}
+    plist, buf, smeta, gcnt = [], [], [], defaultdict(int)
+
+    def _flush() -> None:
+        if not buf:
+            return
+        fn = f"shard_{len(smeta):04d}.pt"
+        pk: dict[str, Any] = {
+            k: torch.stack([x[k] for x in buf]) for k in _SHARD_TENSOR_KEYS
+        }
+        pk["prompt_id"] = torch.tensor([x["prompt_id"] for x in buf], dtype=torch.int32)
+        pk["task_group_id"] = torch.tensor(
+            [x["task_group_id"] for x in buf], dtype=torch.int32
+        )
+        for k in ("episode_dir", "step_idx", "ext_cam"):
+            pk[k] = [x[k] for x in buf]
+        torch.save(pk, out / fn)
+        smeta.append(
+            {
+                "file": fn,
+                "num_samples": len(buf),
+                "group_ids": [int(x["task_group_id"]) for x in buf],
+            }
+        )
+        buf.clear()
+
+    def _add(xs: list[dict[str, Any]]) -> None:
+        for s in xs:
+            p = s.pop("prompt")
+            if p not in p2i:
+                p2i[p] = len(plist)
+                plist.append(p)
+            s["prompt_id"] = p2i[p]
+            gcnt[groups[s["task_group_id"]]] += 1
+            buf.append(s)
+            if len(buf) >= shard_size:
+                _flush()
+
+    if num_workers > 1 and len(jobs) > 1:
+        with mp.Pool(min(num_workers, len(jobs))) as pool:
+            for xs in pool.imap(_ep_worker, jobs):
+                _add(xs)
+    else:
+        for j in jobs:
+            _add(_ep_worker(j))
+    _flush()
+    tc = extract_vlm_text_embeddings(
+        plist, vlm_model_path=vlm_model_path, max_tokens=max_text_tokens
+    )
+    torch.save(tc, out / "text_cache.pt")
+    mf = {
+        "num_samples": sum(s["num_samples"] for s in smeta),
+        "num_shards": len(smeta),
+        "task_groups": groups,
+        "group_counts": dict(gcnt),
+        "text_dim": tc["text_dim"],
+        "max_text_tokens": max_text_tokens,
+        "action_horizon": action_horizon,
+        "wrist_grid": list(wrist_grid),
+        "ext_grid": list(ext_grid),
+        "shards": smeta,
+    }
+    (out / "manifest.json").write_text(
+        json.dumps(mf, indent=2) + "\n", encoding="utf-8"
+    )
+    return out
+
+
+def _read_frames(mp4: Path, idxs: Sequence[int]) -> dict[int, np.ndarray]:
+    import cv2
+
+    cap, out, cur = cv2.VideoCapture(str(mp4)), {}, 0
+    for idx in sorted({int(i) for i in idxs}):
+        if idx != cur:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            cur = idx
+        ok, bgr = cap.read()
+        if ok and bgr is not None:
+            out[idx] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        cur += 1
+    cap.release()
+    return out
+
+
+def build_vlm_s_cache(
+    shard_dir: str | Path,
+    vlm_model_path: str | Path,
+    *,
+    keyframe_stride: int = 1,
+    rank: int = 0,
+    world_size: int = 1,
+    device: str = "cuda:0",
+) -> None:
+    """Compute aligned ``s_rel_shard_XXXX.pt`` using frozen VLM sink-removed prefill."""
+    import transformers
+    from transformers import AutoConfig, AutoProcessor
+
+    root = Path(shard_dir).expanduser().resolve()
+    mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    prompts = [
+        p["prompt"]
+        for p in torch.load(
+            root / "text_cache.pt", map_location="cpu", weights_only=False
+        )["parsed"]
+    ]
+    wg, eg, mt = (
+        tuple(mf["wrist_grid"]),
+        tuple(mf["ext_grid"]),
+        int(mf["max_text_tokens"]),
+    )
+    mp_ = str(Path(vlm_model_path).expanduser().resolve())
+    mtype = AutoConfig.from_pretrained(mp_).model_type
+    cls_name = (
+        "Qwen2_5_VLForConditionalGeneration"
+        if mtype == "qwen2_5_vl"
+        else "Qwen3VLForConditionalGeneration"
+    )
+    cls = getattr(transformers, cls_name, None)
+    if cls is None:
+        raise ImportError(
+            f"{cls_name} is unavailable in transformers=={transformers.__version__}"
+        )
+    model = cls.from_pretrained(
+        mp_,
+        torch_dtype=torch.bfloat16,
+        attn_implementation="eager",
+        device_map=device,
+    ).eval()
+    proc = AutoProcessor.from_pretrained(mp_)
+    for sid in range(rank, len(mf["shards"]), world_size):
+        sh = torch.load(
+            root / mf["shards"][sid]["file"], map_location="cpu", weights_only=False
+        )
+        s_out = torch.zeros(
+            (int(sh["prompt_id"].shape[0]), wg[0] * wg[1] + eg[0] * eg[1], mt),
+            dtype=torch.float16,
+        )
+        by_ep: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for i in range(s_out.shape[0]):
+            by_ep[(sh["episode_dir"][i], sh["ext_cam"][i])].append(i)
+        for (ep_s, ecam), idxs in by_ep.items():
+            kfs = [idxs[j] for j in range(0, len(idxs), max(1, keyframe_stride))]
+            steps = [int(sh["step_idx"][i]) for i in kfs]
+            wf, ef = (
+                _read_frames(Path(ep_s) / "wrist_rgb.mp4", steps),
+                _read_frames(Path(ep_s) / f"{ecam}_rgb.mp4", steps),
+            )
+            last, kf_set = None, set(kfs)
+            for i in idxs:
+                if i in kf_set or last is None:
+                    st = int(sh["step_idx"][i])
+                    ms_ = extract_vlm_s_for_views(
+                        model,
+                        proc,
+                        [wf[st], ef[st]],
+                        prompts[int(sh["prompt_id"][i])],
+                        max_tokens=mt,
+                    )
+                    rw = (
+                        F.interpolate(
+                            ms_[0].permute(2, 0, 1)[None], wg, mode="bilinear"
+                        )[0]
+                        .permute(1, 2, 0)
+                        .reshape(-1, mt)
+                    )
+                    re_ = (
+                        F.interpolate(
+                            ms_[1].permute(2, 0, 1)[None], eg, mode="bilinear"
+                        )[0]
+                        .permute(1, 2, 0)
+                        .reshape(-1, mt)
+                    )
+                    last = torch.cat((rw, re_), 0).half()
+                s_out[i] = last
+        torch.save(s_out, root / f"s_rel_shard_{sid:04d}.pt")
+
+
+class TaskBalancedSampler(Sampler[int]):
+    """Deterministic DDP-safe sampler balancing each epoch evenly across task groups."""
+
+    def __init__(
+        self,
+        group_indices: dict[int, list[int]],
+        *,
+        num_replicas: int = 1,
+        rank: int = 0,
+        seed: int = 42,
+    ) -> None:
+        self.groups = [
+            (k, np.asarray(v, dtype=np.int64))
+            for k, v in sorted(group_indices.items())
+            if v
+        ]
+        self.num_replicas, self.rank, self.seed, self.epoch = (
+            num_replicas,
+            rank,
+            seed,
+            0,
+        )
+        lcm = math.lcm(len(self.groups), num_replicas)
+        raw = sum(len(v) for _, v in self.groups)
+        self.total_size = max(lcm, int(math.ceil(raw / float(lcm))) * lcm)
+        self.per_group, self.num_samples = (
+            self.total_size // len(self.groups),
+            self.total_size // num_replicas,
+        )
+
+    def set_epoch(self, epoch: int) -> None:
+        """Update per-epoch RNG seed."""
+        self.epoch = int(epoch)
+
+    def __iter__(self) -> Iterator[int]:
+        rng = np.random.default_rng(self.seed + self.epoch * 100_003)
+        parts = []
+        for _, idxs in self.groups:
+            reps, rem = divmod(self.per_group, len(idxs))
+            ch = [rng.permutation(idxs) for _ in range(reps)]
+            if rem > 0:
+                ch.append(rng.choice(idxs, size=rem, replace=False))
+            parts.append(np.concatenate(ch))
+        all_idx = np.concatenate(parts)
+        rng.shuffle(all_idx)
+        return iter(all_idx[self.rank : self.total_size : self.num_replicas].tolist())
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+
+class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
+    """Chunked shard dataset supporting ``oracle_role`` and ``live_vlm_s`` grounding."""
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        grounding_mode: str = "oracle_role",
+        oracle_noise_std: float = 0.25,
+        cache_shards: int = 8,
+    ) -> None:
+        if grounding_mode not in ("oracle_role", "live_vlm_s"):
+            raise ValueError(f"Unsupported grounding_mode={grounding_mode!r}")
+        self.root, self.grounding_mode = (
+            Path(shard_dir).expanduser().resolve(),
+            grounding_mode,
+        )
+        self.oracle_noise_std, self.cache_shards = (
+            float(oracle_noise_std),
+            max(1, cache_shards),
+        )
+        self.manifest = json.loads(
+            (self.root / "manifest.json").read_text(encoding="utf-8")
+        )
+        tc = torch.load(
+            self.root / "text_cache.pt", map_location="cpu", weights_only=False
+        )
+        self.text_embeds, self.text_valid, self.parsed = (
+            tc["embeds"],
+            tc["valid_mask"],
+            tc["parsed"],
+        )
+        self.index: list[tuple[int, int]] = []
+        self.group_indices: dict[int, list[int]] = defaultdict(list)
+        for sid, sm in enumerate(self.manifest["shards"]):
+            for loc, gid in enumerate(sm["group_ids"]):
+                self.group_indices[int(gid)].append(len(self.index))
+                self.index.append((sid, loc))
+        self._cache: OrderedDict[int, tuple[dict[str, Any], torch.Tensor | None]] = (
+            OrderedDict()
+        )
+
+    def _get(self, sid: int) -> tuple[dict[str, Any], torch.Tensor | None]:
+        if sid in self._cache:
+            self._cache.move_to_end(sid)
+            return self._cache[sid]
+        sh = torch.load(
+            self.root / self.manifest["shards"][sid]["file"],
+            map_location="cpu",
+            weights_only=False,
+        )
+        sr = (
+            torch.load(
+                self.root / f"s_rel_shard_{sid:04d}.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            if self.grounding_mode == "live_vlm_s"
+            else None
+        )
+        self._cache[sid] = (sh, sr)
+        while len(self._cache) > self.cache_shards:
+            self._cache.popitem(last=False)
+        return sh, sr
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        sid, loc = self.index[idx]
+        sh, s_sh = self._get(sid)
+        pid = int(sh["prompt_id"][loc])
+        t_txt, t_val = self.text_embeds[pid].float(), self.text_valid[pid]
+        if self.grounding_mode == "oracle_role":
+            seg, pi = sh["seg_ids"][loc], self.parsed[pid]
+            s_rel = torch.full(
+                (seg.shape[0], int(t_txt.shape[0])), -2.0, dtype=torch.float32
+            )
+            tr = torch.nonzero(seg == SEG_TARGET, as_tuple=False).squeeze(-1)
+            if tr.numel() > 0 and pi["target_indices"]:
+                s_rel[tr[:, None], torch.tensor(pi["target_indices"])[None, :]] = 4.0
+            dr = torch.nonzero(seg == SEG_DEST, as_tuple=False).squeeze(-1)
+            if dr.numel() > 0 and pi["dest_indices"]:
+                s_rel[dr[:, None], torch.tensor(pi["dest_indices"])[None, :]] = 4.0
+            if self.oracle_noise_std > 0.0:
+                s_rel = s_rel + torch.randn_like(s_rel) * self.oracle_noise_std
+        else:
+            assert s_sh is not None
+            s_rel = s_sh[loc].float()
+        return {
+            "p_scene": sh["p_scene"][loc].float(),
+            "n_scene": sh["n_scene"][loc].float(),
+            "log_rho": sh["log_rho"][loc].float(),
+            "conf": sh["conf"][loc].float(),
+            "scene_valid": sh["scene_valid"][loc],
+            "s_rel": s_rel,
+            "t_txt": t_txt,
+            "text_valid_mask": t_val,
+            "p_ee": sh["p_ee"][loc].float(),
+            "r_ee": sh["r_ee"][loc].float(),
+            "grip": sh["grip"][loc].float(),
+            "prev_delta": sh["prev_delta"][loc].float(),
+            "obs_axes": sh["obs_axes"][loc].float(),
+            "actions": sh["actions"][loc].float(),
+            "action_mask": sh["action_mask"][loc].float(),
+        }
