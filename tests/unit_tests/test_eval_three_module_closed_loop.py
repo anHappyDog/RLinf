@@ -1201,3 +1201,132 @@ def test_p0_libero_gripper_width_signature_and_p1_oracle_mask_and_shared_jitter(
     )
     assert np.allclose(ee2cam_j[1], ee2cam_j[2], atol=1e-6)
     assert not np.allclose(ee2cam_j[0], ee2cam_j[1])
+
+
+def test_coarse_hover_on_empty_triggers_once_and_logs_counts() -> None:
+    """Opt-in --coarse-hover-on-empty moves into the 5 mm box once when t=0 surfels < 20."""
+    from evaluations.cross_sim.eval_three_module_closed_loop import (
+        GeoFirewallOutput,
+        ThreeModuleBundle,
+        ThreeModuleEvalConfig,
+        _run_geo_action_chunk_loop,
+        parse_args,
+    )
+
+    parsed = parse_args(
+        [
+            "--env",
+            "libero",
+            "--suite",
+            "libero_spatial",
+            "--out-json",
+            "/tmp/out.json",
+            "--coarse-hover-on-empty",
+        ]
+    )
+    assert parsed.coarse_hover_on_empty is True
+
+    class _FakeGeoExpert:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def predict_firewall(
+            self, *args: object, **kwargs: object
+        ) -> GeoFirewallOutput:
+            self.calls += 1
+            n_act = 2 if self.calls == 1 else 120
+            pts = np.zeros((16, 12), dtype=np.float32)
+            pts[: min(n_act, 16), 2] = 0.12
+            pts[: min(n_act, 16), 6] = 1.0
+            valid = np.zeros((16,), dtype=bool)
+            valid[: min(n_act, 16)] = True
+            return GeoFirewallOutput(
+                occ_grid=np.zeros((8, 8, 8), dtype=np.uint8),
+                points=pts,
+                valid_mask=valid,
+                semantic_label=np.zeros((16,), dtype=np.uint8),
+                grid=VoxelGrid(
+                    origin=(-0.16, -0.16, -0.04), voxel_size=0.005, dims=(64, 64, 64)
+                ),
+                n_active_surfels=n_act,
+                n_dest_surfels=0,
+                latency_ms=1.0,
+            )
+
+    class _FakeGeoAction:
+        def predict_action_with_uncertainty(
+            self, *args: object, **kwargs: object
+        ) -> tuple[np.ndarray, float, float]:
+            return np.zeros((8, 10), dtype=np.float32), 0.0, 1.0
+
+    cam2base = np.eye(4, dtype=np.float64)
+    cam2base[:3, 3] = np.array([0.5, 0.0, 0.5], dtype=np.float64)
+    t_mask = np.zeros((32, 32), dtype=bool)
+    t_mask[12:20, 12:20] = True
+    fake_frame = MultiModalFrame(
+        rgb=np.zeros((32, 32, 3), dtype=np.uint8),
+        depth_m=None,
+        target_mask=t_mask,
+        dest_mask=np.zeros((32, 32), dtype=bool),
+        robot_mask=np.zeros((32, 32), dtype=bool),
+        intrinsics=(32.0, 32.0, 16.0, 16.0),
+        cam2base_cv=cam2base,
+    )
+    cfg = ThreeModuleEvalConfig(
+        env="libero",
+        suite="libero_spatial",
+        task_suite="libero_spatial",
+        geo_source="geo_expert",
+        vlm_source="oracle_mask",
+        action_source="geo_action",
+        coarse_hover_on_empty=True,
+    )
+    bundle = ThreeModuleBundle(
+        cfg=cfg,
+        grid=VoxelGrid(
+            origin=(-0.16, -0.16, -0.04), voxel_size=0.005, dims=(64, 64, 64)
+        ),
+        codebook=np.zeros((64, 3), dtype=np.float64),
+        vlm=mock.MagicMock(),
+        geo_expert=_FakeGeoExpert(),
+        geo_action=_FakeGeoAction(),
+    )
+    moves: list[tuple[np.ndarray, np.ndarray]] = []
+    fake_hover = (
+        np.array([0.45, 0.0, 0.27], dtype=np.float64),
+        np.eye(3, dtype=np.float64),
+        {"hover_source": "two_ray_triangulation"},
+    )
+    with mock.patch(
+        "evaluations.cross_sim.eval_three_module_closed_loop._compute_hover_pose_any_view",
+        return_value=fake_hover,
+    ):
+        diag = _run_geo_action_chunk_loop(
+            bundle=bundle,
+            trigger=VlmTriggerController(mode="initial_only"),
+            prompt="pick up bowl",
+            case_id="hover_test",
+            task_intent="pick_d16",
+            max_steps=4,
+            max_gripper_width_m=0.085,
+            capture_views_fn=lambda need_depth: (fake_frame, fake_frame),
+            get_d18_ee_pose_base_fn=lambda: (
+                np.array([0.2, 0.0, 0.4], dtype=np.float64),
+                np.eye(3, dtype=np.float64),
+            ),
+            get_gripper_width_fn=lambda: 0.085,
+            get_fallback_target_base_fn=lambda: np.array([0.5, 0.0, 0.05]),
+            get_dest_pos_base_fn=lambda: None,
+            execute_chunk_fn=lambda raw, h: (4, True),
+            latencies={"geo_ms": [], "vlm_ms": [], "action_ms": []},
+            move_ee_base_fn=lambda p, r, g, n, tol: (moves.append((p, r)) or False),
+            get_panda_ee_pose_base_fn=lambda: (
+                np.array([0.2, 0.0, 0.4], dtype=np.float64),
+                np.eye(3, dtype=np.float64),
+            ),
+        )
+    assert len(moves) == 1
+    assert diag["coarse_hover_used"] is True
+    assert diag["coarse_hover_source"] == "two_ray_triangulation"
+    assert diag["active_surfels_before_hover"] == 2
+    assert diag["active_surfels_after_hover"] == 120

@@ -1451,6 +1451,7 @@ class ThreeModuleEvalConfig:
     voxel_size_m: float = 0.005
     lateral_shift_m: float = 0.06
     max_steps: int = 0
+    coarse_hover_on_empty: bool = False
     precision: Literal["bf16", "fp32"] = "bf16"
     device: str | None = None
 
@@ -1868,6 +1869,8 @@ def _run_geo_action_chunk_loop(
     get_dest_pos_base_fn: Any,
     execute_chunk_fn: Any,
     latencies: dict[str, list[float]],
+    move_ee_base_fn: Any | None = None,
+    get_panda_ee_pose_base_fn: Any | None = None,
 ) -> dict[str, Any]:
     """Run closed-loop Stage C ``GeoActionPolicy`` with composable Module 1 & Module 2."""
     assert bundle.geo_action is not None
@@ -1896,6 +1899,11 @@ def _run_geo_action_chunk_loop(
     chunks_run = 0
     active_counts: list[int] = []
     mode_counts: Counter[int] = Counter()
+    hover_attempted = False
+    coarse_hover_used = False
+    coarse_hover_source: str | None = None
+    active_before_hover: int | None = None
+    active_after_hover: int | None = None
 
     while steps_done < max_steps:
         need_depth = cfg.geo_source == "oracle"
@@ -2038,6 +2046,51 @@ def _run_geo_action_chunk_loop(
                 )
 
         last_n_active = fw.n_active_surfels
+        if coarse_hover_used and active_after_hover is None:
+            active_after_hover = fw.n_active_surfels
+
+        # Optional zero-GT geometric coarse approach when target starts outside the 5 mm fine box.
+        if (
+            cfg.coarse_hover_on_empty
+            and cfg.geo_source == "geo_expert"
+            and chunks_run == 0
+            and not hover_attempted
+            and fw.n_active_surfels < 20
+            and move_ee_base_fn is not None
+            and get_panda_ee_pose_base_fn is not None
+        ):
+            hover_attempted = True
+            active_before_hover = fw.n_active_surfels
+            _, r_panda_b = get_panda_ee_pose_base_fn()
+            ext_cal = d2cl.CalibratedRgbFrame(
+                rgb=ext_f.rgb,
+                target_mask=active_masks[0],
+                robot_mask=ext_f.robot_mask,
+                intrinsics=ext_f.intrinsics,
+                cam2base_cv=t_ee_d18 @ se3_inv(ee2cam_arr[0].astype(np.float64)),
+            )
+            wri_cal = d2cl.CalibratedRgbFrame(
+                rgb=wri_f.rgb,
+                target_mask=active_masks[1],
+                robot_mask=wri_f.robot_mask,
+                intrinsics=wri_f.intrinsics,
+                cam2base_cv=t_ee_d18 @ se3_inv(ee2cam_arr[1].astype(np.float64)),
+            )
+            hover_res = _compute_hover_pose_any_view(
+                ext_cal,
+                wri_cal,
+                cur_ee_rot_base=r_panda_b,
+                z_nom_base=0.06,
+                lateral_pre_offset_y_m=0.0,
+            )
+            if hover_res is not None:
+                hover_p, hover_r, h_info = hover_res
+                coarse_hover_used = True
+                coarse_hover_source = str(h_info.get("hover_source", "unknown"))
+                if move_ee_base_fn(hover_p, hover_r, 0.0, 55, 0.018):
+                    break
+                continue
+
         active_counts.append(fw.n_active_surfels)
 
         dest_pos_b = get_dest_pos_base_fn() if use_oracle_gt else None
@@ -2196,6 +2249,10 @@ def _run_geo_action_chunk_loop(
         else 0.0,
         "min_active_surfels": int(min(active_counts)) if active_counts else 0,
         "contact_mode_counts": {str(k): int(v) for k, v in mode_counts.items()},
+        "coarse_hover_used": coarse_hover_used,
+        "coarse_hover_source": coarse_hover_source,
+        "active_surfels_before_hover": active_before_hover,
+        "active_surfels_after_hover": active_after_hover,
     }
 
 
@@ -2561,6 +2618,10 @@ def run_libero_episode(
                 get_dest_pos_base_fn=lambda: None,
                 execute_chunk_fn=_exec_libero_chunk,
                 latencies=latencies,
+                move_ee_base_fn=lambda p_b, r_b, g, n, tol: _step_to(
+                    base_pos_w + base_rot_w @ p_b, base_rot_w @ r_b, g, n, tol
+                ),
+                get_panda_ee_pose_base_fn=_get_ee_pose_base,
             )
     except Exception as exc:  # noqa: BLE001
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
@@ -2898,6 +2959,10 @@ def run_maniskill_episode(
                 get_dest_pos_base_fn=lambda: None,
                 execute_chunk_fn=_exec_ms_chunk,
                 latencies=latencies,
+                move_ee_base_fn=lambda p_b, r_b, g, n, tol: _step_to(
+                    rp_w + rr_w @ p_b, rr_w @ r_b, g, n, tol
+                ),
+                get_panda_ee_pose_base_fn=_get_ee_pose_base,
             )
     except Exception as exc:  # noqa: BLE001
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
@@ -3524,6 +3589,7 @@ def build_report(
         "target_dz_cm": float(cfg.target_dz_cm),
         "extrinsic_jitter_deg": float(cfg.extrinsic_jitter_deg),
         "extrinsic_jitter_cm": float(cfg.extrinsic_jitter_cm),
+        "coarse_hover_on_empty": bool(cfg.coarse_hover_on_empty),
         "precision": cfg.precision,
         "seed": int(cfg.seed),
     }
@@ -3672,6 +3738,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--voxel-size-m", type=float, default=0.005)
     ap.add_argument("--lateral-shift-m", type=float, default=0.06)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument(
+        "--coarse-hover-on-empty",
+        action="store_true",
+        help="When geo_source='geo_expert' sees <20 active surfels at t=0, perform one zero-GT calibrated-ray coarse approach into the 5 mm fine box before handing off to GeoAction.",
+    )
     ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     ap.add_argument("--device", type=str, default=None)
     ap.add_argument("--out-json", type=Path, required=True)
@@ -3717,6 +3788,7 @@ def main(argv: list[str] | None = None) -> int:
         voxel_size_m=float(args.voxel_size_m),
         lateral_shift_m=float(args.lateral_shift_m),
         max_steps=int(args.max_steps),
+        coarse_hover_on_empty=bool(args.coarse_hover_on_empty),
         precision=args.precision,
         device=args.device,
     )
