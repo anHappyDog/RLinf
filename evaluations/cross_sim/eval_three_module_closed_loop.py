@@ -121,6 +121,7 @@ from rlinf.models.embodiment.geo_expert import (  # noqa: E402
 )
 from rlinf.models.embodiment.geo_expert import (  # noqa: E402
     SEM_ACTIVE,
+    SEM_BACKGROUND,
     SEM_DEST,
     GeoExpert,
     GeoExpertConfig,
@@ -158,6 +159,9 @@ _DEST_INTENTS = frozenset(
         "drawer_open",
         "drawer_close",
     }
+)
+_DEST_GROUNDING_INTENTS = _DEST_INTENTS - frozenset(
+    {"drawer_open_close", "drawer_open", "drawer_close"}
 )
 
 
@@ -354,10 +358,12 @@ class VlmGrounder:
         rgb_pair: np.ndarray,
         prompt: str,
         image_hw: tuple[int, int],
+        *,
+        target_role: str = "target",
     ) -> tuple[vsp.ParsedGrounding, int, float, str | None]:
         assert self._opener is not None and self._chat_url is not None
         payload, view_idx, allow_abstain = vsp.build_protocol_request(
-            proto, rgb_pair, prompt, self.vlm_model
+            proto, rgb_pair, prompt, self.vlm_model, target_role=target_role
         )
         raw_text, dt_ms, err = vsp._post_chat(
             self._opener, self._chat_url, payload, self.timeout_s
@@ -366,6 +372,53 @@ class VlmGrounder:
             raw_text, image_hw=image_hw, allow_abstain=allow_abstain
         )
         return parsed, view_idx, float(dt_ms), err
+
+    def query_dest(
+        self,
+        rgb_views: np.ndarray,
+        prompt: str,
+        *,
+        robot_masks: np.ndarray | None = None,
+        wrist_view_idx: int = 1,
+    ) -> VlmQueryOutcome:
+        """Ground static destination / placement region from the external RGB view."""
+        n_views, h, w = (
+            int(rgb_views.shape[0]),
+            int(rgb_views.shape[1]),
+            int(rgb_views.shape[2]),
+        )
+        out_masks = np.zeros((n_views, h, w), dtype=bool)
+        if self.source == "oracle_mask":
+            return VlmQueryOutcome(
+                active_masks=out_masks,
+                masked_view_indices=(),
+                abstained=False,
+                valid=False,
+                vlm_calls=0,
+                abstain_count=0,
+                latency_ms=0.0,
+                protocol_used="oracle_mask_dest_noop",
+            )
+
+        w_idx = min(wrist_view_idx, n_views - 1)
+        rgb_pair = np.stack((rgb_views[0], rgb_views[w_idx]), axis=0)
+        rob_ext = robot_masks[0] if robot_masks is not None else None
+        parsed, _, dt_ms, err = self._query_once(
+            "ext_only", rgb_pair, prompt, (h, w), target_role="dest"
+        )
+        out_masks[0] = grounding_to_mask(parsed, (h, w), robot_mask=rob_ext)
+        has_mask = bool(np.any(out_masks[0]))
+        return VlmQueryOutcome(
+            active_masks=out_masks,
+            masked_view_indices=(0,) if has_mask else (),
+            abstained=bool(parsed.abstained),
+            valid=bool(parsed.valid and has_mask),
+            vlm_calls=1,
+            abstain_count=0,
+            latency_ms=float(dt_ms),
+            protocol_used="dest_ext_only",
+            error=err,
+        )
 
     def query(
         self,
@@ -732,39 +785,70 @@ class GeoExpertRunner:
         *,
         dest_masks: np.ndarray | None = None,
         masked_view_indices: tuple[int, ...] | None = None,
+        dest_masked_view_indices: tuple[int, ...] | None = None,
         num_surfels: int = 2048,
         pos_quantum_m: float = POS_QUANTUM_M,
         latency_ms: float = 0.0,
     ) -> GeoFirewallOutput:
         """Lift 2D masks onto first-hit predicted visible surface and export discrete ``(G, S)``."""
         occ_state = preds["occ_logits"].argmax(dim=1).to(torch.uint8)
-        v_indices = (
+        act_views = (
             list(masked_view_indices)
             if masked_view_indices is not None
             else list(range(int(active_masks.shape[0])))
         )
-        if not v_indices:
-            sem_label = torch.zeros_like(occ_state)
-        else:
-            act_sel = np.ascontiguousarray(active_masks[v_indices], dtype=np.float32)
-            intr_sel = np.ascontiguousarray(intrinsics[v_indices], dtype=np.float32)
-            ec_sel = np.ascontiguousarray(ee2cam[v_indices], dtype=np.float32)
+        dst_views: list[int] = (
+            []
+            if dest_masks is None
+            else (
+                list(dest_masked_view_indices)
+                if dest_masked_view_indices is not None
+                else act_views
+            )
+        )
+
+        def _lift_subset(
+            v_idx: list[int],
+            act_arr: np.ndarray,
+            dst_arr: np.ndarray | None,
+        ) -> torch.Tensor:
+            if not v_idx:
+                return torch.zeros_like(occ_state)
+            act_sel = np.ascontiguousarray(act_arr[v_idx], dtype=np.float32)
+            intr_sel = np.ascontiguousarray(intrinsics[v_idx], dtype=np.float32)
+            ec_sel = np.ascontiguousarray(ee2cam[v_idx], dtype=np.float32)
             act_t = torch.from_numpy(act_sel).unsqueeze(0).to(self.device)
             intr_t = torch.from_numpy(intr_sel).unsqueeze(0).to(self.device)
             ec_t = torch.from_numpy(ec_sel).unsqueeze(0).to(self.device)
             dst_t = None
-            if dest_masks is not None:
-                dst_sel = np.ascontiguousarray(dest_masks[v_indices], dtype=np.float32)
+            if dst_arr is not None:
+                dst_sel = np.ascontiguousarray(dst_arr[v_idx], dtype=np.float32)
                 dst_t = torch.from_numpy(dst_sel).unsqueeze(0).to(self.device)
-            lifted = lift_visible_masks_to_surface(
+            return lift_visible_masks_to_surface(
                 occ_state,
                 act_t,
                 intr_t,
                 ec_t,
                 grid=self.grid,
                 dest_mask=dst_t,
+            )["semantic_label"]
+
+        if dest_masks is None or dst_views == act_views:
+            sem_label = _lift_subset(act_views, active_masks, dest_masks)
+        else:
+            # Lift active and dest on their own grounded views so unmasked views never outvote either.
+            sem_act = _lift_subset(act_views, active_masks, None)
+            sem_dst = _lift_subset(
+                dst_views, np.zeros_like(dest_masks, dtype=bool), dest_masks
             )
-            sem_label = lifted["semantic_label"]
+            is_act = sem_act == SEM_ACTIVE
+            is_dst = sem_dst == SEM_DEST
+            conflict = is_act & is_dst
+            sem_label = torch.zeros_like(occ_state)
+            is_bg = (sem_act == SEM_BACKGROUND) | (sem_dst == SEM_BACKGROUND)
+            sem_label[is_bg] = SEM_BACKGROUND
+            sem_label[is_act & (~conflict)] = SEM_ACTIVE
+            sem_label[is_dst & (~conflict)] = SEM_DEST
 
         fw = export_discrete_interface(
             preds["occ_logits"],
@@ -803,6 +887,7 @@ class GeoExpertRunner:
         *,
         dest_masks: np.ndarray | None = None,
         masked_view_indices: tuple[int, ...] | None = None,
+        dest_masked_view_indices: tuple[int, ...] | None = None,
         num_surfels: int = 2048,
         pos_quantum_m: float = POS_QUANTUM_M,
     ) -> GeoFirewallOutput:
@@ -815,6 +900,7 @@ class GeoExpertRunner:
             active_masks,
             dest_masks=dest_masks,
             masked_view_indices=masked_view_indices,
+            dest_masked_view_indices=dest_masked_view_indices,
             num_surfels=num_surfels,
             pos_quantum_m=pos_quantum_m,
             latency_ms=dt_ms,
@@ -2075,6 +2161,9 @@ def _run_geo_action_chunk_loop(
     assert bundle.geo_action is not None
     cfg = bundle.cfg
     use_oracle_gt = cfg.vlm_source == "oracle_mask"
+    need_vlm_dest = (not use_oracle_gt) and (
+        canonicalize_task_mode(task_intent) in _DEST_GROUNDING_INTENTS
+    )
     geo_state_dim = int(getattr(bundle.geo_action, "state_dim", 5))
     geo_num_rays = int(getattr(bundle.geo_action, "num_rays", 0))
     use_v2_state = geo_state_dim == V2_STATE_DIM
@@ -2100,6 +2189,8 @@ def _run_geo_action_chunk_loop(
         last_tgt_base = init_tgt.copy()
 
     cached_vlm: VlmQueryOutcome | None = None
+    cached_dest_mask_ext: np.ndarray | None = None
+    dest_queried_once = False
     prev_wrist_frame: MultiModalFrame | None = None
     last_action_var: float | None = None
     last_goal_delta_norm: float | None = None
@@ -2139,15 +2230,16 @@ def _run_geo_action_chunk_loop(
             jitter_key=f"{case_id}:ep",
             camera_keys=cam_keys,
         )
-        dest_masks_in: np.ndarray | None = (
-            dm_arr if (use_oracle_gt and np.any(dm_arr)) else None
-        )
 
         # Module 1: VLM grounding query according to trigger policy.
         vlm_queried_this_step = False
         if use_oracle_gt:
             active_masks = om_arr
             masked_views = tuple(range(len(frames)))
+            dest_masks_in: np.ndarray | None = dm_arr if np.any(dm_arr) else None
+            dest_masked_views: tuple[int, ...] | None = (
+                tuple(range(len(frames))) if dest_masks_in is not None else None
+            )
         else:
             should_q, q_reason = trigger.should_query(
                 step_idx=chunks_run,
@@ -2188,6 +2280,33 @@ def _run_geo_action_chunk_loop(
             else:
                 masked_views = ()
 
+            # Ground static external destination once at t=0 for multi-object destination tasks.
+            if need_vlm_dest and not dest_queried_once:
+                dest_res = bundle.vlm.query_dest(
+                    rgb_arr,
+                    prompt,
+                    robot_masks=rm_arr,
+                    wrist_view_idx=1,
+                )
+                trigger.record_query("dest_initial", dest_res)
+                latencies["vlm_ms"].append(dest_res.latency_ms)
+                dest_queried_once = True
+                if dest_res.valid and bool(np.any(dest_res.active_masks[0])):
+                    cached_dest_mask_ext = dest_res.active_masks[0].copy()
+
+            if cached_dest_mask_ext is not None:
+                dm_vlm = np.zeros_like(dm_arr, dtype=bool)
+                dm_vlm[0] = cached_dest_mask_ext & (~rm_arr[0])
+                if bool(np.any(dm_vlm[0])):
+                    dest_masks_in = dm_vlm
+                    dest_masked_views = (0,)
+                else:
+                    dest_masks_in = None
+                    dest_masked_views = None
+            else:
+                dest_masks_in = None
+                dest_masked_views = None
+
         # Module 2: Geometry -> discrete EE-local (G, S).
         if cfg.geo_source == "oracle":
             fw = _build_oracle_firewall_from_frames(
@@ -2211,6 +2330,7 @@ def _run_geo_action_chunk_loop(
                 active_masks,
                 dest_masks=dest_masks_in,
                 masked_view_indices=masked_views,
+                dest_masked_view_indices=dest_masked_views,
                 num_surfels=cfg.max_points,
             )
         latencies["geo_ms"].append(fw.latency_ms)
@@ -2241,8 +2361,9 @@ def _run_geo_action_chunk_loop(
                     intr_arr,
                     ee2cam_arr,
                     active_masks,
-                    dest_masks=None,
+                    dest_masks=dest_masks_in,
                     masked_view_indices=masked_views,
+                    dest_masked_view_indices=dest_masked_views,
                     num_surfels=cfg.max_points,
                     latency_ms=fw.latency_ms,
                 )
@@ -2252,7 +2373,7 @@ def _run_geo_action_chunk_loop(
                     ee2cam=ee2cam_arr,
                     intrinsics=intr_arr,
                     active_masks=active_masks,
-                    dest_masks=None,
+                    dest_masks=dest_masks_in,
                     grid=bundle.grid,
                     max_points=cfg.max_points,
                     codebook=bundle.codebook,
@@ -2423,8 +2544,9 @@ def _run_geo_action_chunk_loop(
                     intr_arr,
                     ee2cam_arr,
                     active_masks,
-                    dest_masks=None,
+                    dest_masks=dest_masks_in,
                     masked_view_indices=masked_views,
+                    dest_masked_view_indices=dest_masked_views,
                     num_surfels=cfg.max_points,
                     latency_ms=fw.latency_ms,
                 )
@@ -2434,7 +2556,7 @@ def _run_geo_action_chunk_loop(
                     ee2cam=ee2cam_arr,
                     intrinsics=intr_arr,
                     active_masks=active_masks,
-                    dest_masks=None,
+                    dest_masks=dest_masks_in,
                     grid=bundle.grid,
                     max_points=cfg.max_points,
                     codebook=bundle.codebook,
@@ -2471,7 +2593,7 @@ def _run_geo_action_chunk_loop(
                     ee2cam_arr[:2],
                     num_rays=geo_num_rays,
                     is_wrist_flags=(False, True),
-                    dest_masks=None,
+                    dest_masks=dest_masks_in[:2] if dest_masks_in is not None else None,
                 )
                 valid_ray_counts[-1] = int(np.sum(ray_valid))
                 ray_kwargs = {"ray_tokens": ray_tokens, "ray_valid": ray_valid}

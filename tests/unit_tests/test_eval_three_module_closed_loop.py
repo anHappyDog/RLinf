@@ -867,10 +867,12 @@ def test_p0_zero_gt_leakage_under_vllm_and_geo_expert(tmp_path: Path) -> None:
     trigger = VlmTriggerController(mode="initial_only")
     latencies: dict[str, list[float]] = {"geo_ms": [], "vlm_ms": [], "action_ms": []}
 
-    # Step 0: wrist abstains -> ext returns unparseable (0 active surfels, tests None tgt_b path).
-    # Step 1: wrist returns valid box -> proves no stale wrist mask reuse & predicts target cleanly.
+    # Step 0 target: wrist abstains -> ext returns unparseable (0 active surfels, tests None tgt_b path).
+    # Step 0 dest: ext dest query also returns unparseable -> proves ZERO simulator dm_arr leakage.
+    # Step 1 target: wrist returns valid box -> proves no stale wrist mask reuse & predicts target cleanly.
     responses = [
         ('{"visible": false, "bbox_2d": null}', 5.0, None),
+        ("not valid json", 5.0, None),
         ("not valid json", 5.0, None),
         ('{"visible": true, "bbox_2d": [100, 100, 900, 900]}', 5.0, None),
     ]
@@ -1562,10 +1564,11 @@ def test_v2_geo_action_closed_loop_rays_empty_box_and_zero_vllm_leakage(
     def _forbid_gt_dest() -> np.ndarray | None:
         raise AssertionError("GT dest pose leaked under vllm!")
 
-    # Chunk 0: VLM returns valid ext bbox -> rays emitted on view 0 only (0 surfels in fine box).
-    # Chunk 1: VLM returns invalid JSON -> proves ZERO om_arr leakage (0 valid rays!).
+    # Chunk 0: target VLM returns valid ext bbox, dest VLM returns invalid JSON -> proves ZERO dm_arr leakage.
+    # Chunk 1: target VLM returns invalid JSON -> proves ZERO om_arr leakage (0 valid rays!).
     responses = [
         ('{"bbox_2d": [200, 200, 500, 500]}', 5.0, None),
+        ("not valid json", 5.0, None),
         ("not valid json", 5.0, None),
     ]
     executed_chunks: list[np.ndarray] = []
@@ -1668,7 +1671,8 @@ def test_v2_geo_action_closed_loop_rays_empty_box_and_zero_vllm_leakage(
     bundle_ref = dataclasses.replace(bundle_v2, cfg=cfg_ref)
     ref_responses = [
         ('{"bbox_2d": [100, 100, 350, 350]}', 5.0, None),
-        ('{"bbox_2d": [650, 650, 900, 900]}', 5.0, None),
+        ('{"bbox_2d": [700, 700, 850, 850]}', 5.0, None),
+        ('{"bbox_2d": [550, 550, 800, 800]}', 5.0, None),
     ]
     ref_trigger = VlmTriggerController(mode="event_uncertainty", var_thresh=0.1)
     with (
@@ -1881,3 +1885,397 @@ def test_v2_geo_action_closed_loop_rays_empty_box_and_zero_vllm_leakage(
     assert math.isclose(
         float(st_c1[11]), float(np.linalg.norm(exp_delta)), abs_tol=1e-6
     )
+
+
+def test_vlm_dest_grounding_prompt_and_query_dest() -> None:
+    """build_protocol_request(target_role='dest') and VlmGrounder.query_dest ground destinations cleanly."""
+    rgb = np.zeros((2, 40, 60, 3), dtype=np.uint8)
+    prompt = "Pick up the red mug and place it in the wooden basket."
+
+    tgt_payload, tgt_view, tgt_abs = vsp.build_protocol_request(
+        "ext_only", rgb, prompt, "qwen3.5"
+    )
+    dst_payload, dst_view, dst_abs = vsp.build_protocol_request(
+        "ext_only", rgb, prompt, "qwen3.5", target_role="dest"
+    )
+    assert tgt_view == 0 and dst_view == 0
+    assert tgt_abs is False and dst_abs is False
+    tgt_txt = tgt_payload["messages"][-1]["content"][-1]["text"]
+    dst_txt = dst_payload["messages"][-1]["content"][-1]["text"]
+    assert "target object" in tgt_txt
+    assert "destination" in dst_txt and prompt in dst_txt
+    assert dst_txt != tgt_txt
+
+    with pytest.raises(ValueError, match="target_role"):
+        vsp.build_protocol_request("ext_only", rgb, prompt, "qwen3.5", target_role="x")
+
+    # Oracle source returns safe empty no-op with 0 calls.
+    oracle_vlm = VlmGrounder(source="oracle_mask")
+    oracle_res = oracle_vlm.query_dest(rgb, prompt)
+    assert oracle_res.vlm_calls == 0 and not oracle_res.valid
+    assert not bool(np.any(oracle_res.active_masks))
+
+    # vLLM source grounds ext view 0 and excludes robot pixels.
+    rob = np.zeros((2, 40, 60), dtype=bool)
+    rob[0, 20:30, 30:40] = True
+    vlm = VlmGrounder(
+        source="vllm",
+        vlm_url="http://127.0.0.1:9999/v1",
+        vlm_model="qwen3.5",
+        protocol="wrist_abstain_ext",
+    )
+    captured_payloads: list[dict[str, object]] = []
+
+    def _fake_chat(
+        _opener: object, _url: str, payload: dict[str, object], _timeout: float
+    ) -> tuple[str, float, str | None]:
+        captured_payloads.append(payload)
+        return ('{"bbox_2d": [500, 500, 900, 900]}', 8.5, None)
+
+    with mock.patch.object(vsp, "_post_chat", side_effect=_fake_chat):
+        res = vlm.query_dest(rgb, prompt, robot_masks=rob)
+
+    assert len(captured_payloads) == 1
+    assert "destination" in str(captured_payloads[0])
+    assert res.vlm_calls == 1 and res.valid and not res.abstained
+    assert res.masked_view_indices == (0,)
+    assert int(res.active_masks[0].sum()) > 0
+    assert int(res.active_masks[1].sum()) == 0
+    assert not bool(np.any(res.active_masks[0] & rob[0]))
+    assert math.isclose(res.latency_ms, 8.5, rel_tol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("task_intent", "prompt"),
+    [
+        ("pnp_general", "Pick up the red mug and place it in the wooden basket."),
+        ("stacking_blocks", "Stack the red cube on top of the green cube."),
+        ("push_to_target", "Push the blue block onto the green target mat."),
+    ],
+)
+def test_vllm_dest_grounding_flows_to_geo_expert_and_rays_without_gt_leak(
+    tmp_path: Path,
+    task_intent: str,
+    prompt: str,
+) -> None:
+    """Multi-object destination tasks ground dest via live VLM once, zero GT leak, flowing to GeoExpert & rays."""
+    geo_ckpt = _tiny_geo_expert_ckpt(tmp_path, step=2000)
+    act_ckpt = _tiny_geo_action_ckpt(
+        tmp_path,
+        step=7000,
+        num_rays=32,
+        state_dim=V2_STATE_DIM,
+        ablate_zero_contact_mode=True,
+        ablate_zero_unc=True,
+        run_name=f"geo_action_{task_intent}",
+    )
+    ge_runner = GeoExpertRunner(geo_ckpt, device="cpu", precision="fp32")
+    ga_runner = GeoActionRunner(act_ckpt, device="cpu", precision="fp32")
+    cfg = ThreeModuleEvalConfig(
+        env="mujoco_dp",
+        suite=task_intent,
+        task_suite=task_intent,
+        geo_source="geo_expert",
+        geo_expert_ckpt=geo_ckpt,
+        vlm_source="vllm",
+        vlm_url="http://127.0.0.1:9999/v1",
+        vlm_model="qwen3.5",
+        vlm_protocol="wrist_abstain_ext",
+        vlm_trigger="initial_only",
+        uncertainty_samples=2,
+        action_source="geo_action",
+        geo_action_ckpt=act_ckpt,
+        exec_horizon=4,
+        ode_steps=2,
+        max_points=64,
+        max_steps=8,
+        precision="fp32",
+        device="cpu",
+    )
+    bundle = ThreeModuleBundle(
+        cfg=cfg,
+        vlm=VlmGrounder(
+            source="vllm",
+            vlm_url="http://127.0.0.1:9999/v1",
+            vlm_model="qwen3.5",
+            protocol="wrist_abstain_ext",
+        ),
+        geo_expert=ge_runner,
+        geo_action=ga_runner,
+        grid=ge_runner.grid,
+        codebook=get_normal_codebook(torch.device("cpu")).numpy().astype(np.float64),
+    )
+
+    h, w = 56, 56
+    ee_p = np.array([0.45, 0.0, 0.30], dtype=np.float64)
+    ee_r = np.diag([1.0, -1.0, -1.0])
+    t_ee = np.eye(4, dtype=np.float64)
+    t_ee[:3, :3] = ee_r
+    t_ee[:3, 3] = ee_p
+    ec0 = _make_lookat_ee2cam([0.0, -0.25, -0.25], [0.0, 0.0, 0.12]).astype(np.float64)
+    ec1 = _make_lookat_ee2cam([0.04, 0.0, -0.18], [0.0, 0.0, 0.12]).astype(np.float64)
+    c2b0 = t_ee @ np.linalg.inv(ec0)
+    c2b1 = t_ee @ np.linalg.inv(ec1)
+
+    # Simulator frames carry full-True GT masks to verify VLM sub-boxes replace them (zero GT leak).
+    def _cap(need_depth: bool = False) -> tuple[MultiModalFrame, MultiModalFrame]:
+        f0 = MultiModalFrame(
+            rgb=np.full((h, w, 3), 120, dtype=np.uint8),
+            depth_m=None,
+            target_mask=np.ones((h, w), dtype=bool),
+            dest_mask=np.ones((h, w), dtype=bool),
+            robot_mask=np.zeros((h, w), dtype=bool),
+            intrinsics=(56.0, 56.0, 28.0, 28.0),
+            cam2base_cv=c2b0,
+        )
+        f1 = MultiModalFrame(
+            rgb=np.full((h, w, 3), 120, dtype=np.uint8),
+            depth_m=None,
+            target_mask=np.ones((h, w), dtype=bool),
+            dest_mask=np.ones((h, w), dtype=bool),
+            robot_mask=np.zeros((h, w), dtype=bool),
+            intrinsics=(56.0, 56.0, 28.0, 28.0),
+            cam2base_cv=c2b1,
+        )
+        return f0, f1
+
+    def _forbid_gt_target() -> np.ndarray:
+        raise AssertionError("GT target pose leaked under --vlm-source vllm!")
+
+    def _forbid_gt_dest() -> np.ndarray | None:
+        raise AssertionError("GT dest pose leaked under --vlm-source vllm!")
+
+    fw_calls: list[dict[str, object]] = []
+    orig_predict_fw = ge_runner.predict_firewall
+
+    def _spy_predict_fw(*args: object, **kwargs: object) -> object:
+        fw_out = orig_predict_fw(*args, **kwargs)  # type: ignore[arg-type]
+        dm = kwargs.get("dest_masks")
+        fw_calls.append(
+            {
+                "dest_masks": np.array(dm, copy=True) if dm is not None else None,
+                "dest_views": kwargs.get("dest_masked_view_indices"),
+                "n_active": fw_out.n_active_surfels,  # type: ignore[attr-defined]
+                "n_dest": fw_out.n_dest_surfels,  # type: ignore[attr-defined]
+            }
+        )
+        return fw_out
+
+    ray_calls: list[tuple[np.ndarray, np.ndarray]] = []
+    orig_predict_act = ga_runner.predict_action_with_uncertainty
+
+    def _spy_predict_act(
+        *args: object, **kwargs: object
+    ) -> tuple[np.ndarray, float, float]:
+        rt = kwargs.get("ray_tokens")
+        rv = kwargs.get("ray_valid")
+        assert isinstance(rt, np.ndarray) and isinstance(rv, np.ndarray)
+        ray_calls.append((np.array(rt, copy=True), np.array(rv, copy=True)))
+        return orig_predict_act(*args, **kwargs)  # type: ignore[arg-type]
+
+    chat_prompts: list[str] = []
+
+    def _fake_post_chat(
+        _opener: object, _url: str, payload: dict[str, object], _timeout: float
+    ) -> tuple[str, float, str | None]:
+        msgs = payload["messages"]
+        assert isinstance(msgs, list)
+        text = str(msgs[-1]["content"][-1]["text"])
+        chat_prompts.append(text)
+        if "destination" in text:
+            # Small non-overlapping ext-view destination sub-box (distinct from full-True GT dest_mask).
+            return ('{"bbox_2d": [550, 550, 850, 850]}', 4.0, None)
+        # Active target grounded on wrist view 1 (split-view: active on view 1, dest on view 0).
+        return (
+            '{"visible": true, "bbox_2d": [100, 100, 450, 450], "grasp_point": [275, 275]}',
+            5.0,
+            None,
+        )
+
+    trigger = VlmTriggerController(mode="initial_only")
+    latencies: dict[str, list[float]] = {"geo_ms": [], "vlm_ms": [], "action_ms": []}
+
+    with (
+        mock.patch.object(vsp, "_post_chat", side_effect=_fake_post_chat),
+        mock.patch.object(ge_runner, "predict_firewall", side_effect=_spy_predict_fw),
+        mock.patch.object(
+            ga_runner, "predict_action_with_uncertainty", side_effect=_spy_predict_act
+        ),
+    ):
+        diag = _run_geo_action_chunk_loop(
+            bundle=bundle,
+            trigger=trigger,
+            prompt=prompt,
+            case_id=f"dest_flow_{task_intent}",
+            task_intent=task_intent,
+            max_steps=8,
+            max_gripper_width_m=0.0868,
+            capture_views_fn=_cap,
+            get_d18_ee_pose_base_fn=lambda: (ee_p, ee_r),
+            get_gripper_width_fn=lambda: 0.085,
+            get_fallback_target_base_fn=_forbid_gt_target,
+            get_dest_pos_base_fn=_forbid_gt_dest,
+            execute_chunk_fn=lambda raw, h_exec: (h_exec, False),
+            latencies=latencies,
+        )
+
+    assert diag["chunks_executed"] == 2
+    # Destination queried strictly ONCE at t=0 and cached across chunk 1.
+    dest_prompts = [p for p in chat_prompts if "destination" in p]
+    assert len(dest_prompts) == 1
+    assert prompt in dest_prompts[0]
+    assert trigger.event_trigger_counts["dest_initial"] == 1
+
+    # dest_masks flowed into predict_firewall on every chunk, strictly from VLM sub-box (not GT ones).
+    assert len(fw_calls) == 2
+    for call in fw_calls:
+        dm = call["dest_masks"]
+        assert isinstance(dm, np.ndarray)
+        assert call["dest_views"] == (0,)
+        assert 0 < int(dm[0].sum()) < h * w  # strict sub-box, zero GT full-True leak
+        assert int(dm[1].sum()) == 0
+    # Split-view lift on chunk 0 (active on wrist view 1, dest on ext view 0) yields BOTH surfels.
+    assert int(fw_calls[0]["n_active"]) > 0
+    assert int(fw_calls[0]["n_dest"]) > 0
+
+    # extract_calibrated_ray_tokens received dest_masks and emitted dest rays (is_dest=1) on both chunks.
+    assert len(ray_calls) == 2
+    rt0, rv0 = ray_calls[0]
+    assert bool(np.any(rt0[rv0, 7] == 1.0))  # target rays present
+    assert bool(np.any(rt0[rv0, 8] == 1.0))  # destination rays present
+    rt1, rv1 = ray_calls[1]
+    assert bool(np.any(rt1[rv1, 8] == 1.0))  # cached static ext dest rays persist
+
+
+@pytest.mark.parametrize(
+    "task_intent",
+    ["pick_d16", "drawer_open", "drawer_close", "rim_grasp_pick"],
+)
+def test_single_target_tasks_do_not_query_dest(
+    tmp_path: Path,
+    task_intent: str,
+) -> None:
+    """Single-target and drawer tasks never invoke VLM destination grounding under --vlm-source vllm."""
+    geo_ckpt = _tiny_geo_expert_ckpt(tmp_path, step=2000)
+    act_ckpt = _tiny_geo_action_ckpt(
+        tmp_path,
+        step=7000,
+        num_rays=16,
+        state_dim=V2_STATE_DIM,
+        run_name=f"geo_action_{task_intent}",
+    )
+    ge_runner = GeoExpertRunner(geo_ckpt, device="cpu", precision="fp32")
+    ga_runner = GeoActionRunner(act_ckpt, device="cpu", precision="fp32")
+    cfg = ThreeModuleEvalConfig(
+        env="mujoco_dp",
+        suite="drawer_open_close" if "drawer" in task_intent else task_intent,
+        task_suite="drawer_open_close" if "drawer" in task_intent else task_intent,
+        geo_source="geo_expert",
+        geo_expert_ckpt=geo_ckpt,
+        vlm_source="vllm",
+        vlm_url="http://127.0.0.1:9999/v1",
+        vlm_model="qwen3.5",
+        vlm_protocol="ext_only",
+        vlm_trigger="initial_only",
+        uncertainty_samples=1,
+        action_source="geo_action",
+        geo_action_ckpt=act_ckpt,
+        exec_horizon=4,
+        ode_steps=2,
+        max_points=64,
+        max_steps=8,
+        precision="fp32",
+        device="cpu",
+    )
+    vlm = VlmGrounder(
+        source="vllm",
+        vlm_url="http://127.0.0.1:9999/v1",
+        vlm_model="qwen3.5",
+        protocol="ext_only",
+    )
+    bundle = ThreeModuleBundle(
+        cfg=cfg,
+        vlm=vlm,
+        geo_expert=ge_runner,
+        geo_action=ga_runner,
+        grid=ge_runner.grid,
+        codebook=get_normal_codebook(torch.device("cpu")).numpy().astype(np.float64),
+    )
+
+    h, w = 56, 56
+    ee_p = np.array([0.45, 0.0, 0.30], dtype=np.float64)
+    ee_r = np.diag([1.0, -1.0, -1.0])
+    t_ee = np.eye(4, dtype=np.float64)
+    t_ee[:3, :3] = ee_r
+    t_ee[:3, 3] = ee_p
+    ec0 = _make_lookat_ee2cam([0.0, -0.25, -0.25], [0.0, 0.0, 0.12]).astype(np.float64)
+    ec1 = _make_lookat_ee2cam([0.04, 0.0, -0.18], [0.0, 0.0, 0.12]).astype(np.float64)
+    c2b0 = t_ee @ np.linalg.inv(ec0)
+    c2b1 = t_ee @ np.linalg.inv(ec1)
+
+    def _cap(need_depth: bool = False) -> tuple[MultiModalFrame, MultiModalFrame]:
+        f = MultiModalFrame(
+            rgb=np.full((h, w, 3), 120, dtype=np.uint8),
+            depth_m=None,
+            target_mask=np.ones((h, w), dtype=bool),
+            dest_mask=np.ones((h, w), dtype=bool),
+            robot_mask=np.zeros((h, w), dtype=bool),
+            intrinsics=(56.0, 56.0, 28.0, 28.0),
+            cam2base_cv=c2b0,
+        )
+        return f, dataclasses.replace(f, cam2base_cv=c2b1)
+
+    fw_dests: list[object] = []
+    orig_fw = ge_runner.predict_firewall
+
+    def _spy_fw(*args: object, **kwargs: object) -> object:
+        fw_dests.append(kwargs.get("dest_masks"))
+        return orig_fw(*args, **kwargs)  # type: ignore[arg-type]
+
+    ray_dest_flags: list[bool] = []
+    orig_act = ga_runner.predict_action_with_uncertainty
+
+    def _spy_act(*args: object, **kwargs: object) -> tuple[np.ndarray, float, float]:
+        rt = kwargs.get("ray_tokens")
+        rv = kwargs.get("ray_valid")
+        assert isinstance(rt, np.ndarray) and isinstance(rv, np.ndarray)
+        ray_dest_flags.append(bool(np.any(rt[rv, 8] > 0.5)))
+        return orig_act(*args, **kwargs)  # type: ignore[arg-type]
+
+    trigger = VlmTriggerController(mode="initial_only")
+    with (
+        mock.patch.object(
+            vsp,
+            "_post_chat",
+            return_value=('{"bbox_2d": [200, 200, 700, 700]}', 4.0, None),
+        ) as mock_chat,
+        mock.patch.object(
+            vlm, "query_dest", side_effect=AssertionError("query_dest must not run")
+        ),
+        mock.patch.object(ge_runner, "predict_firewall", side_effect=_spy_fw),
+        mock.patch.object(
+            ga_runner, "predict_action_with_uncertainty", side_effect=_spy_act
+        ),
+    ):
+        _run_geo_action_chunk_loop(
+            bundle=bundle,
+            trigger=trigger,
+            prompt="Pick up the mug.",
+            case_id=f"single_{task_intent}",
+            task_intent=task_intent,
+            max_steps=8,
+            max_gripper_width_m=0.0868,
+            capture_views_fn=_cap,
+            get_d18_ee_pose_base_fn=lambda: (ee_p, ee_r),
+            get_gripper_width_fn=lambda: 0.085,
+            get_fallback_target_base_fn=lambda: np.array([0.45, 0.0, 0.18]),
+            get_dest_pos_base_fn=lambda: None,
+            execute_chunk_fn=lambda raw, h_exec: (h_exec, False),
+            latencies={"geo_ms": [], "vlm_ms": [], "action_ms": []},
+        )
+
+    assert mock_chat.call_count == 1
+    assert "dest_initial" not in trigger.event_trigger_counts
+    assert trigger.vlm_calls == 1
+    assert all(dm is None for dm in fw_dests)
+    assert not any(ray_dest_flags)

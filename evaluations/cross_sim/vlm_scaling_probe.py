@@ -329,8 +329,23 @@ def build_protocol_request(
     rgb_views: np.ndarray,
     prompt: str,
     model_name: str,
+    *,
+    target_role: str = "target",
 ) -> tuple[dict[str, Any], int, bool]:
     """Build vLLM chat payload, target view index, and allow_abstain flag."""
+    if target_role == "target":
+        subject = "target object"
+    elif target_role == "dest":
+        subject = (
+            "destination (placement receptacle, base object, or goal region where "
+            "the item should be placed, stacked, or pushed — NOT the object being "
+            "picked up or moved)"
+        )
+    else:
+        raise ValueError(
+            f"Unknown target_role {target_role!r}; expected 'target' or 'dest'"
+        )
+
     if protocol == "ext_only":
         content = [
             {
@@ -340,7 +355,7 @@ def build_protocol_request(
             {
                 "type": "text",
                 "text": (
-                    f'Locate the target object for: "{prompt}". '
+                    f'Locate the {subject} for: "{prompt}". '
                     'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]} in 0-1000.'
                 ),
             },
@@ -356,7 +371,7 @@ def build_protocol_request(
                 "type": "text",
                 "text": (
                     "Close-up wrist camera view. "
-                    f'Locate the target object for: "{prompt}". '
+                    f'Locate the {subject} for: "{prompt}". '
                     "If visible, output ONLY JSON: "
                     '{"visible": true, "bbox_2d": [x1, y1, x2, y2], "grasp_point": [x, y]} '
                     "in 0-1000. If not visible or occluded, output ONLY JSON: "
@@ -379,7 +394,7 @@ def build_protocol_request(
                 "type": "text",
                 "text": (
                     "Image 1: external camera. Image 2: close-up wrist camera. "
-                    f'Locate the target object in Image 2 for: "{prompt}". '
+                    f'Locate the {subject} in Image 2 for: "{prompt}". '
                     "No explanation. Output ONLY JSON for Image 2: "
                     '{"visible": true, "bbox_2d": [x1, y1, x2, y2], "grasp_point": [x, y]} '
                     'in 0-1000, or {"visible": false, "bbox_2d": null, "grasp_point": null} '

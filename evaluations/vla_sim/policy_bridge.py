@@ -77,6 +77,8 @@ def encode_predict_request(
             obs_header["camera_info"] = obs["camera_info"]
         if "ee_pose_base" in obs and obs["ee_pose_base"] is not None:
             obs_header["ee_pose_base"] = obs["ee_pose_base"]
+        if "intermediate_proprio" in obs and obs["intermediate_proprio"] is not None:
+            obs_header["intermediate_proprio"] = obs["intermediate_proprio"]
         obs_headers.append(obs_header)
 
     header = {
@@ -148,6 +150,8 @@ def decode_predict_request(
             decoded_obs["camera_info"] = item["camera_info"]
         if "ee_pose_base" in item and item["ee_pose_base"] is not None:
             decoded_obs["ee_pose_base"] = item["ee_pose_base"]
+        if "intermediate_proprio" in item and item["intermediate_proprio"] is not None:
+            decoded_obs["intermediate_proprio"] = item["intermediate_proprio"]
         raw_obs_list.append(decoded_obs)
 
     return (
@@ -426,14 +430,73 @@ class RemoteVlaSimPolicy:
         return decode_array_response(raw_resp)
 
 
-def main() -> int:
-    """Serve any local VlaSimPolicy / Gr00tVlaSimPolicy over HTTP or Unix socket."""
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for local single-checkpoint or 3-module serving."""
     parser = argparse.ArgumentParser(
         description="Local HTTP / Unix-socket VLA policy server for cross-venv evaluation."
     )
     parser.add_argument(
-        "--model", type=Path, required=True, help="Local checkpoint path."
+        "--model",
+        type=Path,
+        default=None,
+        help="Local single-checkpoint path (mutually exclusive with 3-module ckpts).",
     )
+    parser.add_argument(
+        "--geo-expert-ckpt",
+        type=Path,
+        default=None,
+        help="Stage B GeoExpert checkpoint directory (3-module mode).",
+    )
+    parser.add_argument(
+        "--geo-action-ckpt",
+        type=Path,
+        default=None,
+        help="Stage C GeoAction checkpoint directory (3-module mode).",
+    )
+    parser.add_argument(
+        "--dinov2-model-path",
+        default=None,
+        help="Optional local DINOv2 model path override for GeoExpert.",
+    )
+    parser.add_argument(
+        "--vlm-source",
+        choices=("vllm",),
+        default="vllm",
+        help="VLM grounding backend (3-module mode; strictly zero-GT vllm).",
+    )
+    parser.add_argument(
+        "--vlm-url",
+        default="",
+        help="OpenAI-compatible vLLM base URL (e.g. http://127.0.0.1:18904/v1).",
+    )
+    parser.add_argument(
+        "--vlm-model",
+        default="",
+        help="Served VLM model name for vLLM chat completions.",
+    )
+    parser.add_argument(
+        "--vlm-protocol",
+        choices=("ext_only", "wrist_abstain_ext", "dual_view"),
+        default="dual_view",
+        help="VLM grounding view protocol (default: dual_view).",
+    )
+    parser.add_argument(
+        "--vlm-trigger",
+        choices=("initial_only", "periodic", "event_uncertainty"),
+        default="initial_only",
+        help="VLM query trigger mode (default: initial_only).",
+    )
+    parser.add_argument("--vlm-refresh-every", type=int, default=4)
+    parser.add_argument("--vlm-var-thresh", type=float, default=0.0004)
+    parser.add_argument("--vlm-subgoal-thresh-m", type=float, default=0.02)
+    parser.add_argument("--vlm-timeout-s", type=float, default=30.0)
+    parser.add_argument("--vlm-max-workers", type=int, default=8)
+    parser.add_argument("--uncertainty-samples", type=int, default=4)
+    parser.add_argument("--ode-steps", type=int, default=10)
+    parser.add_argument("--max-points", type=int, default=2048)
+    parser.add_argument("--task-intent", default="auto")
+    parser.add_argument("--extrinsic-jitter-deg", type=float, default=0.0)
+    parser.add_argument("--extrinsic-jitter-cm", type=float, default=0.0)
     parser.add_argument(
         "--ref-assets",
         type=Path,
@@ -448,13 +511,16 @@ def main() -> int:
     )
     parser.add_argument("--device", default="cuda:0", help="Inference torch device.")
     parser.add_argument(
-        "--exec-chunk", type=int, default=8, help="Open-loop chunk size."
+        "--exec-chunk",
+        type=int,
+        default=None,
+        help="Open-loop chunk size (defaults to 4 for 3-module, 8 for single model).",
     )
     parser.add_argument(
         "--num-steps",
         type=int,
         default=None,
-        help="Denoising steps (defaults to 4 for GR00T-N1.7, 10 for Pi0.5).",
+        help="Denoising steps (defaults to 4 for GR00T-N1.7, 10 for Pi0.5 / 3-module).",
     )
     parser.add_argument("--precision", default="bf16", help="Inference precision.")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host.")
@@ -465,19 +531,74 @@ def main() -> int:
         default=None,
         help="Serve over a Unix domain socket instead of TCP HTTP.",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def load_bridge_policy(args: argparse.Namespace) -> Any:
+    """Instantiate either a single-checkpoint policy or ``ThreeModuleVlaSimPolicy``."""
+    has_three_mod = args.geo_expert_ckpt is not None or args.geo_action_ckpt is not None
+    if args.model is not None and has_three_mod:
+        raise ValueError(
+            "Specify either --model OR (--geo-expert-ckpt and --geo-action-ckpt), not both"
+        )
+    if has_three_mod:
+        if args.geo_expert_ckpt is None or args.geo_action_ckpt is None:
+            raise ValueError(
+                "3-module serving requires both --geo-expert-ckpt and --geo-action-ckpt"
+            )
+        from evaluations.vla_sim.three_module_policy import ThreeModuleVlaSimPolicy
+
+        exec_chunk = 4 if args.exec_chunk is None else int(args.exec_chunk)
+        ode_steps = (
+            int(args.num_steps) if args.num_steps is not None else int(args.ode_steps)
+        )
+        return ThreeModuleVlaSimPolicy(
+            args.geo_expert_ckpt,
+            args.geo_action_ckpt,
+            device=args.device,
+            precision=args.precision,
+            exec_chunk=exec_chunk,
+            ode_steps=ode_steps,
+            max_points=args.max_points,
+            dinov2_model_path=args.dinov2_model_path,
+            vlm_source=args.vlm_source,
+            vlm_url=args.vlm_url,
+            vlm_model=args.vlm_model,
+            vlm_protocol=args.vlm_protocol,
+            vlm_trigger=args.vlm_trigger,
+            vlm_refresh_every=args.vlm_refresh_every,
+            vlm_var_thresh=args.vlm_var_thresh,
+            vlm_subgoal_thresh_m=args.vlm_subgoal_thresh_m,
+            vlm_timeout_s=args.vlm_timeout_s,
+            vlm_max_workers=args.vlm_max_workers,
+            uncertainty_samples=args.uncertainty_samples,
+            task_intent=args.task_intent,
+            extrinsic_jitter_deg=args.extrinsic_jitter_deg,
+            extrinsic_jitter_cm=args.extrinsic_jitter_cm,
+        )
+
+    if args.model is None:
+        raise ValueError(
+            "Specify --model or both --geo-expert-ckpt and --geo-action-ckpt"
+        )
 
     from evaluations.vla_sim.policy import load_vla_sim_policy
 
-    policy = load_vla_sim_policy(
+    return load_vla_sim_policy(
         args.model,
         device=args.device,
-        exec_chunk=args.exec_chunk,
+        exec_chunk=8 if args.exec_chunk is None else int(args.exec_chunk),
         num_steps=args.num_steps,
         ref_assets_path=args.ref_assets,
         backbone_model_path=args.backbone_model_path,
         precision=args.precision,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Serve any local VLA or 3-Module Pure-3D policy over HTTP or Unix socket."""
+    args = build_parser().parse_args(argv)
+    policy = load_bridge_policy(args)
     server, thread, endpoint = start_policy_bridge_server(
         policy,
         host=args.host,
