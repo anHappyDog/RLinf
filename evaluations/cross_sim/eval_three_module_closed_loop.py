@@ -92,6 +92,13 @@ from evaluations.cross_sim import (  # noqa: E402
 from evaluations.cross_sim import (  # noqa: E402
     vlm_scaling_probe as vsp,
 )
+from evaluations.cross_sim.spatial_memory import (  # noqa: E402
+    BaseFrameVoxelMemory,
+    SpatialKeyframe,
+    SpatialKeyframeCache,
+    SpatialMemoryMode,
+    transverse_baseline_m,
+)
 from examples.sft.build_geo_action_shards import (  # noqa: E402
     DEFAULT_MAX_GRIPPER_WIDTH_M,
     DEFAULT_PICK_LIFT_GOAL_M,
@@ -126,6 +133,7 @@ from rlinf.models.embodiment.geo_expert import (  # noqa: E402
     GeoExpert,
     GeoExpertConfig,
     VoxelGrid,
+    build_multiview_cost_volume,
     export_discrete_interface,
     get_normal_codebook,
     lift_visible_masks_to_surface,
@@ -729,14 +737,7 @@ class GeoExpertRunner:
         self.model.load_state_dict(cleaned, strict=True)
         self.model.to(self.device).eval()
 
-    @torch.no_grad()
-    def forward_volume(
-        self,
-        rgb_views: np.ndarray,
-        intrinsics: np.ndarray,
-        ee2cam: np.ndarray,
-    ) -> tuple[dict[str, torch.Tensor], float]:
-        """Run ``GeoExpert.forward`` on ``rgb [V,H,W,3]``, ``intr [V,4]``, ``ee2cam [V,4,4]``."""
+    def _prepare_rgb_tensor(self, rgb_views: np.ndarray) -> torch.Tensor:
         rgb_arr = np.asarray(rgb_views)
         if rgb_arr.ndim != 4:
             raise ValueError(
@@ -748,10 +749,18 @@ class GeoExpertRunner:
             rgb_t = torch.from_numpy(np.ascontiguousarray(rgb_arr))
         rgb_t = rgb_t.unsqueeze(0).to(self.device, non_blocking=True)
         if rgb_t.dtype == torch.uint8:
-            rgb_t = rgb_t.float().div(255.0)
-        else:
-            rgb_t = rgb_t.float()
+            return rgb_t.float().div(255.0)
+        return rgb_t.float()
 
+    @torch.no_grad()
+    def forward_volume(
+        self,
+        rgb_views: np.ndarray,
+        intrinsics: np.ndarray,
+        ee2cam: np.ndarray,
+    ) -> tuple[dict[str, torch.Tensor], float]:
+        """Run ``GeoExpert.forward`` on ``rgb [V,H,W,3]``, ``intr [V,4]``, ``ee2cam [V,4,4]``."""
+        rgb_t = self._prepare_rgb_tensor(rgb_views)
         intr_t = (
             torch.from_numpy(np.ascontiguousarray(intrinsics, dtype=np.float32))
             .unsqueeze(0)
@@ -774,6 +783,73 @@ class GeoExpertRunner:
             torch.cuda.synchronize(self.device)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return preds, float(latency_ms)
+
+    @torch.no_grad()
+    def forward_volume_with_cache(
+        self,
+        rgb_live: np.ndarray,
+        intr_live: np.ndarray,
+        ee2cam_live: np.ndarray,
+        cached_kfs: list[SpatialKeyframe],
+        t_ee_d18: np.ndarray,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, float]:
+        """Encode only live RGB frames, fuse cached wrist descriptors, and run 3D U-Net."""
+        rgb_t = self._prepare_rgb_tensor(rgb_live)
+        orig_hw = (int(rgb_t.shape[-2]), int(rgb_t.shape[-1]))
+        intr_list = [np.asarray(intr_live, dtype=np.float32)]
+        ec_list = [np.asarray(ee2cam_live, dtype=np.float32)]
+        t_ee_f64 = np.asarray(t_ee_d18, dtype=np.float64).reshape(4, 4)
+        for kf in cached_kfs:
+            if kf.orig_hw != orig_hw:
+                raise ValueError(
+                    f"Cached keyframe orig_hw {kf.orig_hw} != live orig_hw {orig_hw}"
+                )
+            intr_list.append(np.asarray(kf.intrinsics, dtype=np.float32).reshape(1, 4))
+            ec_k = (se3_inv(kf.cam2base_cv) @ t_ee_f64).astype(np.float32)
+            ec_list.append(ec_k[None, :, :])
+
+        intr_t = (
+            torch.from_numpy(np.ascontiguousarray(np.concatenate(intr_list, axis=0)))
+            .unsqueeze(0)
+            .to(self.device, non_blocking=True)
+        )
+        ec_t = (
+            torch.from_numpy(np.ascontiguousarray(np.concatenate(ec_list, axis=0)))
+            .unsqueeze(0)
+            .to(self.device, non_blocking=True)
+        )
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        with torch.autocast(
+            device_type=self.device.type, dtype=torch.bfloat16, enabled=self.use_amp
+        ):
+            desc_live = self.model.encoder(rgb_t)
+            w_idx = 1 if desc_live.shape[1] > 1 else 0
+            wrist_desc = desc_live[:, w_idx : w_idx + 1].detach()
+            if cached_kfs:
+                cached_descs = [
+                    kf.descriptor.to(device=desc_live.device, dtype=desc_live.dtype)
+                    for kf in cached_kfs
+                ]
+                descriptors = torch.cat([desc_live, *cached_descs], dim=1)
+            else:
+                descriptors = desc_live
+            cost_vol = build_multiview_cost_volume(
+                descriptors,
+                intr_t,
+                ec_t,
+                orig_hw=orig_hw,
+                grid=self.grid,
+                desc_groups=self.config.desc_groups,
+                min_depth_m=self.config.min_depth_m,
+            )
+            preds = self.model.unet(cost_vol)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return preds, wrist_desc, float(latency_ms)
 
     @torch.no_grad()
     def lift_and_export(
@@ -1699,6 +1775,33 @@ def _estimate_target_and_goal_base(
 # ---------------------------------------------------------------------------
 
 
+VlmAblationMode = Literal[
+    "none",
+    "oracle_tight_box",
+    "oracle_source_live_dest",
+    "live_source_oracle_dest",
+]
+
+
+def _masks_to_tight_boxes(
+    masks: np.ndarray, robot_masks: np.ndarray | None = None
+) -> np.ndarray:
+    """Convert per-view binary masks into exact tight axis-aligned 2D bbox masks."""
+    src = np.asarray(masks, dtype=bool)
+    out = np.zeros_like(src, dtype=bool)
+    rm = np.asarray(robot_masks, dtype=bool) if robot_masks is not None else None
+    for v in range(int(src.shape[0])):
+        ys, xs = np.nonzero(src[v])
+        if ys.size == 0:
+            continue
+        out[v, int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1] = (
+            True
+        )
+        if rm is not None and v < rm.shape[0]:
+            out[v] &= ~rm[v]
+    return out
+
+
 @dataclass
 class ThreeModuleEvalConfig:
     """Complete configuration for a 3-Module closed-loop evaluation run."""
@@ -1717,7 +1820,9 @@ class ThreeModuleEvalConfig:
     geo_source: GeoSource = "oracle"
     geo_expert_ckpt: Path | None = None
     dinov2_model_path: str | None = None
+    spatial_memory: SpatialMemoryMode = "off"
     vlm_source: VlmSource = "oracle_mask"
+    vlm_ablation: VlmAblationMode = "none"
     vlm_url: str | None = None
     vlm_model: str = "qwen3.5"
     vlm_protocol: VlmProtocol = "wrist_abstain_ext"
@@ -1738,6 +1843,32 @@ class ThreeModuleEvalConfig:
     coarse_hover_on_empty: bool = False
     precision: Literal["bf16", "fp32"] = "bf16"
     device: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.vlm_ablation == "none":
+            return
+        if self.env in ("robolab", "robodojo"):
+            raise ValueError(
+                f"vlm_ablation={self.vlm_ablation!r} is unsupported on zero-oracle env={self.env!r}"
+            )
+        if self.action_source != "geo_action":
+            raise ValueError(
+                f"vlm_ablation={self.vlm_ablation!r} requires action_source='geo_action', "
+                f"got {self.action_source!r}"
+            )
+        if self.vlm_ablation == "oracle_tight_box":
+            if self.vlm_source != "oracle_mask":
+                raise ValueError(
+                    "vlm_ablation='oracle_tight_box' requires vlm_source='oracle_mask'"
+                )
+        elif self.vlm_ablation in (
+            "oracle_source_live_dest",
+            "live_source_oracle_dest",
+        ):
+            if self.vlm_source != "vllm":
+                raise ValueError(
+                    f"vlm_ablation={self.vlm_ablation!r} requires vlm_source='vllm'"
+                )
 
 
 @dataclass
@@ -2161,7 +2292,10 @@ def _run_geo_action_chunk_loop(
     assert bundle.geo_action is not None
     cfg = bundle.cfg
     use_oracle_gt = cfg.vlm_source == "oracle_mask"
-    need_vlm_dest = (not use_oracle_gt) and (
+    ablation = cfg.vlm_ablation
+    use_oracle_source = use_oracle_gt or ablation == "oracle_source_live_dest"
+    use_oracle_dest = use_oracle_gt or ablation == "live_source_oracle_dest"
+    need_vlm_dest = (not use_oracle_dest) and (
         canonicalize_task_mode(task_intent) in _DEST_GROUNDING_INTENTS
     )
     geo_state_dim = int(getattr(bundle.geo_action, "state_dim", 5))
@@ -2183,7 +2317,7 @@ def _run_geo_action_chunk_loop(
     # first predicted active surfel cloud.
     init_tgt_z_base: float | None = None
     last_tgt_base: np.ndarray | None = None
-    if use_oracle_gt:
+    if use_oracle_source:
         init_tgt = np.asarray(get_fallback_target_base_fn(), dtype=np.float64)
         init_tgt_z_base = float(init_tgt[2])
         last_tgt_base = init_tgt.copy()
@@ -2192,6 +2326,18 @@ def _run_geo_action_chunk_loop(
     cached_dest_mask_ext: np.ndarray | None = None
     dest_queried_once = False
     prev_wrist_frame: MultiModalFrame | None = None
+    use_spatial_mem = cfg.geo_source == "geo_expert" and cfg.spatial_memory != "off"
+    kf_cache: SpatialKeyframeCache | None = (
+        SpatialKeyframeCache() if use_spatial_mem else None
+    )
+    voxel_mem: BaseFrameVoxelMemory | None = (
+        BaseFrameVoxelMemory()
+        if (use_spatial_mem and cfg.spatial_memory == "base_occ")
+        else None
+    )
+    kf_max_selected = 3 if cfg.spatial_memory == "multi_kf" else 1
+    kf_baselines_cm: list[float] = []
+    kf_counts: list[int] = []
     last_action_var: float | None = None
     last_goal_delta_norm: float | None = None
     last_n_active: int | None = None
@@ -2214,10 +2360,11 @@ def _run_geo_action_chunk_loop(
         ext_f, wri_f = capture_views_fn(need_depth=need_depth)
         frames: list[MultiModalFrame] = [ext_f, wri_f]
         cam_keys: tuple[str, ...] = ("ext", "wrist")
-        if cfg.geo_source == "geo_expert" and prev_wrist_frame is not None:
-            frames.append(prev_wrist_frame)
-            cam_keys = ("ext", "wrist", "wrist")
-        prev_wrist_frame = wri_f
+        if not use_spatial_mem:
+            if cfg.geo_source == "geo_expert" and prev_wrist_frame is not None:
+                frames.append(prev_wrist_frame)
+                cam_keys = ("ext", "wrist", "wrist")
+            prev_wrist_frame = wri_f
 
         ee_p_b, ee_r_d18_b = get_d18_ee_pose_base_fn()
         t_ee_d18 = _make_se3(ee_r_d18_b, ee_p_b)
@@ -2231,15 +2378,15 @@ def _run_geo_action_chunk_loop(
             camera_keys=cam_keys,
         )
 
-        # Module 1: VLM grounding query according to trigger policy.
+        # Module 1: VLM grounding query according to trigger policy & causal ablations.
         vlm_queried_this_step = False
-        if use_oracle_gt:
-            active_masks = om_arr
-            masked_views = tuple(range(len(frames)))
-            dest_masks_in: np.ndarray | None = dm_arr if np.any(dm_arr) else None
-            dest_masked_views: tuple[int, ...] | None = (
-                tuple(range(len(frames))) if dest_masks_in is not None else None
+        if use_oracle_source:
+            active_masks = (
+                _masks_to_tight_boxes(om_arr, rm_arr)
+                if ablation == "oracle_tight_box"
+                else om_arr
             )
+            masked_views = tuple(range(len(frames)))
         else:
             should_q, q_reason = trigger.should_query(
                 step_idx=chunks_run,
@@ -2280,6 +2427,17 @@ def _run_geo_action_chunk_loop(
             else:
                 masked_views = ()
 
+        if use_oracle_dest:
+            dm_src = (
+                _masks_to_tight_boxes(dm_arr, rm_arr)
+                if ablation == "oracle_tight_box"
+                else dm_arr
+            )
+            dest_masks_in: np.ndarray | None = dm_src if np.any(dm_src) else None
+            dest_masked_views: tuple[int, ...] | None = (
+                tuple(range(len(frames))) if dest_masks_in is not None else None
+            )
+        else:
             # Ground static external destination once at t=0 for multi-object destination tasks.
             if need_vlm_dest and not dest_queried_once:
                 dest_res = bundle.vlm.query_dest(
@@ -2308,6 +2466,7 @@ def _run_geo_action_chunk_loop(
                 dest_masked_views = None
 
         # Module 2: Geometry -> discrete EE-local (G, S).
+        grip_w_step: float | None = None
         if cfg.geo_source == "oracle":
             fw = _build_oracle_firewall_from_frames(
                 frames,
@@ -2321,7 +2480,7 @@ def _run_geo_action_chunk_loop(
                 masked_view_indices=masked_views,
                 clip_to_grid=use_rays,
             )
-        else:
+        elif not use_spatial_mem:
             assert bundle.geo_expert is not None
             fw = bundle.geo_expert.predict_firewall(
                 rgb_arr,
@@ -2333,11 +2492,71 @@ def _run_geo_action_chunk_loop(
                 dest_masked_view_indices=dest_masked_views,
                 num_surfels=cfg.max_points,
             )
+        else:
+            assert bundle.geo_expert is not None and kf_cache is not None
+            grip_w_step = float(get_gripper_width_fn())
+            grip_open_frac = (
+                float(np.clip(grip_w_step / max_gripper_width_m, 0.0, 1.0))
+                if (math.isfinite(grip_w_step) and max_gripper_width_m > 0.0)
+                else 1.0
+            )
+            kf_cache.on_gripper_state(grip_open_frac)
+            cur_wrist_c2b = t_ee_d18 @ se3_inv(ee2cam_arr[1].astype(np.float64))
+            selected_kfs = kf_cache.select(
+                cur_wrist_c2b, chunks_run, max_selected=kf_max_selected
+            )
+            kf_counts.append(len(selected_kfs))
+            if selected_kfs:
+                max_base_m = max(
+                    transverse_baseline_m(cur_wrist_c2b, kf.cam2base_cv)
+                    for kf in selected_kfs
+                )
+                kf_baselines_cm.append(max_base_m * 100.0)
+            else:
+                max_base_m = 0.0
+
+            preds, wrist_desc, geo_dt_ms = bundle.geo_expert.forward_volume_with_cache(
+                rgb_arr,
+                intr_arr,
+                ee2cam_arr,
+                selected_kfs,
+                t_ee_d18,
+            )
+            kf_cache.maybe_push(
+                chunks_run,
+                cur_wrist_c2b,
+                intr_arr[1],
+                (int(rgb_arr.shape[1]), int(rgb_arr.shape[2])),
+                wrist_desc,
+            )
+            if voxel_mem is not None:
+                base_qual = (
+                    max_base_m / kf_cache.target_baseline_m if max_base_m > 0.0 else 0.3
+                )
+                preds = voxel_mem.update_and_readout(
+                    preds,
+                    t_ee_d18,
+                    bundle.geo_expert.grid,
+                    grip_open_frac=grip_open_frac,
+                    baseline_quality=base_qual,
+                )
+            fw = bundle.geo_expert.lift_and_export(
+                preds,
+                intr_arr,
+                ee2cam_arr,
+                active_masks,
+                dest_masks=dest_masks_in,
+                masked_view_indices=masked_views,
+                dest_masked_view_indices=dest_masked_views,
+                num_surfels=cfg.max_points,
+                latency_ms=geo_dt_ms,
+            )
         latencies["geo_ms"].append(fw.latency_ms)
 
         # Immediate hard-event recovery on 0 active surfels if VLM was skipped this step.
         if (
             fw.n_active_surfels == 0
+            and not use_oracle_source
             and cfg.vlm_source == "vllm"
             and not vlm_queried_this_step
         ):
@@ -2429,7 +2648,7 @@ def _run_geo_action_chunk_loop(
 
         active_counts.append(fw.n_active_surfels)
 
-        dest_pos_b = get_dest_pos_base_fn() if use_oracle_gt else None
+        dest_pos_b = get_dest_pos_base_fn() if use_oracle_dest else None
         tgt_b, goal_b = _estimate_target_and_goal_base(
             fw,
             t_ee_base=t_ee_d18,
@@ -2442,7 +2661,9 @@ def _run_geo_action_chunk_loop(
                 init_tgt_z_base = float(tgt_b[2])
             last_tgt_base = tgt_b.copy()
 
-        grip_w = float(get_gripper_width_fn())
+        grip_w = (
+            grip_w_step if grip_w_step is not None else float(get_gripper_width_fn())
+        )
         c_mode, empty_slip = mode_tracker.update(
             grip_width_m=grip_w,
             ee_pos_base=ee_p_b,
@@ -2463,7 +2684,7 @@ def _run_geo_action_chunk_loop(
         )
         last_goal_delta_norm = goal_norm_m
         if v2_proprio is not None:
-            has_dest_override = (dest_pos_b is not None) if use_oracle_gt else None
+            has_dest_override = (dest_pos_b is not None) if use_oracle_dest else None
             state, state_mask = v2_proprio.update(
                 ee_r_d18_b,
                 ee_p_b,
@@ -2521,6 +2742,7 @@ def _run_geo_action_chunk_loop(
         # Soft information-deficit knob: if variance spikes and VLM wasn't queried yet, refresh now.
         if (
             cfg.vlm_source == "vllm"
+            and not use_oracle_source
             and cfg.vlm_trigger == "event_uncertainty"
             and action_var > cfg.vlm_var_thresh
             and not vlm_queried_this_step
@@ -2652,6 +2874,11 @@ def _run_geo_action_chunk_loop(
         "coarse_hover_source": coarse_hover_source,
         "active_surfels_before_hover": active_before_hover,
         "active_surfels_after_hover": active_after_hover,
+        "spatial_memory": cfg.spatial_memory,
+        "mean_kf_baseline_cm": round(float(np.mean(kf_baselines_cm)), 2)
+        if kf_baselines_cm
+        else None,
+        "mean_kf_count": round(float(np.mean(kf_counts)), 2) if kf_counts else None,
     }
 
 
@@ -4434,12 +4661,21 @@ def summarize_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     total_vlm_abstain = sum(int(ep["vlm"]["vlm_abstain_count"]) for ep in episodes)
     trig_totals: Counter[str] = Counter()
     var_vals: list[float] = []
+    kf_base_vals: list[float] = []
+    kf_cnt_vals: list[float] = []
     for ep in episodes:
         for k, v in ep["vlm"].get("event_trigger_counts", {}).items():
             trig_totals[str(k)] += int(v)
         mv = ep["vlm"].get("mean_action_var")
         if mv is not None and math.isfinite(float(mv)):
             var_vals.append(float(mv))
+        ep_diag = ep.get("diagnostics", {})
+        kb = ep_diag.get("mean_kf_baseline_cm")
+        if kb is not None and math.isfinite(float(kb)):
+            kf_base_vals.append(float(kb))
+        kc = ep_diag.get("mean_kf_count")
+        if kc is not None and math.isfinite(float(kc)):
+            kf_cnt_vals.append(float(kc))
 
     ci = contract.wilson_ci(ok, n)
     return {
@@ -4462,6 +4698,10 @@ def summarize_episodes(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "vlm_abstain_per_ep": round(total_vlm_abstain / n, 3),
         "event_trigger_counts": dict(trig_totals),
         "mean_action_var": round(float(np.mean(var_vals)), 8) if var_vals else None,
+        "mean_kf_baseline_cm": round(float(np.mean(kf_base_vals)), 2)
+        if kf_base_vals
+        else None,
+        "mean_kf_count": round(float(np.mean(kf_cnt_vals)), 2) if kf_cnt_vals else None,
     }
 
 
@@ -4495,7 +4735,9 @@ def build_report(
         "geo_source": cfg.geo_source,
         "geo_expert_ckpt": str(cfg.geo_expert_ckpt) if cfg.geo_expert_ckpt else None,
         "geo_expert_step": bundle.geo_expert.global_step if bundle.geo_expert else None,
+        "spatial_memory": cfg.spatial_memory,
         "vlm_source": cfg.vlm_source,
+        "vlm_ablation": cfg.vlm_ablation,
         "vlm_url": cfg.vlm_url,
         "vlm_model": cfg.vlm_model if cfg.vlm_source == "vllm" else None,
         "vlm_protocol": cfg.vlm_protocol,
@@ -4681,9 +4923,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--geo-source", choices=("oracle", "geo_expert"), default="oracle")
     ap.add_argument("--geo-expert-ckpt", type=Path, default=None)
     ap.add_argument("--dinov2-model-path", type=str, default=None)
+    ap.add_argument(
+        "--spatial-memory",
+        choices=("off", "parallax_kf", "multi_kf", "base_occ"),
+        default="off",
+        help="Motion-time 3D spatial memory mode for GeoExpert closed-loop rollouts.",
+    )
 
     ap.add_argument(
         "--vlm-source", choices=("oracle_mask", "vllm"), default="oracle_mask"
+    )
+    ap.add_argument(
+        "--vlm-ablation",
+        choices=(
+            "none",
+            "oracle_tight_box",
+            "oracle_source_live_dest",
+            "live_source_oracle_dest",
+        ),
+        default="none",
+        help="Controlled causal-attribution overrides isolating 2D bbox bleed vs source/dest grounding.",
     )
     ap.add_argument("--vlm-url", type=str, default=None)
     ap.add_argument("--vlm-model", type=str, default="qwen3.5")
@@ -4747,7 +5006,9 @@ def main(argv: list[str] | None = None) -> int:
         geo_source=args.geo_source,
         geo_expert_ckpt=args.geo_expert_ckpt,
         dinov2_model_path=args.dinov2_model_path,
+        spatial_memory=args.spatial_memory,
         vlm_source=args.vlm_source,
+        vlm_ablation=args.vlm_ablation,
         vlm_url=args.vlm_url,
         vlm_model=args.vlm_model,
         vlm_protocol=args.vlm_protocol,
