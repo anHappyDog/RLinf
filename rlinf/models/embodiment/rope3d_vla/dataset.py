@@ -826,6 +826,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         depth_noise_std_m: float = 0.0,
         conf_drop_prob: float = 0.0,
         ext_drop_prob: float = 0.0,
+        text_drop_prob: float = 0.0,
         s_rel_subdir: str | None = None,
         cache_shards: int = 8,
     ) -> None:
@@ -836,6 +837,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             or depth_noise_std_m < 0.0
             or not (0.0 <= conf_drop_prob <= 1.0)
             or not (0.0 <= ext_drop_prob <= 1.0)
+            or not (0.0 <= text_drop_prob <= 1.0)
         ):
             raise ValueError("Invalid augmentation parameters")
         self.root, self.grounding_mode = (
@@ -850,6 +852,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         self.depth_noise_std_m = float(depth_noise_std_m)
         self.conf_drop_prob = float(conf_drop_prob)
         self.ext_drop_prob = float(ext_drop_prob)
+        self.text_drop_prob = float(text_drop_prob)
         self.manifest = json.loads(
             (self.root / "manifest.json").read_text(encoding="utf-8")
         )
@@ -944,6 +947,11 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             conf = conf.clone()
             scene_valid[self.n_wrist :] = False
             conf[self.n_wrist :] = 0.0
+        if self.text_drop_prob > 0.0:
+            keep = (torch.rand((int(t_txt.shape[0]), 1)) >= self.text_drop_prob).to(
+                t_txt.dtype
+            )
+            t_txt = t_txt * keep
         return {
             "p_scene": p_scene,
             "n_scene": sh["n_scene"][loc].float(),

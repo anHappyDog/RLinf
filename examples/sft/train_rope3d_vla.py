@@ -182,6 +182,7 @@ def train(args: argparse.Namespace) -> None:
         depth_noise_std_m=args.depth_noise_std_m,
         conf_drop_prob=args.conf_drop_prob,
         ext_drop_prob=args.ext_drop_prob,
+        text_drop_prob=args.text_drop_prob,
         s_rel_subdir=args.s_rel_subdir,
     )
     head_profile = resolve_train_head_profile(
@@ -348,6 +349,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--depth-noise-std-m", type=float, default=0.0)
     ap.add_argument("--conf-drop-prob", type=float, default=0.0)
     ap.add_argument("--ext-drop-prob", type=float, default=0.0)
+    ap.add_argument("--text-drop-prob", type=float, default=0.0)
     ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--save-every", type=int, default=2500)

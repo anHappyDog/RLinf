@@ -316,12 +316,16 @@ def test_parse_roles_shard_cache_and_dataset(tmp_path: Path) -> None:
         depth_noise_std_m=0.02,
         conf_drop_prob=1.0,
         ext_drop_prob=1.0,
+        text_drop_prob=1.0,
     )
     aug_item = ds_aug[len(ds_aug) - 1]
     assert not torch.equal(aug_item["p_scene"], pnp_item["p_scene"])
     assert not aug_item["scene_valid"][64:].any()
     assert float(aug_item["conf"][64:].max()) == 0.0
     assert float(aug_item["conf"][:64].max()) <= 0.95 + 1e-6
+    assert float(aug_item["t_txt"].abs().max()) == 0.0
+    assert torch.equal(aug_item["text_valid_mask"], pnp_item["text_valid_mask"])
+    assert float(ds_aug.text_embeds.abs().max()) > 0.0
     # Verify cached shard tensors were not mutated in-place.
     sid_last, loc_last = ds_aug.index[-1]
     cached_sh, _ = ds_aug._get(sid_last)
@@ -335,6 +339,8 @@ def test_parse_roles_shard_cache_and_dataset(tmp_path: Path) -> None:
         {"conf_drop_prob": 1.1},
         {"ext_drop_prob": -0.1},
         {"ext_drop_prob": 1.5},
+        {"text_drop_prob": -0.1},
+        {"text_drop_prob": 1.2},
     ):
         with pytest.raises(ValueError, match="Invalid augmentation"):
             RoPE3DShardDataset(out_sh, grounding_mode="oracle_role", **kw)
