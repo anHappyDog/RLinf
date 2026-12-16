@@ -618,6 +618,13 @@ def _run_mujoco_dp(agent: RoPE3DClosedLoopAgent, ep_idx: int) -> dict[str, Any]:
             _exec,
             ep_seed,
         )
+        if dp_cfg.task.task_type == "stacking":
+            settle_n = max(2, int(getattr(dp_cfg.task, "stack_settle_steps", 8)))
+            q_hold = emb.get_arm_qpos(world)
+            cl_hold = emb.width_to_closedness_norm(emb.get_gripper_width(world))
+            cmd_hold = emb.make_command(q_hold, cl_hold)
+            for _ in range(settle_n):
+                rec.step_and_record(cmd_hold, "settle_verify", is_hold=True)
         verdict = task.verify(world, scene, layout, rec, True, "")
         wl = bool(any(rec.post_wrong_object_lift))
         rb = classify_failure_bucket(
