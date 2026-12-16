@@ -718,6 +718,31 @@ def test_vlm_head_profile_joint_scale_and_calibration(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="disagrees"):
         tr.resolve_train_head_profile("live_vlm_s", cache_dir, alt_p)
 
+    # High-dim VLM text_dim checkpoint must reject missing --vlm-model-path.
+    cfg_vlm = RoPE3DVlaConfig(dim=64, depth=1, heads=4, text_dim=2048, action_horizon=8)
+    ckpt_vlm = tr.save_checkpoint(
+        tmp_path / "run_vlm", 1, RoPE3DActionDiT(cfg_vlm), cfg_vlm, "oracle_role"
+    )
+    with pytest.raises(ValueError, match="--vlm-model-path"):
+        ev.RoPE3DClosedLoopAgent(
+            ev.parse_args(
+                [
+                    "--env",
+                    "mujoco_dp",
+                    "--ckpt",
+                    str(ckpt_vlm),
+                    "--grounding-mode",
+                    "oracle_role",
+                    "--device",
+                    "cpu",
+                    "--precision",
+                    "fp32",
+                    "--out-json",
+                    str(tmp_path / "c.json"),
+                ]
+            )
+        )
+
     # Mismatched model_type and out-of-range head must raise ValueError.
     with pytest.raises(ValueError, match="model_type"):
         extract_vlm_s_for_views(

@@ -28,6 +28,8 @@ class FrustumDepthConfig:
     shift_equivariant: bool = False
     local_residual: bool = False
     local_window_radius: int = 4
+    depth_only_3d: bool = False
+    dino_hw: tuple[int, int] = (364, 644)
 
     def __post_init__(self) -> None:
         if (
@@ -36,10 +38,23 @@ class FrustumDepthConfig:
             or self.local_window_radius < 0
         ):
             raise ValueError("Invalid FrustumDepthConfig dimensions")
+        if (
+            not isinstance(self.dino_hw, tuple)
+            or len(self.dino_hw) != 2
+            or not all(
+                isinstance(v, int) and not isinstance(v, bool) and v > 0 and v % 14 == 0
+                for v in self.dino_hw
+            )
+        ):
+            raise ValueError(
+                f"dino_hw must be 2 positive ints divisible by 14, got {self.dino_hw!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
-        return {**asdict(self), "model_type": "FrustumDepthHead"}
+        d = asdict(self)
+        d["dino_hw"] = list(self.dino_hw)
+        return {**d, "model_type": "FrustumDepthHead"}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FrustumDepthConfig:
@@ -47,6 +62,11 @@ class FrustumDepthConfig:
         fields = dict(data)
         if fields.pop("model_type", "FrustumDepthHead") != "FrustumDepthHead":
             raise ValueError("Unexpected model_type for FrustumDepthHead")
+        if "dino_hw" in fields:
+            raw_hw = fields["dino_hw"]
+            if not isinstance(raw_hw, (list, tuple)) or len(raw_hw) != 2:
+                raise ValueError(f"Invalid dino_hw: {raw_hw!r}")
+            fields["dino_hw"] = (raw_hw[0], raw_hw[1])
         return cls(**fields)
 
 
@@ -186,13 +206,30 @@ class _ResBlock(nn.Module):
         ch: int,
         dil: Any = 1,
         padding_mode: str = "zeros",
+        kernel_size: Any = 3,
+        padding: Any | None = None,
     ) -> None:
         super().__init__()
+        p1 = dil if padding is None else padding
+        p2 = 1 if padding is None else padding
         self.c1 = conv_cls(
-            ch, ch, 3, padding=dil, dilation=dil, padding_mode=padding_mode, bias=False
+            ch,
+            ch,
+            kernel_size,
+            padding=p1,
+            dilation=dil,
+            padding_mode=padding_mode,
+            bias=False,
         )
         self.n1, self.n2 = _gn(ch), _gn(ch)
-        self.c2 = conv_cls(ch, ch, 3, padding=1, padding_mode=padding_mode, bias=False)
+        self.c2 = conv_cls(
+            ch,
+            ch,
+            kernel_size,
+            padding=p2,
+            padding_mode=padding_mode,
+            bias=False,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.silu(x + self.n2(self.c2(F.silu(self.n1(self.c1(x))))))
@@ -205,17 +242,30 @@ class FrustumDepthHead(nn.Module):
         super().__init__()
         self.config = config or FrustumDepthConfig()
         c3, c2 = self.config.volume_channels, self.config.head_channels
-        lr = bool(self.config.local_residual)
+        do3 = bool(self.config.depth_only_3d)
+        lr = bool(self.config.local_residual or do3)
         pm = "replicate" if lr else "zeros"
+        k3: Any = (3, 1, 1) if do3 else 3
+        p3: Any = (1, 0, 0) if do3 else 1
         dils = (
             ((1, 1, 1), (1, 1, 1), (1, 1, 1))
             if lr
             else ((1, 1, 1), (2, 1, 1), (4, 1, 1))
         )
         n3 = self.config.num_3d_blocks
-        b3 = [_ResBlock(nn.Conv3d, c3, dils[min(i, 2)], pm) for i in range(n3)]
+        b3 = [
+            _ResBlock(
+                nn.Conv3d,
+                c3,
+                dils[min(i, 2)],
+                pm,
+                kernel_size=k3,
+                padding=p3 if do3 else None,
+            )
+            for i in range(n3)
+        ]
         self.trunk3d = nn.Sequential(
-            nn.Conv3d(4, c3, 3, padding=1, padding_mode=pm, bias=False),
+            nn.Conv3d(4, c3, k3, padding=p3, padding_mode=pm, bias=False),
             _gn(c3),
             nn.SiLU(),
             *b3,
@@ -240,8 +290,9 @@ class FrustumDepthHead(nn.Module):
         """Predict metric ``depth_m``, camera ``normal_cam``, and ``confidence``."""
         if volume.ndim != 5 or volume.shape[1] != 4:
             raise ValueError(f"Expected [B, 4, D, H, W], got {tuple(volume.shape)}")
+        use_local = bool(self.config.local_residual or self.config.depth_only_3d)
         v_in = volume
-        if self.config.shift_equivariant or self.config.local_residual:
+        if self.config.shift_equivariant or use_local:
             v_in = torch.stack(
                 (
                     volume[:, 0],
@@ -251,16 +302,26 @@ class FrustumDepthHead(nn.Module):
                 ),
                 dim=1,
             )
-        f3 = self.trunk3d(v_in)
+        if self.config.depth_only_3d:
+            b_, _, d_, h_, w_ = v_in.shape
+            v_ray = v_in.permute(0, 3, 4, 1, 2).reshape(b_ * h_ * w_, 4, d_, 1, 1)
+            f3 = (
+                self.trunk3d(v_ray)
+                .reshape(b_, h_, w_, -1, d_)
+                .permute(0, 3, 4, 1, 2)
+                .contiguous()
+            )
+        else:
+            f3 = self.trunk3d(v_in)
         logits = self.prob_head(f3).squeeze(1)
-        if self.config.local_residual:
+        if use_local:
             logits = self.corr_scale * volume[:, 0] + logits
         vp = volume[:, 1] > 0.0
         ov = vp.any(dim=1, keepdim=True)
         mlog = torch.where(ov & (~vp), torch.full_like(logits, -1e4), logits)
         probs = F.softmax(mlog.float(), dim=1)
         ld = log_d.to(device=probs.device, dtype=torch.float32)[:, :, None, None]
-        if self.config.local_residual:
+        if use_local:
             pk = mlog.detach().argmax(dim=1, keepdim=True)
             idx = torch.arange(mlog.shape[1], device=mlog.device).view(1, -1, 1, 1)
             win = (idx - pk).abs() <= int(self.config.local_window_radius)

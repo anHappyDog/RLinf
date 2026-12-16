@@ -2897,6 +2897,7 @@ def _capture_libero_multimodal(
     need_depth: bool,
     width: int = 640,
     height: int = 360,
+    dest_gids: set[int] | None = None,
 ) -> MultiModalFrame:
     import mujoco
     from robosuite.utils.camera_utils import get_real_depth_map
@@ -2929,10 +2930,16 @@ def _capture_libero_multimodal(
     )
     is_geom = seg[:, :, 0] == int(mujoco.mjtObj.mjOBJ_GEOM)
     target_mask = is_geom & np.isin(seg[:, :, 1], list(target_gids))
+    dest_mask = (
+        is_geom & np.isin(seg[:, :, 1], list(dest_gids))
+        if dest_gids
+        else np.zeros_like(target_mask)
+    )
     robot_mask = (~is_geom) | np.isin(seg[:, :, 1], list(robot_gids))
     if camera_name == "robot0_eye_in_hand" and rotate_wrist_180:
         rgb = np.ascontiguousarray(rgb[::-1, ::-1])
         target_mask = np.ascontiguousarray(target_mask[::-1, ::-1])
+        dest_mask = np.ascontiguousarray(dest_mask[::-1, ::-1])
         robot_mask = np.ascontiguousarray(robot_mask[::-1, ::-1])
         if depth_m is not None:
             depth_m = np.ascontiguousarray(depth_m[::-1, ::-1])
@@ -2942,7 +2949,7 @@ def _capture_libero_multimodal(
         rgb=rgb,
         depth_m=depth_m,
         target_mask=target_mask,
-        dest_mask=np.zeros_like(target_mask),
+        dest_mask=dest_mask,
         robot_mask=robot_mask,
         intrinsics=tuple(float(x) for x in entry["intrinsics"]),
         cam2base_cv=np.asarray(entry["cam2base_cv"], dtype=np.float64),

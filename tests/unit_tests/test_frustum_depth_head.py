@@ -235,3 +235,56 @@ def test_local_residual_depth_shift_equivariance() -> None:
     assert torch.isfinite(head.prob_head.weight.grad).all()
     assert head.prob_head.weight.grad.abs().sum() > 0
     assert torch.isfinite(head.corr_scale.grad).all()
+
+
+def test_depth_only_3d_spatial_isolation_and_dino_hw_validation() -> None:
+    """``depth_only_3d`` prevents spatial tabletop bleed and validates ``dino_hw``."""
+    cfg = FrustumDepthConfig(
+        num_planes=32,
+        volume_channels=8,
+        head_channels=8,
+        num_3d_blocks=2,
+        depth_only_3d=True,
+        dino_hw=(504, 896),
+    )
+    assert FrustumDepthConfig.from_dict(cfg.to_dict()) == cfg
+    for bad_hw in ((360, 644), (0, 644), (-14, 644), (True, 644)):
+        with pytest.raises(ValueError, match="dino_hw"):
+            FrustumDepthConfig(dino_hw=bad_hw)  # type: ignore[arg-type]
+
+    torch.manual_seed(9)
+    head = FrustumDepthHead(cfg).eval()
+    with torch.no_grad():
+        head.prob_head.weight.normal_(0.0, 0.2)
+    d_n, shift = 32, 4
+    ld = torch.linspace(math.log(0.1), math.log(1.6), d_n).view(1, d_n)
+    step_ld = float((ld[0, 1] - ld[0, 0]).item())
+    idx = torch.arange(d_n, dtype=torch.float32).view(1, d_n, 1, 1)
+    # Realistic non-saturated correlation profile in [0, 0.9] peaking at plane 12.
+    vol_a = torch.zeros(1, 4, d_n, 6, 8)
+    vol_a[:, 0] = 0.9 * torch.exp(-0.5 * ((idx - 12.0) / 2.0) ** 2)
+    vol_a[:, 1] = 1.0
+    vol_a[:, 2] = ld.view(1, d_n, 1, 1)
+    vol_a[:, 3] = 0.5
+    # Replace EVERY pixel EXCEPT center (3, 4) with a deep tabletop peak at plane 25.
+    vol_b = vol_a.clone()
+    mask = torch.ones((6, 8), dtype=torch.bool)
+    mask[3, 4] = False
+    deep_pk = (0.9 * torch.exp(-0.5 * ((idx - 25.0) / 2.0) ** 2)).expand(1, d_n, 6, 8)
+    vol_b[:, 0, :, mask] = deep_pk[:, :, mask]
+    out_a, out_b = head(vol_a, ld), head(vol_b, ld)
+    assert (
+        out_a["probs"][0, :, 3, 4] - out_b["probs"][0, :, 3, 4]
+    ).abs().max().item() < 1e-6
+    assert (
+        out_a["depth_m"][0, 0, 3, 4] - out_b["depth_m"][0, 0, 3, 4]
+    ).abs().item() < 1e-6
+
+    # Also verify exact depth shift equivariance for depth_only_3d=True.
+    vol_s = vol_a.clone()
+    vol_s[:, 0] = 0.9 * torch.exp(-0.5 * ((idx - (12.0 + shift)) / 2.0) ** 2)
+    out_s = head(vol_s, ld)
+    diff = (
+        torch.log(out_s["depth_m"]) - torch.log(out_a["depth_m"]) - shift * step_ld
+    ).abs()
+    assert diff.max().item() < 1e-4

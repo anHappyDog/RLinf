@@ -183,7 +183,11 @@ def _load_dino(path: Path, dev: torch.device) -> tuple[Any, torch.Tensor, torch.
 
 
 def _aug_dino(
-    m: Any, rgb: torch.Tensor, mu: torch.Tensor, sd: torch.Tensor
+    m: Any,
+    rgb: torch.Tensor,
+    mu: torch.Tensor,
+    sd: torch.Tensor,
+    dino_hw: tuple[int, int] = (364, 644),
 ) -> torch.Tensor:
     b, v, c, h, w = rgb.shape
     x, dv = rgb.reshape(b * v, c, h, w), rgb.device
@@ -194,10 +198,29 @@ def _aug_dino(
     x = (((x - 0.5) * ct + 0.5 + br) * gn).clamp(1e-4, 1.0).pow(gm)
     bl = F.avg_pool2d(x, 3, 1, 1)
     x = torch.where(torch.rand((b * v, 1, 1, 1), device=dv) < 0.3, bl, x).clamp(0, 1)
-    x = F.interpolate(x, (364, 644), mode="bicubic", antialias=True).clamp(0.0, 1.0)
+    x = F.interpolate(x, dino_hw, mode="bicubic", antialias=True).clamp(0.0, 1.0)
+    gh, gw = dino_hw[0] // 14, dino_hw[1] // 14
     with torch.no_grad(), torch.autocast(dv.type, torch.bfloat16, dv.type == "cuda"):
         tok = m(pixel_values=(x - mu) / sd).last_hidden_state[:, 1:, :]
-    return F.normalize(tok.float().transpose(1, 2).reshape(b, v, -1, 26, 46), dim=2)
+    return F.normalize(tok.float().transpose(1, 2).reshape(b, v, -1, gh, gw), dim=2)
+
+
+def _extract_dino_clean(
+    m: Any,
+    rgb_np: np.ndarray,
+    mu: torch.Tensor,
+    sd: torch.Tensor,
+    dino_hw: tuple[int, int],
+) -> torch.Tensor:
+    dev = mu.device
+    x = torch.from_numpy(rgb_np).permute(0, 3, 1, 2).to(dev).float() / 255.0
+    x = F.interpolate(x, dino_hw, mode="bicubic", antialias=True).clamp(0.0, 1.0)
+    gh, gw = dino_hw[0] // 14, dino_hw[1] // 14
+    with torch.no_grad(), torch.autocast(dev.type, torch.bfloat16, dev.type == "cuda"):
+        tok = m(pixel_values=(x - mu) / sd).last_hidden_state[:, 1:, :]
+    return F.normalize(
+        tok.float().transpose(1, 2).reshape(1, rgb_np.shape[0], -1, gh, gw), dim=2
+    )
 
 
 def train(args: argparse.Namespace) -> None:
@@ -219,8 +242,12 @@ def train(args: argparse.Namespace) -> None:
         args.num_planes,
         args.volume_channels,
         args.head_channels,
-        shift_equivariant=bool(args.shift_equivariant or args.local_residual),
-        local_residual=bool(args.local_residual),
+        shift_equivariant=bool(
+            args.shift_equivariant or args.local_residual or args.depth_only_3d
+        ),
+        local_residual=bool(args.local_residual or args.depth_only_3d),
+        depth_only_3d=bool(args.depth_only_3d),
+        dino_hw=(int(args.dino_h), int(args.dino_w)),
     )
     raw = fdh.FrustumDepthHead(cfg).to(dev)
     head: torch.nn.Module = DDP(raw, device_ids=[lrk]) if ddp else raw
@@ -249,7 +276,7 @@ def train(args: argparse.Namespace) -> None:
             g["lr"] = args.lr * max(0.05, sc)
         rgb = r_u8.to(dev, non_blocking=True).permute(0, 1, 4, 2, 3).float().div_(255.0)
         d_ref, c2b_g, intr_g = dep_m[:, 0:1].to(dev), c2b.to(dev), intr.to(dev)
-        feats = _aug_dino(dino, rgb, mu, sd)
+        feats = _aug_dino(dino, rgb, mu, sd, cfg.dino_hw)
         dr = torch.empty((d_ref.shape[0], 2), device=dev)
         for i in range(d_ref.shape[0]):
             v = d_ref[i][d_ref[i] > 0.05]
@@ -260,12 +287,19 @@ def train(args: argparse.Namespace) -> None:
             j1 = float(torch.empty(1).uniform_(lo_j, hi_j))
             d0 = max(0.05, d0 * j0)
             dr[i, 0], dr[i, 1] = d0, max(2.0 * d0, d1 * j1)
+        if (
+            args.view_dropout_prob > 0.0
+            and float(torch.rand(())) < args.view_dropout_prob
+        ):
+            srcs: tuple[int, ...] = (1,) if float(torch.rand(())) < 0.5 else (2,)
+        else:
+            srcs = (1, 2)
         vol, ld, _ = fdh.build_frustum_cost_volume(
             feats,
             intr_g,
             c2b_g,
             ref_idx=0,
-            src_indices=(1, 2),
+            src_indices=srcs,
             orig_hw=ds.orig_hw,
             depth_range=dr,
             num_planes=cfg.num_planes,
@@ -287,8 +321,9 @@ def train(args: argparse.Namespace) -> None:
                 gt_v,
                 gt_normal_cam=gt_n,
                 gt_normal_valid=gt_nv,
-                log_d=ld if cfg.local_residual else None,
+                log_d=ld if (cfg.local_residual or cfg.depth_only_3d) else None,
                 conf_err_thresh_m=cfg.conf_err_thresh_m,
+                weights=(1.0, float(args.grad_weight), 0.5, 0.5),
             )
         ls["loss"].backward()
         gn = float(torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0))
@@ -352,7 +387,7 @@ def eval_probe_pack(args: argparse.Namespace) -> dict[str, Any]:
         hw = (int(rgb.shape[1]), int(rgb.shape[2]))
         upp._sync(dev)
         t0 = time.perf_counter()
-        ft = upp.extract_dinov2_feats(dino, rgb, mu, sd).unsqueeze(0)
+        ft = _extract_dino_clean(dino, rgb, mu, sd, cfg.dino_hw)
         upp._sync(dev)
         t1 = time.perf_counter()
         it_ = torch.as_tensor(intr, device=dev, dtype=torch.float32)[None]
@@ -477,11 +512,13 @@ def main() -> int:
     ap.add_argument("--eval-probe-pack", action="store_true")
     ap.add_argument("--shift-equivariant", action="store_true")
     ap.add_argument("--local-residual", action="store_true")
+    ap.add_argument("--depth-only-3d", action="store_true")
     specs = (
         "cache-dir:P: dinov2-dir:P: out-dir:P: ckpt:P: pack-dir:P: out-json:P: "
         "frames-per-episode:i:8 max-episodes-per-dataset:i:0 val-ratio:f:0.05 "
         "cache-workers:i:16 steps:i:0 batch-size:i:8 num-workers:i:4 lr:f:3e-4 "
         "warmup-steps:i:100 num-planes:i:64 volume-channels:i:48 head-channels:i:64 "
+        "dino-h:i:364 dino-w:i:644 view-dropout-prob:f:0.0 grad-weight:f:0.5 "
         "log-every:i:100 save-every:i:1000 seed:i:42"
     )
     tm: dict[str, Any] = {"P": Path, "i": int, "f": float}

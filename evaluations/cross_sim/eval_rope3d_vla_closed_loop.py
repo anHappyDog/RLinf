@@ -167,8 +167,10 @@ class DepthAdapter:
 
         rgbs = np.stack([f.rgb for f in frames])
         ho, wo = int(rgbs.shape[1]), int(rgbs.shape[2])
+        dh, dw = self.model.config.dino_hw
+        gh, gw = dh // 14, dw // 14
         x = torch.from_numpy(rgbs).permute(0, 3, 1, 2).to(self.dev).float() / 255.0
-        x = F.interpolate(x, (364, 644), mode="bicubic", antialias=True).clamp(0, 1)
+        x = F.interpolate(x, (dh, dw), mode="bicubic", antialias=True).clamp(0, 1)
         with torch.amp.autocast(
             self.dev.type, dtype=torch.bfloat16, enabled=self.dev.type == "cuda"
         ):
@@ -176,7 +178,7 @@ class DepthAdapter:
                 :, 1:
             ]
         feats = F.normalize(
-            tok.float().transpose(1, 2).reshape(1, n, -1, 26, 46), dim=2
+            tok.float().transpose(1, 2).reshape(1, n, -1, gh, gw), dim=2
         )
         intrs = torch.tensor(
             [f.intrinsics for f in frames], device=self.dev, dtype=torch.float32
@@ -247,6 +249,11 @@ class RoPE3DClosedLoopAgent:
         self.model.load_state_dict(
             {e3m._strip_key(k): v for k, v in sd.items()}, strict=True
         )
+        if cfg.text_dim > 256 and args.vlm_model_path is None:
+            raise ValueError(
+                f"Checkpoint text_dim={cfg.text_dim} requires --vlm-model-path "
+                "to avoid silent random hash text embeddings"
+            )
         self.depth = DepthAdapter(
             args.depth_source, args.depth_ckpt, self.dev, args.dinov2_model_path
         )
@@ -665,7 +672,7 @@ def _run_mujoco_dp(agent: RoPE3DClosedLoopAgent, ep_idx: int) -> dict[str, Any]:
 def _run_ms3_or_libero(
     agent: RoPE3DClosedLoopAgent, case: dict[str, Any]
 ) -> dict[str, Any]:
-    need_d, env = agent.args.depth_source == "gt", None
+    need_d, env, e2e_ok = agent.args.depth_source == "gt", None, False
     try:
         if agent.args.env == "libero":
             libero_env._ensure_libero_importable()
@@ -701,10 +708,28 @@ def _run_ms3_or_libero(
                 sim.data.body_xpos[bid].astype(np.float64).copy(),
                 sim.data.body_xmat[bid].reshape(3, 3).astype(np.float64).copy(),
             )
-            tname, prompt = (
-                case["target_object"],
-                str(case.get("prompt") or f"Pick up {case['target_object']}."),
-            )
+            tname = case["target_object"]
+            e2e_mode = agent.args.libero_eval_mode == "e2e"
+            if e2e_mode:
+                prompt = str(b.get_task(int(case["task_id"])).language).strip()
+                if prompt and not prompt.endswith("."):
+                    prompt = f"{prompt}."
+                d_obj = next(
+                    (
+                        o
+                        for o in case["all_objects"]
+                        if o != tname and ("basket" in o or "plate" in o)
+                    ),
+                    None,
+                )
+                dgids = (
+                    libero_env._resolve_object_geom_ids(env, d_obj)
+                    if d_obj is not None
+                    else None
+                )
+            else:
+                prompt = str(case.get("prompt") or f"Pick up {case['target_object']}.")
+                dgids = None
             lg, rg = libero_env._resolve_gripper_finger_geom_ids(env)
             pads = libero_robotiq_gripper.resolve_libero_pad_geom_ids(env)
             tgids, rob_g = (
@@ -726,6 +751,7 @@ def _run_ms3_or_libero(
                 },
                 control_freq_hz=20.0,
             )
+            e2e_ok = False
 
             def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
                 return (
@@ -736,6 +762,7 @@ def _run_ms3_or_libero(
                         rob_g,
                         rotate_wrist_180=rot180,
                         need_depth=need_d,
+                        dest_gids=dgids,
                     ),
                     e3m._capture_libero_multimodal(
                         env,
@@ -744,6 +771,7 @@ def _run_ms3_or_libero(
                         rob_g,
                         rotate_wrist_180=rot180,
                         need_depth=need_d,
+                        dest_gids=dgids,
                     ),
                 )
 
@@ -762,7 +790,7 @@ def _run_ms3_or_libero(
                 )
 
             def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
-                nonlocal obs
+                nonlocal obs, e2e_ok
                 cp, cr, qc = (
                     obs["robot0_eef_pos"].astype(np.float64),
                     Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix(),
@@ -796,7 +824,7 @@ def _run_ms3_or_libero(
                         continuous_gripper=cont_g,
                     )
                     obs, _, _, _ = env.step(act)
-                    if tracker.update(
+                    picked = tracker.update(
                         tcp_pos=obs["robot0_eef_pos"].astype(np.float64),
                         target_pos=libero_env._get_libero_body_pos(env, tname),
                         distractor_positions={
@@ -805,7 +833,12 @@ def _run_ms3_or_libero(
                         target_in_contact=libero_env._check_libero_gripper_contact(
                             env, lg, rg, tgids
                         ),
-                    ):
+                    )
+                    if e2e_mode:
+                        if bool(env.check_success()):
+                            e2e_ok = True
+                            return k + 1, True
+                    elif picked:
                         return k + 1, True
                 return n20, False
 
@@ -949,17 +982,28 @@ def _run_ms3_or_libero(
                 int(case["seed"]),
             )
         m = dataclasses.asdict(tracker.finalize())
+        is_e2e_lib = agent.args.env == "libero" and agent.args.libero_eval_mode == "e2e"
+        ok_ep = bool(e2e_ok) if is_e2e_lib else bool(m["strict_success"])
+        raw_bk = (
+            "success"
+            if ok_ep
+            else (
+                "place_fail"
+                if (is_e2e_lib and bool(m["strict_success"]))
+                else str(m["failure_bucket"])
+            )
+        )
         return {
             "case_id": str(case["case_id"]),
             "prompt": prompt,
-            "success": bool(m["strict_success"]),
+            "success": ok_ep,
             "failure_bucket": _map_bucket(
-                str(m["failure_bucket"]),
-                bool(m["strict_success"]),
+                raw_bk,
+                ok_ep,
                 bool(m.get("wrong_object_lift")),
                 bool(m.get("ever_target_contact")),
             ),
-            "raw_bucket": str(m["failure_bucket"]),
+            "raw_bucket": raw_bk,
             "latency": {k: _lat_stats(v) for k, v in lats.items()},
         }
     finally:
@@ -979,6 +1023,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--camera-view", choices=("native", "d18_aligned"), default="d18_aligned"
     )
+    ap.add_argument("--libero-eval-mode", choices=("pick", "e2e"), default="pick")
     ap.add_argument("--robot-uid", default=None)
     ap.add_argument("--target-dz-cm", type=float, default=0.0)
     ap.add_argument("--panel-path", type=Path, default=None)
