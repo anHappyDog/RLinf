@@ -163,6 +163,7 @@ class DepthAdapter:
 
         from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
             build_frustum_cost_volume,
+            compute_ref_affinity_3x3,
         )
 
         rgbs = np.stack([f.rgb for f in frames])
@@ -202,7 +203,12 @@ class DepthAdapter:
                 depth_range=dr,
                 num_planes=self.model.config.num_planes,
             )
-            pred = self.model(vol, ld)
+            ref_aff = (
+                compute_ref_affinity_3x3(feats[:, vi])
+                if self.model.config.affinity_agg_passes > 0
+                else None
+            )
+            pred = self.model(vol, ld, ref_affinity=ref_aff)
             dm = F.interpolate(
                 pred["depth_m"], (ho, wo), mode="bilinear", align_corners=False
             )[0, 0]

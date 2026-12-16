@@ -768,3 +768,44 @@ def test_vlm_head_profile_joint_scale_and_calibration(tmp_path: Path) -> None:
             max_tokens=4,
             head_profile=VlmHeadProfile(heads=((9, 0),), model_type="mock_vl"),
         )
+
+
+def test_no_obs_axes_observer_yaw_invariance() -> None:
+    """Setting ``use_obs_axes=False`` makes predictions invariant to 180-deg observer flip."""
+    cfg = RoPE3DVlaConfig(
+        dim=64, depth=2, heads=4, text_dim=32, action_horizon=4, use_obs_axes=False
+    )
+    assert RoPE3DVlaConfig.from_dict(cfg.to_dict()) == cfg
+    torch.manual_seed(17)
+    model = RoPE3DActionDiT(cfg).eval()
+    _activate_zero_init(model)
+    assert model.ee_proj[0].in_features == 16
+    b, n, m = 2, 12, 4
+    obs = {
+        "p_scene": torch.randn(b, n, 3) * 0.3,
+        "n_scene": torch.nn.functional.normalize(torch.randn(b, n, 3), dim=-1),
+        "log_rho": torch.zeros(b, n, 1),
+        "conf": torch.ones(b, n, 1),
+        "scene_valid": torch.ones(b, n, dtype=torch.bool),
+        "s_rel": torch.randn(b, n, m),
+        "t_txt": torch.randn(b, m, 32),
+        "text_valid_mask": torch.ones(b, m, dtype=torch.bool),
+        "p_ee": torch.zeros(b, 1, 3),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3).expand(b, 1, 3, 3).clone(),
+        "grip": torch.full((b, 1, 1), 0.5),
+        "prev_delta": torch.zeros(b, 1, 9),
+        "obs_axes": torch.tensor([[0.0, -1.0, 0.0, 1.0, 0.0, 0.0]])
+        .expand(b, 6)
+        .clone(),
+    }
+    obs_flip = {**obs, "obs_axes": -obs["obs_axes"]}
+    obs_missing = {k: v for k, v in obs.items() if k != "obs_axes"}
+    x_t = torch.randn(b, 4, 10)
+    t = torch.full((b,), 0.5)
+    with torch.no_grad():
+        v_a = model(obs, x_t, t)
+        v_b = model(obs_flip, x_t, t)
+        v_c = model(obs_missing, x_t, t)
+    assert float(v_a.abs().max()) > 1e-3
+    assert torch.equal(v_a, v_b)
+    assert torch.equal(v_a, v_c)

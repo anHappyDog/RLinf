@@ -32,6 +32,7 @@ class RoPE3DVlaConfig:
     num_t_samples: int = 4
     loss_balance: str = "subspace"
     use_rope3d: bool = True
+    use_obs_axes: bool = True
 
     def __post_init__(self) -> None:
         if self.dim % self.heads != 0 or self.depth <= 0 or self.text_dim <= 0:
@@ -336,7 +337,11 @@ class RoPE3DActionDiT(nn.Module):
         act_scale[:3] = 20.0
         self.register_buffer("action_scale", act_scale, persistent=False)
         self.firewall = VisualFirewallFusion(c.dim, c.text_dim)
-        self.ee_proj, self.text_proj = _ln_mlp(22, c.dim), _ln_mlp(c.text_dim, c.dim)
+        ee_dim = 22 if c.use_obs_axes else 16
+        self.ee_proj, self.text_proj = (
+            _ln_mlp(ee_dim, c.dim),
+            _ln_mlp(c.text_dim, c.dim),
+        )
         self.act_proj = nn.Linear(c.action_dim, c.dim)
         self.act_pos = nn.Parameter(torch.randn(1, c.max_action_horizon, c.dim) * 0.02)
         self.t_mlp = nn.Sequential(
@@ -357,8 +362,13 @@ class RoPE3DActionDiT(nn.Module):
             "text_valid_mask", torch.ones((b, m), device=dev, dtype=torch.bool)
         )
         sv = obs.get("scene_valid", torch.ones((b, n), device=dev, dtype=torch.bool))
+        obs_axes = obs.get("obs_axes")
+        if obs_axes is None:
+            if self.config.use_obs_axes:
+                raise KeyError("obs_axes is required when use_obs_axes=True")
+            obs_axes = torch.zeros((b, 6), device=dev, dtype=obs["p_scene"].dtype)
         ps, ns, pe, r6, oe = canonicalize_se2z(
-            obs["p_scene"], obs["n_scene"], obs["p_ee"], obs["r_ee"], obs["obs_axes"]
+            obs["p_scene"], obs["n_scene"], obs["p_ee"], obs["r_ee"], obs_axes
         )
         p_norm = ps.norm(dim=-1, keepdim=True)
         gm = torch.cat(
@@ -368,7 +378,12 @@ class RoPE3DActionDiT(nn.Module):
         ts = self.firewall(gm, obs["s_rel"], obs["t_txt"], tv) * sv[..., None].to(
             ps.dtype
         )
-        te = self.ee_proj(torch.cat((r6, obs["grip"], obs["prev_delta"], oe), -1))
+        ee_in = (
+            torch.cat((r6, obs["grip"], obs["prev_delta"], oe), -1)
+            if self.config.use_obs_axes
+            else torch.cat((r6, obs["grip"], obs["prev_delta"]), -1)
+        )
+        te = self.ee_proj(ee_in)
         tt = self.text_proj(obs["t_txt"]) * tv[..., None].to(ps.dtype)
         z_m = torch.zeros((b, m, 3), device=dev, dtype=ps.dtype)
         rc = torch.ones((b, n + ke + m), device=dev, dtype=torch.bool)

@@ -16,6 +16,7 @@ from rlinf.models.embodiment.geo_expert.frustum_depth_head import (
     build_frustum_cost_volume,
     compute_cam_fd_normals,
     compute_frustum_loss,
+    compute_ref_affinity_3x3,
 )
 
 
@@ -288,3 +289,83 @@ def test_depth_only_3d_spatial_isolation_and_dino_hw_validation() -> None:
         torch.log(out_s["depth_m"]) - torch.log(out_a["depth_m"]) - shift * step_ld
     ).abs()
     assert diff.max().item() < 1e-4
+
+
+def test_affinity_bilateral_aggregation_support_edges_and_validation() -> None:
+    """Bilateral 3x3 affinity preserves support mask, rejects bad args, and isolates edges."""
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="Invalid"):
+            FrustumDepthConfig(affinity_agg_passes=bad)  # type: ignore[arg-type]
+
+    cfg = FrustumDepthConfig(
+        num_planes=24,
+        volume_channels=8,
+        head_channels=8,
+        num_3d_blocks=2,
+        depth_only_3d=True,
+        affinity_agg_passes=2,
+    )
+    assert FrustumDepthConfig.from_dict(cfg.to_dict()) == cfg
+
+    torch.manual_seed(11)
+    head = FrustumDepthHead(cfg)
+    d_n, h, w = 24, 6, 8
+    ld = torch.linspace(math.log(0.1), math.log(1.6), d_n).view(1, d_n)
+    idx = torch.arange(d_n, dtype=torch.float32).view(1, d_n, 1, 1)
+    vol = torch.zeros(1, 4, d_n, h, w)
+    vol[:, 0] = 0.8 * torch.exp(-0.5 * ((idx - 10.0) / 1.5) ** 2)
+    vol[:, 1] = 1.0
+    vol[:, 2] = ld.view(1, d_n, 1, 1)
+    vol[:, 3] = 0.5
+    # Left half unsupported (non-overlap) must stay non-overlap and never contaminate right,
+    # even when unsupported voxels hold non-zero garbage correlation values.
+    vol[:, 1, :, :, :4] = 0.0
+    vol[:, 0, :, :, :4] = 0.0
+    vol_dirty_unsup = vol.clone()
+    vol_dirty_unsup[:, 0, :, :, :4] = 9.0
+
+    with pytest.raises(ValueError, match="ref_affinity"):
+        head(vol, ld)
+    with pytest.raises(ValueError, match="Expected ref_affinity"):
+        head(vol, ld, ref_affinity=torch.zeros(1, 4, h, w))
+
+    # Feature map where pixel (3, 5) is orthogonal to surrounding tabletop features.
+    feat = torch.zeros(1, 4, h, w)
+    feat[:, 0] = 1.0
+    feat[:, 0, 3, 5] = 0.0
+    feat[:, 1, 3, 5] = 1.0
+    ref_aff = compute_ref_affinity_3x3(feat)
+    assert ref_aff.shape == (1, 9, h, w)
+    # Center pixel (3, 5) has similarity 1.0 with itself and 0.0 with all 8 neighbors.
+    assert float(ref_aff[0, 4, 3, 5]) == pytest.approx(1.0, abs=1e-5)
+    assert float(ref_aff[0, 0, 3, 5]) == pytest.approx(0.0, abs=1e-5)
+
+    # Corrupt surrounding pixels on right half to deep plane 20; isolated (3, 5) stays near 10.
+    vol_edge = vol.clone()
+    deep = 0.8 * torch.exp(-0.5 * ((idx - 20.0) / 1.5) ** 2)
+    vol_edge[:, 0, :, :, 4:] = deep.expand(1, d_n, h, 4)
+    vol_edge[:, 0, :, 3, 5] = vol[:, 0, :, 3, 5]
+
+    head.eval()
+    out_clean = head(vol, ld, ref_affinity=ref_aff)
+    out_dirty = head(vol_dirty_unsup, ld, ref_affinity=ref_aff)
+    assert (
+        out_dirty["depth_m"][:, :, :, 4:] - out_clean["depth_m"][:, :, :, 4:]
+    ).abs().max().item() < 1e-6
+    out_edge = head(vol_edge, ld, ref_affinity=ref_aff)
+    assert not out_edge["overlap_mask"][:, :, :, :4].any()
+    assert out_edge["overlap_mask"][:, :, :, 4:].all()
+    assert (
+        abs(float(out_edge["depth_m"][0, 0, 3, 5] - out_clean["depth_m"][0, 0, 3, 5]))
+        < 0.015
+    )
+
+    # Verify finite gradients through affinity_beta.
+    head.train()
+    out_t = head(vol_edge, ld, ref_affinity=ref_aff)
+    gt_d = torch.full_like(out_t["depth_m"], 0.45)
+    gt_v = torch.ones_like(out_t["depth_m"], dtype=torch.bool)
+    losses = compute_frustum_loss(out_t, gt_d, gt_v, log_d=ld)
+    losses["loss"].backward()
+    assert head.affinity_beta.grad is not None
+    assert torch.isfinite(head.affinity_beta.grad).all()

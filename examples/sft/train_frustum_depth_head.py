@@ -247,6 +247,7 @@ def train(args: argparse.Namespace) -> None:
         ),
         local_residual=bool(args.local_residual or args.depth_only_3d),
         depth_only_3d=bool(args.depth_only_3d),
+        affinity_agg_passes=int(args.affinity_agg_passes),
         dino_hw=(int(args.dino_h), int(args.dino_w)),
     )
     raw = fdh.FrustumDepthHead(cfg).to(dev)
@@ -313,10 +314,15 @@ def train(args: argparse.Namespace) -> None:
         gt_v = torch.isfinite(gt_d) & (gt_d >= lo) & (gt_d <= hi)
         gt_n = F.normalize(F.interpolate(gn_f, hwf, mode="nearest"), dim=1, eps=1e-6)
         gt_nv = F.interpolate(gnv_f.float(), hwf, mode="nearest") > 0.5
+        ref_aff = (
+            fdh.compute_ref_affinity_3x3(feats[:, 0])
+            if cfg.affinity_agg_passes > 0
+            else None
+        )
         opt.zero_grad(set_to_none=True)
         with torch.autocast(dev.type, torch.bfloat16, dev.type == "cuda"):
             ls = fdh.compute_frustum_loss(
-                head(vol, ld),
+                head(vol, ld, ref_affinity=ref_aff),
                 gt_d,
                 gt_v,
                 gt_normal_cam=gt_n,
@@ -404,7 +410,12 @@ def eval_probe_pack(args: argparse.Namespace) -> dict[str, Any]:
                 depth_range=dr,
                 num_planes=cfg.num_planes,
             )
-            preds[vn] = head(vol, ld)
+            ref_aff = (
+                fdh.compute_ref_affinity_3x3(ft[:, ri])
+                if cfg.affinity_agg_passes > 0
+                else None
+            )
+            preds[vn] = head(vol, ld, ref_affinity=ref_aff)
         upp._sync(dev)
         t2 = time.perf_counter()
         if i_s >= 3:
@@ -518,7 +529,7 @@ def main() -> int:
         "frames-per-episode:i:8 max-episodes-per-dataset:i:0 val-ratio:f:0.05 "
         "cache-workers:i:16 steps:i:0 batch-size:i:8 num-workers:i:4 lr:f:3e-4 "
         "warmup-steps:i:100 num-planes:i:64 volume-channels:i:48 head-channels:i:64 "
-        "dino-h:i:364 dino-w:i:644 view-dropout-prob:f:0.0 grad-weight:f:0.5 "
+        "dino-h:i:364 dino-w:i:644 affinity-agg-passes:i:0 view-dropout-prob:f:0.0 grad-weight:f:0.5 "
         "log-every:i:100 save-every:i:1000 seed:i:42"
     )
     tm: dict[str, Any] = {"P": Path, "i": int, "f": float}

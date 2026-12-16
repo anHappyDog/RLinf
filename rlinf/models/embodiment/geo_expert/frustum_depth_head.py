@@ -29,6 +29,7 @@ class FrustumDepthConfig:
     local_residual: bool = False
     local_window_radius: int = 4
     depth_only_3d: bool = False
+    affinity_agg_passes: int = 0
     dino_hw: tuple[int, int] = (364, 644)
 
     def __post_init__(self) -> None:
@@ -36,6 +37,9 @@ class FrustumDepthConfig:
             min(self.num_planes, self.volume_channels, self.head_channels) < 2
             or self.num_3d_blocks < 1
             or self.local_window_radius < 0
+            or isinstance(self.affinity_agg_passes, bool)
+            or not isinstance(self.affinity_agg_passes, int)
+            or self.affinity_agg_passes < 0
         ):
             raise ValueError("Invalid FrustumDepthConfig dimensions")
         if (
@@ -235,6 +239,56 @@ class _ResBlock(nn.Module):
         return F.silu(x + self.n2(self.c2(F.silu(self.n1(self.c1(x))))))
 
 
+def compute_ref_affinity_3x3(ref_feat: torch.Tensor) -> torch.Tensor:
+    """Compute intra-view ``3x3`` scalar cosine similarity ``[B, 9, H, W]``."""
+    if ref_feat.ndim != 4:
+        raise ValueError(f"Expected ref_feat [B, C, H, W], got {tuple(ref_feat.shape)}")
+    b, c, h, w = ref_feat.shape
+    rf = F.normalize(ref_feat.float(), dim=1, eps=1e-6)
+    pad = F.pad(rf, (1, 1, 1, 1), mode="replicate")
+    nb = F.unfold(pad, kernel_size=3).view(b, c, 9, h, w)
+    return (nb * rf.unsqueeze(2)).sum(dim=1)
+
+
+def _aggregate_volume_by_affinity(
+    v_in: torch.Tensor,
+    ref_affinity: torch.Tensor,
+    beta: torch.Tensor,
+    passes: int,
+) -> torch.Tensor:
+    """Support-masked bilateral ``3x3`` aggregation of ``corr`` and ``sin_tri``."""
+    b, _, d, h, w = v_in.shape
+    if ref_affinity.shape != (b, 9, h, w):
+        raise ValueError(
+            f"Expected ref_affinity {(b, 9, h, w)}, got {tuple(ref_affinity.shape)}"
+        )
+    w0 = F.softmax(
+        beta.to(device=v_in.device, dtype=torch.float32)
+        * ref_affinity.to(device=v_in.device, dtype=torch.float32),
+        dim=1,
+    ).unsqueeze(1)
+    corr = v_in[:, 0].float()
+    vf = v_in[:, 1].float()
+    c2 = v_in[:, 2].float()
+    st = v_in[:, 3].float()
+    sup = (vf > 0.0).float()
+    sup_u = F.unfold(F.pad(sup, (1, 1, 1, 1), mode="replicate"), kernel_size=3).view(
+        b, d, 9, h, w
+    )
+    wt = w0 * sup_u
+    w_den = wt.sum(dim=2).clamp_min(1e-6)
+    for _ in range(passes):
+        c_u = F.unfold(F.pad(corr, (1, 1, 1, 1), mode="replicate"), kernel_size=3).view(
+            b, d, 9, h, w
+        )
+        s_u = F.unfold(F.pad(st, (1, 1, 1, 1), mode="replicate"), kernel_size=3).view(
+            b, d, 9, h, w
+        )
+        corr = torch.where(sup > 0.0, (wt * c_u).sum(dim=2) / w_den, corr)
+        st = torch.where(sup > 0.0, (wt * s_u).sum(dim=2) / w_den, st)
+    return torch.stack((corr, vf, c2, st), dim=1).to(v_in.dtype)
+
+
 class FrustumDepthHead(nn.Module):
     """Lightweight 2.5D refinement head consuming ONLY the 4-channel frustum volume."""
 
@@ -275,6 +329,8 @@ class FrustumDepthHead(nn.Module):
             self.corr_scale = nn.Parameter(torch.tensor(12.0))
             nn.init.zeros_(self.prob_head.weight)
             nn.init.zeros_(self.prob_head.bias)
+        if self.config.affinity_agg_passes > 0:
+            self.affinity_beta = nn.Parameter(torch.tensor(8.0))
         self.head2d = nn.Sequential(
             nn.Conv2d(c3 + 4, c2, 3, padding=1, bias=False),
             _gn(c2),
@@ -285,7 +341,10 @@ class FrustumDepthHead(nn.Module):
         self.normal_out, self.conf_out = nn.Conv2d(c2, 3, 1), nn.Conv2d(c2, 1, 1)
 
     def forward(
-        self, volume: torch.Tensor, log_d: torch.Tensor
+        self,
+        volume: torch.Tensor,
+        log_d: torch.Tensor,
+        ref_affinity: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Predict metric ``depth_m``, camera ``normal_cam``, and ``confidence``."""
         if volume.ndim != 5 or volume.shape[1] != 4:
@@ -302,6 +361,17 @@ class FrustumDepthHead(nn.Module):
                 ),
                 dim=1,
             )
+        if self.config.affinity_agg_passes > 0:
+            if ref_affinity is None:
+                raise ValueError(
+                    "ref_affinity is required when affinity_agg_passes > 0"
+                )
+            v_in = _aggregate_volume_by_affinity(
+                v_in,
+                ref_affinity,
+                F.softplus(self.affinity_beta),
+                self.config.affinity_agg_passes,
+            )
         if self.config.depth_only_3d:
             b_, _, d_, h_, w_ = v_in.shape
             v_ray = v_in.permute(0, 3, 4, 1, 2).reshape(b_ * h_ * w_, 4, d_, 1, 1)
@@ -315,7 +385,7 @@ class FrustumDepthHead(nn.Module):
             f3 = self.trunk3d(v_in)
         logits = self.prob_head(f3).squeeze(1)
         if use_local:
-            logits = self.corr_scale * volume[:, 0] + logits
+            logits = self.corr_scale * v_in[:, 0] + logits
         vp = volume[:, 1] > 0.0
         ov = vp.any(dim=1, keepdim=True)
         mlog = torch.where(ov & (~vp), torch.full_like(logits, -1e4), logits)
@@ -333,7 +403,7 @@ class FrustumDepthHead(nn.Module):
 
         f2 = (f3 * probs.to(f3.dtype).unsqueeze(1)).sum(dim=2)
         dt = f2.dtype
-        mc = volume[:, 0].amax(1, keepdim=True).to(dt)
+        mc = v_in[:, 0].amax(1, keepdim=True).to(dt)
         mv = volume[:, 1].amax(1, keepdim=True).to(dt)
         ent = -(probs * probs.clamp_min(1e-7).log()).sum(1, keepdim=True)
         ent = (ent / math.log(max(probs.shape[1], 2))).to(dt)
