@@ -3316,6 +3316,7 @@ def _capture_maniskill_multimodal(
     *,
     rotate_wrist_180: bool,
     need_depth: bool,
+    dest_seg_id: int | None = None,
 ) -> MultiModalFrame:
     key_map = {"base_camera": "base_0_rgb", "hand_camera": "left_wrist_0_rgb"}
     sensor = env.unwrapped._sensors[camera_name]
@@ -3333,13 +3334,21 @@ def _capture_maniskill_multimodal(
         obs, rp_w, rr_w, w, h, rotate_wrist_180=rotate_wrist_180
     )
     target_mask = seg == int(target_seg_id)
+    dest_mask = (
+        (seg == int(dest_seg_id))
+        if dest_seg_id is not None
+        else np.zeros_like(target_mask)
+    )
     if depth_m is not None:
-        target_mask = target_mask & (depth_m > 0.02)
+        valid_d = depth_m > 0.02
+        target_mask = target_mask & valid_d
+        dest_mask = dest_mask & valid_d
     robot_mask = np.isin(seg, list(robot_seg_ids))
 
     if camera_name == "hand_camera" and rotate_wrist_180:
         rgb = np.ascontiguousarray(rgb[::-1, ::-1])
         target_mask = np.ascontiguousarray(target_mask[::-1, ::-1])
+        dest_mask = np.ascontiguousarray(dest_mask[::-1, ::-1])
         robot_mask = np.ascontiguousarray(robot_mask[::-1, ::-1])
         if depth_m is not None:
             depth_m = np.ascontiguousarray(depth_m[::-1, ::-1])
@@ -3349,7 +3358,7 @@ def _capture_maniskill_multimodal(
         rgb=rgb,
         depth_m=depth_m,
         target_mask=target_mask,
-        dest_mask=np.zeros_like(target_mask),
+        dest_mask=dest_mask,
         robot_mask=robot_mask,
         intrinsics=tuple(float(x) for x in entry["intrinsics"]),
         cam2base_cv=np.asarray(entry["cam2base_cv"], dtype=np.float64),

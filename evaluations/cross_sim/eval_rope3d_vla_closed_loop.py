@@ -399,12 +399,20 @@ class RoPE3DClosedLoopAgent:
         obs_ax = compute_observer_axes_base(
             torch.as_tensor(ext_f.cam2base_cv, dtype=torch.float32, device=self.dev)
         )
+        conf_t = toks["conf"][None].to(self.dev)
+        sv_t = toks["scene_valid"][None].to(self.dev)
+        if getattr(self.args, "drop_ext", False):
+            # Default wrist grid is 32x32=1024 tokens; mask external view tokens cleanly.
+            sv_t = sv_t.clone()
+            conf_t = conf_t.clone()
+            sv_t[:, 1024:] = False
+            conf_t[:, 1024:] = 0.0
         obs = {
             "p_scene": toks["p_scene"][None].to(self.dev),
             "n_scene": toks["n_scene"][None].to(self.dev),
             "log_rho": toks["log_rho"][None].to(self.dev),
-            "conf": toks["conf"][None].to(self.dev),
-            "scene_valid": toks["scene_valid"][None].to(self.dev),
+            "conf": conf_t,
+            "scene_valid": sv_t,
             "s_rel": s_rel[None],
             "t_txt": txt["t_txt"][None],
             "text_valid_mask": txt["valid"][None],
@@ -862,43 +870,83 @@ def _run_ms3_or_libero(
         else:
             ruid = agent.args.robot_uid or "fr3_robotiq_2f85_wristcam"
             max_gw = 0.080 if ("panda" in ruid and "robotiq" not in ruid) else 0.086
-            env = maniskill_env._make_single_episode_env(
-                case, camera_view=agent.args.camera_view, robot_uid=ruid
-            )
-            if agent.args.target_dz_cm != 0.0:
-                stress_test.apply_maniskill_elevation(
-                    env,
-                    seed=int(case["seed"]),
-                    target_dz_cm=float(agent.args.target_dz_cm),
+            is_stack = agent.args.task_suite == "stack_cube"
+            if is_stack:
+                import gymnasium as gym
+                import mani_skill.envs  # noqa: F401
+                from mani_skill.utils.structs.types import SimConfig
+
+                maniskill_env._ensure_robot_registered(ruid)
+                env = gym.make(
+                    "StackCube-v1",
+                    obs_mode="rgb+depth+segmentation",
+                    control_mode="pd_ee_pose",
+                    robot_uids=ruid,
+                    reward_mode="none",
+                    render_mode="rgb_array",
+                    max_episode_steps=None,
+                    sensor_configs={
+                        "base_camera": {"width": 640, "height": 360},
+                        "hand_camera": {"width": 640, "height": 360},
+                    },
+                    sim_config=SimConfig(control_freq=15, sim_freq=120),
                 )
-            else:
                 env.reset(seed=int(case["seed"]))
-            obs = maniskill_env.settle_maniskill_env(env, settle_steps=10)
-            rot180 = maniskill_env._wrist_rotate_180_for_env(env)
-            ta = env.unwrapped.obj_actors[int(case["target_idx"])]
-            tseg, rsegs = (
-                int(ta.per_scene_id[0].item()),
-                {
+                q_init = torch.tensor(
+                    maniskill_env._reset_qpos_for_robot(ruid),
+                    dtype=torch.float32,
+                    device=env.unwrapped.device,
+                ).unsqueeze(0)
+                env.unwrapped.agent.reset(q_init)
+                obs = maniskill_env.settle_maniskill_env(env, settle_steps=10)
+                rot180 = maniskill_env._wrist_rotate_180_for_env(env)
+                ta = env.unwrapped.cubeA
+                tb = env.unwrapped.cubeB
+                tseg = int(ta.per_scene_id[0].item())
+                dseg: int | None = int(tb.per_scene_id[0].item())
+                rsegs = {
                     int(lk.per_scene_id[0].item())
                     for lk in env.unwrapped.agent.robot.links
-                },
-            )
-            _, _, _, _, rpw, rrw = maniskill_env._get_ms_state(env)
-            dists = {
-                f"obj_{j}": env.unwrapped.obj_actors[j]
-                for j in range(len(env.unwrapped.obj_actors))
-                if j != int(case["target_idx"])
-            }
+                }
+                _, _, _, _, rpw, rrw = maniskill_env._get_ms_state(env)
+                dists = {"cubeB": tb}
+                prompt = "Stack the red cube onto the green cube."
+            else:
+                env = maniskill_env._make_single_episode_env(
+                    case, camera_view=agent.args.camera_view, robot_uid=ruid
+                )
+                if agent.args.target_dz_cm != 0.0:
+                    stress_test.apply_maniskill_elevation(
+                        env,
+                        seed=int(case["seed"]),
+                        target_dz_cm=float(agent.args.target_dz_cm),
+                    )
+                else:
+                    env.reset(seed=int(case["seed"]))
+                obs = maniskill_env.settle_maniskill_env(env, settle_steps=10)
+                rot180 = maniskill_env._wrist_rotate_180_for_env(env)
+                ta = env.unwrapped.obj_actors[int(case["target_idx"])]
+                tseg, dseg = int(ta.per_scene_id[0].item()), None
+                rsegs = {
+                    int(lk.per_scene_id[0].item())
+                    for lk in env.unwrapped.agent.robot.links
+                }
+                _, _, _, _, rpw, rrw = maniskill_env._get_ms_state(env)
+                dists = {
+                    f"obj_{j}": env.unwrapped.obj_actors[j]
+                    for j in range(len(env.unwrapped.obj_actors))
+                    if j != int(case["target_idx"])
+                }
+                prompt = str(
+                    case.get("prompt")
+                    or f"Pick up the {case['objects'][int(case['target_idx'])]['name']}."
+                )
             tracker = contract.LiftHoldTracker(
                 initial_target_z=float(ta.pose.p[0, 2].item()),
                 initial_distractor_z={
                     k: float(a.pose.p[0, 2].item()) for k, a in dists.items()
                 },
                 control_freq_hz=15.0,
-            )
-            prompt = str(
-                case.get("prompt")
-                or f"Pick up the {case['objects'][int(case['target_idx'])]['name']}."
             )
 
             def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
@@ -913,6 +961,7 @@ def _run_ms3_or_libero(
                         rrw,
                         rotate_wrist_180=rot180,
                         need_depth=need_d,
+                        dest_seg_id=dseg,
                     ),
                     e3m._capture_maniskill_multimodal(
                         env,
@@ -924,6 +973,7 @@ def _run_ms3_or_libero(
                         rrw,
                         rotate_wrist_180=rot180,
                         need_depth=need_d,
+                        dest_seg_id=dseg,
                     ),
                 )
 
@@ -937,7 +987,7 @@ def _run_ms3_or_libero(
                 return float(maniskill_env._get_ms_state(env)[3])
 
             def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
-                nonlocal obs
+                nonlocal obs, e2e_ok
                 cp, cr, qc, _, rpn, rrn = maniskill_env._get_ms_state(env)
                 dec = contract.decode_d18_ee_local_for_panda(
                     raw,
@@ -958,7 +1008,7 @@ def _run_ms3_or_libero(
                         )
                     )
                     pnow = maniskill_env._get_ms_state(env)[0]
-                    if tracker.update(
+                    picked = tracker.update(
                         tcp_pos=pnow,
                         target_pos=ta.pose.p[0]
                         .detach()
@@ -972,14 +1022,20 @@ def _run_ms3_or_libero(
                         target_in_contact=maniskill_env._check_ms_finger_contact(
                             env, ta
                         ),
-                    ):
+                    )
+                    if is_stack:
+                        ev_m = env.unwrapped.evaluate()
+                        if bool(ev_m["success"].item()):
+                            e2e_ok = True
+                            return k + 1, True
+                    elif picked:
                         return k + 1, True
                 return he, False
 
             lats = _rollout_loop(
                 agent,
                 prompt,
-                agent.args.max_steps or 380,
+                agent.args.max_steps or (460 if is_stack else 380),
                 max_gw,
                 _cap,
                 _ee,
@@ -988,14 +1044,16 @@ def _run_ms3_or_libero(
                 int(case["seed"]),
             )
         m = dataclasses.asdict(tracker.finalize())
-        is_e2e_lib = agent.args.env == "libero" and agent.args.libero_eval_mode == "e2e"
-        ok_ep = bool(e2e_ok) if is_e2e_lib else bool(m["strict_success"])
+        is_e2e_ep = (
+            agent.args.env == "libero" and agent.args.libero_eval_mode == "e2e"
+        ) or (agent.args.env == "maniskill3" and agent.args.task_suite == "stack_cube")
+        ok_ep = bool(e2e_ok) if is_e2e_ep else bool(m["strict_success"])
         raw_bk = (
             "success"
             if ok_ep
             else (
                 "place_fail"
-                if (is_e2e_lib and bool(m["strict_success"]))
+                if (is_e2e_ep and bool(m["strict_success"]))
                 else str(m["failure_bucket"])
             )
         )
@@ -1046,6 +1104,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--vlm-refresh-every", type=int, default=4)
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
+    ap.add_argument("--drop-ext", action="store_true")
     ap.add_argument("--depth-ckpt", type=Path, default=None)
     ap.add_argument("--dinov2-model-path", type=Path, default=None)
     ap.add_argument("--exec-horizon", type=int, default=4)
@@ -1069,6 +1128,12 @@ def main(argv: list[str] | None = None) -> None:
     episodes: list[dict[str, Any]] = []
     if args.env == "mujoco_dp":
         episodes = [_run_mujoco_dp(agent, i) for i in range(args.limit)]
+    elif args.env == "maniskill3" and args.task_suite == "stack_cube":
+        cases = [
+            {"case_id": f"ms3_stack_cube_{i:03d}", "seed": int(args.seed) + i}
+            for i in range(args.limit)
+        ]
+        episodes = [_run_ms3_or_libero(agent, c) for c in cases]
     else:
         pp = args.panel_path or (
             g3d.DEFAULT_LIBERO_PANEL if args.env == "libero" else g3d.DEFAULT_MS3_PANEL
@@ -1094,6 +1159,7 @@ def main(argv: list[str] | None = None) -> None:
         "task_suite": args.task_suite,
         "grounding_mode": args.grounding_mode,
         "depth_source": args.depth_source,
+        "drop_ext": bool(args.drop_ext),
         "n_episodes": len(episodes),
         "success_count": n_ok,
         "success_rate_pct": round(100.0 * n_ok / max(len(episodes), 1), 2),
