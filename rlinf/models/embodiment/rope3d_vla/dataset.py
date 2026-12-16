@@ -389,32 +389,31 @@ def _ep_worker(args: tuple[Any, ...]) -> list[dict[str, Any]]:
                 grid_sizes=(wg, eg),
                 seg_maps=[ws[t], es[t]],
             )
-            out.append(
-                {
-                    "p_scene": tk["p_scene"].half(),
-                    "n_scene": tk["n_scene"].half(),
-                    "log_rho": tk["log_rho"].half(),
-                    "conf": tk["conf"].half(),
-                    "scene_valid": tk["scene_valid"],
-                    "seg_ids": tk["seg_ids"],
-                    "p_ee": torch.as_tensor(pc, dtype=torch.float32)[None],
-                    "r_ee": torch.as_tensor(rc, dtype=torch.float32)[None],
-                    "grip": torch.tensor(
-                        [[float(np.clip(st[t, -1] / mgw, 0, 1))]], dtype=torch.float32
-                    ),
-                    "prev_delta": torch.from_numpy(pd)[None],
-                    "obs_axes": compute_observer_axes_base(
-                        torch.as_tensor(ec[t], dtype=torch.float32)
-                    )[None],
-                    "actions": torch.from_numpy(a10),
-                    "action_mask": torch.from_numpy(am),
-                    "prompt": prompt,
-                    "task_group_id": gid,
-                    "episode_dir": str(ep),
-                    "step_idx": t,
-                    "ext_cam": ecam,
-                }
-            )
+            row = {
+                "p_scene": tk["p_scene"].half().numpy(),
+                "n_scene": tk["n_scene"].half().numpy(),
+                "log_rho": tk["log_rho"].half().numpy(),
+                "conf": tk["conf"].half().numpy(),
+                "scene_valid": tk["scene_valid"].numpy(),
+                "seg_ids": tk["seg_ids"].numpy(),
+                "p_ee": np.asarray(pc, dtype=np.float32)[None],
+                "r_ee": np.asarray(rc, dtype=np.float32)[None],
+                "grip": np.array(
+                    [[float(np.clip(st[t, -1] / mgw, 0, 1))]], dtype=np.float32
+                ),
+                "prev_delta": np.asarray(pd, dtype=np.float32)[None],
+                "obs_axes": compute_observer_axes_base(
+                    torch.as_tensor(ec[t], dtype=torch.float32)
+                ).numpy()[None],
+                "actions": np.asarray(a10, dtype=np.float32),
+                "action_mask": np.asarray(am, dtype=np.float32),
+                "prompt": prompt,
+                "task_group_id": gid,
+                "episode_dir": str(ep),
+                "step_idx": t,
+                "ext_cam": ecam,
+            }
+            out.append(row)
     return out
 
 
@@ -462,7 +461,8 @@ def build_shard_cache(
             return
         fn = f"shard_{len(smeta):04d}.pt"
         pk: dict[str, Any] = {
-            k: torch.stack([x[k] for x in buf]) for k in _SHARD_TENSOR_KEYS
+            k: torch.from_numpy(np.stack([x[k] for x in buf]))
+            for k in _SHARD_TENSOR_KEYS
         }
         pk["prompt_id"] = torch.tensor([x["prompt_id"] for x in buf], dtype=torch.int32)
         pk["task_group_id"] = torch.tensor(
