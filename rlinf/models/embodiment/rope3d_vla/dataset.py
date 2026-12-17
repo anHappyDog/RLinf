@@ -1479,7 +1479,11 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         wg = self.manifest.get("wrist_grid", [32, 32])
         self.n_wrist = int(wg[0]) * int(wg[1])
         task_groups = self.manifest.get("task_groups", [])
-        self._group_to_prim = [resolve_primitive_id(str(g)) for g in task_groups] or [0]
+        self._task_groups = [str(g) for g in task_groups]
+        self._group_to_prim = [resolve_primitive_id(g) for g in self._task_groups] or [
+            0
+        ]
+        self._prompts: list[str] = []
         self.tgt_pool: dict[str, torch.Tensor] = {}
         self.dst_pool: dict[str, torch.Tensor] = {}
         if self.grounding_mode == "anchor_point":
@@ -1487,6 +1491,14 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             pool_d = torch.load(pool_p, map_location="cpu", weights_only=False)
             self.tgt_pool = pool_d["tgt_pool"]
             self.dst_pool = pool_d["dst_pool"]
+            tc_path = self.root / text_cache_file
+            if tc_path.is_file():
+                tc_meta = torch.load(tc_path, map_location="cpu", weights_only=False)
+                self._prompts = [
+                    str(p.get("prompt", "")) if isinstance(p, dict) else str(p)
+                    for p in tc_meta.get("parsed", [])
+                ]
+                del tc_meta
             self.text_embeds = torch.zeros((1, 1, 1), dtype=torch.float32)
             self.text_valid = torch.ones((1, 1), dtype=torch.bool)
             self.parsed: list[dict[str, Any]] = []
@@ -1625,9 +1637,15 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
                 ep, p_raw, seg, sv_raw, SEG_DEST, self.dst_pool
             )
             gid = int(sh["task_group_id"][loc])
-            prim_id = (
-                self._group_to_prim[gid] if 0 <= gid < len(self._group_to_prim) else 0
-            )
+            pid = int(sh["prompt_id"][loc])
+            if 0 <= gid < len(self._task_groups) and 0 <= pid < len(self._prompts):
+                prim_id = resolve_primitive_id(
+                    self._task_groups[gid], prompt=self._prompts[pid]
+                )
+            elif 0 <= gid < len(self._group_to_prim):
+                prim_id = self._group_to_prim[gid]
+            else:
+                prim_id = 0
             return {
                 "p_scene": p_scene,
                 "n_scene": n_scene,

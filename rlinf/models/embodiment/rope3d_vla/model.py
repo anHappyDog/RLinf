@@ -23,23 +23,31 @@ PRIMITIVE_NAME_TO_ID: dict[str, int] = {
     "pick": 0,
     "place": 1,
     "stack": 2,
-    "articulate": 3,
+    "open": 3,
     "push": 4,
-    "rim": 5,
+    "close": 5,
 }
 _PRIM_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
-def resolve_primitive_id(name: str) -> int:
-    """Map a task-group or primitive label to a stable primitive index via token matching."""
+def resolve_primitive_id(name: str, prompt: str | None = None) -> int:
+    """Map a task-group/primitive label (and optional prompt) to a canonical primitive index.
+
+    Grasp-style tasks (including rim grasps) unify under ``pick`` so 3D geometry alone
+    determines grasp strategy, while articulation splits into ``open`` vs ``close`` by
+    intent since handle geometry alone cannot disambiguate direction.
+    """
     low = name.strip().lower()
     if low in PRIMITIVE_NAME_TO_ID:
         return PRIMITIVE_NAME_TO_ID[low]
     toks = set(_PRIM_TOKEN_RE.findall(low))
-    if "rim" in toks:
-        return PRIMITIVE_NAME_TO_ID["rim"]
-    if toks & {"drawer", "articulate", "cabinet"}:
-        return PRIMITIVE_NAME_TO_ID["articulate"]
+    if toks & {"drawer", "articulate", "cabinet", "door"}:
+        intent_toks = set(_PRIM_TOKEN_RE.findall(prompt.lower())) if prompt else toks
+        if (intent_toks & {"close", "closed", "shut"}) and not (
+            intent_toks & {"open", "pull"}
+        ):
+            return PRIMITIVE_NAME_TO_ID["close"]
+        return PRIMITIVE_NAME_TO_ID["open"]
     if "push" in toks:
         return PRIMITIVE_NAME_TO_ID["push"]
     if toks & {"stack", "stacking"}:

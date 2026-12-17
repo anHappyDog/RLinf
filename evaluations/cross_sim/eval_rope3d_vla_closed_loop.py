@@ -467,12 +467,13 @@ class RoPE3DClosedLoopAgent:
             v_ms,
         )
 
-    def _infer_primitive_id(self) -> int:
+    def _infer_primitive_id(self, prompt: str) -> int:
         if self.args.env == "libero":
             return resolve_primitive_id(
-                "pnp" if self.args.libero_eval_mode == "e2e" else "pick"
+                "place" if self.args.libero_eval_mode == "e2e" else "pick",
+                prompt=prompt,
             )
-        return resolve_primitive_id(str(self.args.task_suite))
+        return resolve_primitive_id(str(self.args.task_suite), prompt=prompt)
 
     @torch.inference_mode()
     def predict_chunk(
@@ -493,7 +494,7 @@ class RoPE3DClosedLoopAgent:
         if self.is_anchor_model:
             s_state = cached_s if isinstance(cached_s, dict) else None
             v_ms = 0.0
-            prim_id = self._infer_primitive_id()
+            prim_id = self._infer_primitive_id(prompt)
             need_dest = prim_id in (
                 PRIMITIVE_NAME_TO_ID["place"],
                 PRIMITIVE_NAME_TO_ID["stack"],

@@ -1519,17 +1519,26 @@ def test_anchor_point_dataset_t0_static_vs_per_step_and_vlm_query(
         "obs_axes": torch.zeros((2, 1, 6)),
         "actions": torch.zeros((2, 8, 10)),
         "action_mask": torch.ones((2, 8)),
-        "prompt_id": torch.zeros((2,), dtype=torch.long),
+        "prompt_id": torch.tensor([0, 1], dtype=torch.long),
         "task_group_id": torch.tensor([0, 0], dtype=torch.long),
         "episode_dir": ["/ep/a", "/ep/a"],
         "step_idx": [0, 10],
         "ext_cam": ["ext", "ext"],
     }
     torch.save(sh, tmp_path / "shard_0000.pt")
+    torch.save(
+        {
+            "parsed": [
+                {"prompt": "Open the drawer."},
+                {"prompt": "Push the drawer closed."},
+            ]
+        },
+        tmp_path / "text_cache.pt",
+    )
     mf = {
         "num_samples": 2,
         "num_shards": 1,
-        "task_groups": ["drawer"],  # canonical primitive id must resolve to 3 (drawer)
+        "task_groups": ["drawer"],
         "group_counts": {"drawer": 2},
         "action_horizon": 8,
         "wrist_grid": [4, 4],
@@ -1544,8 +1553,10 @@ def test_anchor_point_dataset_t0_static_vs_per_step_and_vlm_query(
         anchor_mode="t0_static",
         anchor_noise_std_m=0.0,
     )
+    item_t0 = ds_static[0]
     item_t10 = ds_static[1]
-    assert int(item_t10["primitive_id"]) == 3
+    assert int(item_t0["primitive_id"]) == 3  # open
+    assert int(item_t10["primitive_id"]) == 5  # close (not push!)
     assert bool(item_t10["anchor_valid"][0]) and not bool(item_t10["anchor_valid"][1])
     assert torch.allclose(
         item_t10["anchor_pos"][0], torch.tensor([0.50, 0.10, 0.05]), atol=1e-3
@@ -1568,7 +1579,16 @@ def test_anchor_point_dataset_t0_static_vs_per_step_and_vlm_query(
     )
 
     assert resolve_primitive_id("open_loop_pick") == 0
+    assert resolve_primitive_id("rim_bowl") == 0
+    assert resolve_primitive_id("rim_grasp_pick") == 0
     assert resolve_primitive_id("drawer_open_close") == 3
+    assert (
+        resolve_primitive_id("drawer_open_close", prompt="Pull open the drawer.") == 3
+    )
+    assert (
+        resolve_primitive_id("drawer_open_close", prompt="Push the drawer closed.") == 5
+    )
+    assert resolve_primitive_id("push_to_target", prompt="Push the cube.") == 4
     assert vpq.parse_point_0_1000('{"point_2d": [298, 744]}') == (298.0, 744.0)
     assert vpq.parse_point_0_1000('{"x": 420, "y": 310}') == (420.0, 310.0)
     dm = np.full((16, 16), 1.2, dtype=np.float32)
