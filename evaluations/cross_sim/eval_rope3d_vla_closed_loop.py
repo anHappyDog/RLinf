@@ -14,6 +14,7 @@ import os
 import sys
 import time
 import types
+import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -57,10 +58,12 @@ from evaluations.cross_sim import (  # noqa: E402
 )
 from evaluations.cross_sim import eval_three_module_closed_loop as e3m  # noqa: E402
 from evaluations.cross_sim import geometry_3d_probe as g3d  # noqa: E402
+from evaluations.cross_sim import vlm_point_query as vpq  # noqa: E402
 from rlinf.data.datasets.openpi_official.action_space import (  # noqa: E402
     rotation_to_6d,
 )
 from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
+    PRIMITIVE_NAME_TO_ID,
     SEG_DEST,
     SEG_TARGET,
     RoPE3DActionDiT,
@@ -72,6 +75,7 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     lift_multiview_depth_to_tokens,
     load_vlm_head_profile,
     reproject_s_rel_multiview,
+    resolve_primitive_id,
 )
 
 
@@ -282,12 +286,29 @@ class RoPE3DClosedLoopAgent:
         self.model.load_state_dict(
             {e3m._strip_key(k): v for k, v in sd.items()}, strict=True
         )
+        self.is_anchor_model = cfg.conditioning_mode == "anchor_point"
+        if self.is_anchor_model != (args.grounding_mode == "anchor_point"):
+            raise ValueError(
+                f"Checkpoint conditioning_mode={cfg.conditioning_mode!r} disagrees with "
+                f"--grounding-mode {args.grounding_mode!r}"
+            )
         txt_vlm = getattr(args, "text_embed_vlm_path", None) or args.vlm_model_path
-        if cfg.text_dim > 256 and txt_vlm is None:
+        if (not self.is_anchor_model) and cfg.text_dim > 256 and txt_vlm is None:
             raise ValueError(
                 f"Checkpoint text_dim={cfg.text_dim} requires --vlm-model-path "
                 "or --text-embed-vlm-path to avoid silent random hash text embeddings"
             )
+        self._vllm_opener: urllib.request.OpenerDirector | None = None
+        self._vllm_chat_url: str | None = None
+        if self.is_anchor_model and args.anchor_source == "vllm_point":
+            if not args.vlm_url:
+                raise ValueError(
+                    "--vlm-url is required for anchor_point with --anchor-source vllm_point"
+                )
+            self._vllm_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({})
+            )
+            self._vllm_chat_url = f"{str(args.vlm_url).rstrip('/')}/v1/chat/completions"
         self.depth = DepthAdapter(
             args.depth_source,
             args.depth_ckpt,
@@ -364,6 +385,95 @@ class RoPE3DClosedLoopAgent:
             }
         return self._text_cache[prompt]
 
+    def _resolve_episode_anchors(
+        self,
+        ext_f: e3m.MultiModalFrame,
+        wrist_f: e3m.MultiModalFrame,
+        depths: list[np.ndarray],
+        prompt: str,
+        need_dest: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Resolve static t=0 3D surface anchor points (source, optional dest) in base frame."""
+        v_ms = 0.0
+        pos = np.zeros((2, 3), dtype=np.float32)
+        val = np.zeros((2,), dtype=bool)
+        if self.args.anchor_source == "vllm_point":
+            assert self._vllm_opener is not None and self._vllm_chat_url is not None
+            h, w = int(ext_f.rgb.shape[0]), int(ext_f.rgb.shape[1])
+            pt_s, dt_s, _, _ = vpq.query_native_point_vllm(
+                self._vllm_opener,
+                self._vllm_chat_url,
+                str(self.args.vlm_model),
+                ext_f.rgb,
+                prompt,
+                role="target",
+            )
+            v_ms += dt_s
+            if pt_s is not None:
+                p3 = vpq.unproject_pixel_to_base(
+                    depths[1],
+                    ext_f.intrinsics,
+                    ext_f.cam2base_cv,
+                    pt_s[0] / 1000.0 * w,
+                    pt_s[1] / 1000.0 * h,
+                )
+                if p3 is not None:
+                    pos[0], val[0] = p3, True
+            if need_dest:
+                pt_d, dt_d, _, _ = vpq.query_native_point_vllm(
+                    self._vllm_opener,
+                    self._vllm_chat_url,
+                    str(self.args.vlm_model),
+                    ext_f.rgb,
+                    prompt,
+                    role="dest",
+                )
+                v_ms += dt_d
+                if pt_d is not None:
+                    p3d = vpq.unproject_pixel_to_base(
+                        depths[1],
+                        ext_f.intrinsics,
+                        ext_f.cam2base_cv,
+                        pt_d[0] / 1000.0 * w,
+                        pt_d[1] / 1000.0 * h,
+                    )
+                    if p3d is not None:
+                        pos[1], val[1] = p3d, True
+        else:
+            # oracle_t0: single visible interior surface pixel from t=0 GT mask (zero subsequent masks).
+            for slot, attr in ((0, "target_mask"), (1, "dest_mask")):
+                if slot == 1 and not need_dest:
+                    continue
+                for dm, fr in ((depths[1], ext_f), (depths[0], wrist_f)):
+                    m = np.asarray(getattr(fr, attr), dtype=bool)
+                    ys, xs = np.nonzero(m)
+                    if ys.size == 0:
+                        continue
+                    cu, cv = float(xs.mean()), float(ys.mean())
+                    bi = int(np.argmin((xs - cu) ** 2 + (ys - cv) ** 2))
+                    p3 = vpq.unproject_pixel_to_base(
+                        dm,
+                        fr.intrinsics,
+                        fr.cam2base_cv,
+                        float(xs[bi]) + 0.5,
+                        float(ys[bi]) + 0.5,
+                    )
+                    if p3 is not None:
+                        pos[slot], val[slot] = p3, True
+                        break
+        return (
+            torch.from_numpy(pos).to(self.dev),
+            torch.from_numpy(val).to(self.dev),
+            v_ms,
+        )
+
+    def _infer_primitive_id(self) -> int:
+        if self.args.env == "libero":
+            return resolve_primitive_id(
+                "pnp" if self.args.libero_eval_mode == "e2e" else "pick"
+            )
+        return resolve_primitive_id(str(self.args.task_suite))
+
     @torch.inference_mode()
     def predict_chunk(
         self,
@@ -379,8 +489,90 @@ class RoPE3DClosedLoopAgent:
         rng: np.random.Generator,
     ) -> tuple[np.ndarray, dict[str, Any] | None, dict[str, float]]:
         """Predict one 10D action chunk and return ``(chunk, cached_s, latencies)``."""
-        txt = self._get_text(prompt)
         depths, norms, confs, d_ms = self.depth.predict([wrist_f, ext_f])
+        if self.is_anchor_model:
+            s_state = cached_s if isinstance(cached_s, dict) else None
+            v_ms = 0.0
+            prim_id = self._infer_primitive_id()
+            need_dest = prim_id in (
+                PRIMITIVE_NAME_TO_ID["place"],
+                PRIMITIVE_NAME_TO_ID["stack"],
+                PRIMITIVE_NAME_TO_ID["push"],
+            )
+            if s_state is None or "anchor_pos" not in s_state:
+                anc_pos, anc_val, v_ms = self._resolve_episode_anchors(
+                    ext_f, wrist_f, depths, prompt, need_dest
+                )
+                s_state = {"anchor_pos": anc_pos, "anchor_valid": anc_val}
+            tp0 = time.perf_counter()
+            toks = lift_multiview_depth_to_tokens(
+                depths,
+                [wrist_f.cam2base_cv, ext_f.cam2base_cv],
+                [wrist_f.intrinsics, ext_f.intrinsics],
+                grid_sizes=((32, 32), (16, 16)),
+                normals_base=norms,
+                confidences=confs,
+                device=self.dev,
+            )
+            obs_ax = compute_observer_axes_base(
+                torch.as_tensor(ext_f.cam2base_cv, dtype=torch.float32, device=self.dev)
+            )
+            conf_t = toks["conf"][None].to(self.dev)
+            sv_t = toks["scene_valid"][None].to(self.dev)
+            if getattr(self.args, "drop_ext", False):
+                sv_t = sv_t.clone()
+                conf_t = conf_t.clone()
+                sv_t[:, 1024:] = False
+                conf_t[:, 1024:] = 0.0
+            obs = {
+                "p_scene": toks["p_scene"][None].to(self.dev),
+                "n_scene": toks["n_scene"][None].to(self.dev),
+                "log_rho": toks["log_rho"][None].to(self.dev),
+                "conf": conf_t,
+                "scene_valid": sv_t,
+                "anchor_pos": s_state["anchor_pos"][None],
+                "anchor_valid": s_state["anchor_valid"][None],
+                "primitive_id": torch.tensor(
+                    [prim_id], dtype=torch.long, device=self.dev
+                ),
+                "p_ee": torch.as_tensor(
+                    ee_p, dtype=torch.float32, device=self.dev
+                ).view(1, 1, 3),
+                "r_ee": torch.as_tensor(
+                    ee_r, dtype=torch.float32, device=self.dev
+                ).view(1, 1, 3, 3),
+                "grip": torch.tensor(
+                    [[[float(grip_norm)]]], dtype=torch.float32, device=self.dev
+                ),
+                "prev_delta": torch.as_tensor(
+                    prev_delta, dtype=torch.float32, device=self.dev
+                ).view(1, 1, 9),
+                "obs_axes": obs_ax.view(1, 1, 6),
+            }
+            with torch.amp.autocast(
+                self.dev.type, dtype=torch.bfloat16, enabled=self.use_amp
+            ):
+                chunk = (
+                    self.model.sample_actions(obs, num_steps=self.args.ode_steps)[0]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+            if self.dev.type == "cuda":
+                torch.cuda.synchronize(self.dev)
+            p_ms = (time.perf_counter() - tp0) * 1e3
+            return (
+                chunk,
+                s_state,
+                {
+                    "depth_ms": d_ms,
+                    "vlm_ms": v_ms,
+                    "policy_ms": p_ms,
+                    "total_ms": d_ms + v_ms + p_ms,
+                },
+            )
+
+        txt = self._get_text(prompt)
         v_ms, use_vlm = 0.0, self.vlm_model is not None
         s_state: dict[str, Any] | None = (
             {"s_maps": cached_s} if isinstance(cached_s, list) else cached_s
@@ -1182,9 +1374,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument(
         "--grounding-mode",
-        choices=("oracle_role", "live_vlm_s", "shuffled_s"),
+        choices=("oracle_role", "live_vlm_s", "shuffled_s", "anchor_point"),
         default="oracle_role",
     )
+    ap.add_argument(
+        "--anchor-source",
+        choices=("oracle_t0", "vllm_point"),
+        default="oracle_t0",
+    )
+    ap.add_argument("--vlm-url", type=str, default=None)
+    ap.add_argument("--vlm-model", type=str, default="Qwen3.8-27B")
     ap.add_argument(
         "--shuffle-source", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
     )
@@ -1250,6 +1449,9 @@ def main(argv: list[str] | None = None) -> None:
         "env": args.env,
         "task_suite": args.task_suite,
         "grounding_mode": args.grounding_mode,
+        "anchor_source": (
+            args.anchor_source if args.grounding_mode == "anchor_point" else None
+        ),
         "depth_source": args.depth_source,
         "mask_non_overlap": bool(args.mask_non_overlap),
         "warp_cached_vlm_s": bool(args.warp_cached_vlm_s),

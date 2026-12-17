@@ -22,6 +22,7 @@ from .dataset import (
     VlmHeadProfile,
     build_frustum_depth_cache,
     build_shard_cache,
+    build_t0_anchor_pool,
     build_vlm_s_cache,
     build_vlm_text_cache,
     compute_ee_local_action_chunk,
@@ -34,6 +35,7 @@ from .dataset import (
     score_vlm_grounding_heads,
 )
 from .model import (
+    PRIMITIVE_NAME_TO_ID,
     DiTBlock,
     RoPE3D,
     RoPE3DActionDiT,
@@ -44,9 +46,11 @@ from .model import (
     compute_fd_normals_base,
     compute_observer_axes_base,
     lift_multiview_depth_to_tokens,
+    resolve_primitive_id,
 )
 
 __all__ = [
+    "PRIMITIVE_NAME_TO_ID",
     "DiTBlock",
     "RoPE3D",
     "RoPE3DActionDiT",
@@ -60,6 +64,7 @@ __all__ = [
     "VlmHeadProfile",
     "build_frustum_depth_cache",
     "build_shard_cache",
+    "build_t0_anchor_pool",
     "build_vlm_s_cache",
     "build_vlm_text_cache",
     "canonicalize_se2z",
@@ -73,5 +78,6 @@ __all__ = [
     "parse_entity_token_roles",
     "reproject_s_rel_from_keyframe",
     "reproject_s_rel_multiview",
+    "resolve_primitive_id",
     "score_vlm_grounding_heads",
 ]

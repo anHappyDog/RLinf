@@ -37,6 +37,9 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     build_vlm_text_cache,
     load_vlm_head_profile,
 )
+from rlinf.models.embodiment.rope3d_vla.dataset import (  # noqa: E402
+    build_t0_anchor_pool,
+)
 
 _OBS_KEYS = (
     "p_scene",
@@ -47,6 +50,21 @@ _OBS_KEYS = (
     "s_rel",
     "t_txt",
     "text_valid_mask",
+    "p_ee",
+    "r_ee",
+    "grip",
+    "prev_delta",
+    "obs_axes",
+)
+_ANCHOR_OBS_KEYS = (
+    "p_scene",
+    "n_scene",
+    "log_rho",
+    "conf",
+    "scene_valid",
+    "anchor_pos",
+    "anchor_valid",
+    "primitive_id",
     "p_ee",
     "r_ee",
     "grip",
@@ -196,10 +214,17 @@ def train(args: argparse.Namespace) -> None:
     """Run DDP BF16 training with step-50 and step-500 health logging."""
     rank, world, dev = _init_ddp()
     torch.manual_seed(args.seed + rank)
+    if args.grounding_mode == "anchor_point":
+        if rank == 0:
+            build_t0_anchor_pool(args.shard_dir)
+        if world > 1:
+            dist.barrier()
     ds = RoPE3DShardDataset(
         args.shard_dir,
         grounding_mode=args.grounding_mode,
         oracle_noise_std=args.oracle_noise_std,
+        anchor_mode=args.anchor_mode,
+        anchor_noise_std_m=args.anchor_noise_std_m,
         depth_noise_std_m=args.depth_noise_std_m,
         conf_drop_prob=args.conf_drop_prob,
         ext_drop_prob=args.ext_drop_prob,
@@ -215,6 +240,7 @@ def train(args: argparse.Namespace) -> None:
     echo_prefill = resolve_train_echo_prefill(
         args.grounding_mode, ds.s_rel_root, bool(args.echo_prefill)
     )
+    is_anchor = args.grounding_mode == "anchor_point"
     cfg = RoPE3DVlaConfig(
         dim=args.dim,
         depth=args.depth,
@@ -233,6 +259,7 @@ def train(args: argparse.Namespace) -> None:
         text_repr_mode=str(ds.text_repr_mode),
         text_layer_frac=float(ds.text_layer_frac),
         echo_prefill=echo_prefill,
+        conditioning_mode="anchor_point" if is_anchor else "visual_firewall",
     )
     model: torch.nn.Module = RoPE3DActionDiT(cfg).to(dev)
     if args.resume_ckpt:
@@ -282,7 +309,8 @@ def train(args: argparse.Namespace) -> None:
             lr = _lr_at(step, args.max_steps, args.warmup_steps, args.lr, args.min_lr)
             for pg in opt.param_groups:
                 pg["lr"] = lr
-            obs = {k: batch[k].to(dev, non_blocking=True) for k in _OBS_KEYS}
+            obs_keys = _ANCHOR_OBS_KEYS if is_anchor else _OBS_KEYS
+            obs = {k: batch[k].to(dev, non_blocking=True) for k in obs_keys}
             acts = batch["actions"].to(dev, non_blocking=True)
             amask = batch["action_mask"].to(dev, non_blocking=True)
             opt.zero_grad(set_to_none=True)
@@ -379,8 +407,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dinov2-model-path", type=Path, default=None)
     ap.add_argument("--mask-non-overlap", action="store_true")
     ap.add_argument(
-        "--grounding-mode", choices=("oracle_role", "live_vlm_s"), default="oracle_role"
+        "--grounding-mode",
+        choices=("oracle_role", "live_vlm_s", "anchor_point"),
+        default="oracle_role",
     )
+    ap.add_argument(
+        "--anchor-mode", choices=("t0_static", "per_step"), default="t0_static"
+    )
+    ap.add_argument("--anchor-noise-std-m", type=float, default=0.012)
     ap.add_argument("--sample-stride", type=int, default=2)
     ap.add_argument("--keyframe-stride", type=int, default=1)
     ap.add_argument("--warp-wrist-3d", action="store_true")

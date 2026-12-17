@@ -28,7 +28,11 @@ from rlinf.data.datasets.openpi_official.action_space import (
     rotation_to_6d,
 )
 
-from .model import compute_observer_axes_base, lift_multiview_depth_to_tokens
+from .model import (
+    compute_observer_axes_base,
+    lift_multiview_depth_to_tokens,
+    resolve_primitive_id,
+)
 
 SEG_TARGET, SEG_DEST = 1, 2
 DEFAULT_MAX_GRIPPER_WIDTH_M = 0.0868
@@ -1350,8 +1354,74 @@ class TaskBalancedSampler(Sampler[int]):
         return self.num_samples
 
 
+def build_t0_anchor_pool(
+    shard_dir: str | Path,
+    *,
+    max_pts_per_role: int = 32,
+    cache_file: str = "t0_anchor_pool.pt",
+) -> Path:
+    """Build or load per-episode earliest-visible 3D target/dest surface point pools."""
+    root = Path(shard_dir).expanduser().resolve()
+    out_p = root / cache_file
+    if out_p.is_file():
+        return out_p
+    mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    wg = mf.get("wrist_grid", [32, 32])
+    nw = int(wg[0]) * int(wg[1])
+    tgt_best: dict[str, tuple[int, torch.Tensor]] = {}
+    dst_best: dict[str, tuple[int, torch.Tensor]] = {}
+
+    def _subsample(pts: torch.Tensor) -> torch.Tensor:
+        n = int(pts.shape[0])
+        if n <= max_pts_per_role:
+            return pts.half().contiguous()
+        idx = torch.linspace(0, n - 1, max_pts_per_role).round().long()
+        return pts[idx].half().contiguous()
+
+    for sm in mf["shards"]:
+        sh = torch.load(root / sm["file"], map_location="cpu", weights_only=False)
+        p_all = sh["p_scene"]
+        s_all = sh["seg_ids"]
+        v_all = sh["scene_valid"]
+        eps = sh["episode_dir"]
+        steps = sh["step_idx"]
+        for i in range(len(eps)):
+            ep = str(eps[i])
+            st = int(steps[i])
+            seg = s_all[i]
+            sv = v_all[i]
+            # Prefer external-view target points to match inference VLM pointing on ext view.
+            cur_t = tgt_best.get(ep)
+            if cur_t is None or st < cur_t[0]:
+                mt_ext = (seg[nw:] == SEG_TARGET) & sv[nw:]
+                if bool(mt_ext.any()):
+                    tgt_best[ep] = (st, _subsample(p_all[i, nw:][mt_ext]))
+                else:
+                    mt_any = (seg == SEG_TARGET) & sv
+                    if bool(mt_any.any()):
+                        tgt_best[ep] = (st, _subsample(p_all[i][mt_any]))
+            cur_d = dst_best.get(ep)
+            if cur_d is None or st < cur_d[0]:
+                md_ext = (seg[nw:] == SEG_DEST) & sv[nw:]
+                if bool(md_ext.any()):
+                    dst_best[ep] = (st, _subsample(p_all[i, nw:][md_ext]))
+                else:
+                    md_any = (seg == SEG_DEST) & sv
+                    if bool(md_any.any()):
+                        dst_best[ep] = (st, _subsample(p_all[i][md_any]))
+
+    payload = {
+        "tgt_pool": {ep: pts for ep, (_, pts) in tgt_best.items()},
+        "dst_pool": {ep: pts for ep, (_, pts) in dst_best.items()},
+    }
+    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
+    torch.save(payload, tmp_p)
+    os.replace(tmp_p, out_p)
+    return out_p
+
+
 class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
-    """Chunked shard dataset supporting ``oracle_role`` and ``live_vlm_s`` grounding."""
+    """Chunked shard dataset supporting ``oracle_role``, ``live_vlm_s``, and ``anchor_point``."""
 
     def __init__(
         self,
@@ -1359,6 +1429,8 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         *,
         grounding_mode: str = "oracle_role",
         oracle_noise_std: float = 0.25,
+        anchor_mode: str = "t0_static",
+        anchor_noise_std_m: float = 0.012,
         depth_noise_std_m: float = 0.0,
         conf_drop_prob: float = 0.0,
         ext_drop_prob: float = 0.0,
@@ -1369,10 +1441,14 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         text_cache_file: str = "text_cache.pt",
         cache_shards: int = 8,
     ) -> None:
-        if grounding_mode not in ("oracle_role", "live_vlm_s"):
+        if grounding_mode not in ("oracle_role", "live_vlm_s", "anchor_point"):
             raise ValueError(f"Unsupported grounding_mode={grounding_mode!r}")
+        if anchor_mode not in ("t0_static", "per_step"):
+            raise ValueError(f"Unsupported anchor_mode={anchor_mode!r}")
         if (
-            not math.isfinite(depth_noise_std_m)
+            not math.isfinite(anchor_noise_std_m)
+            or anchor_noise_std_m < 0.0
+            or not math.isfinite(depth_noise_std_m)
             or depth_noise_std_m < 0.0
             or not (0.0 <= conf_drop_prob <= 1.0)
             or not (0.0 <= ext_drop_prob <= 1.0)
@@ -1390,6 +1466,8 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             float(oracle_noise_std),
             max(1, cache_shards),
         )
+        self.anchor_mode = str(anchor_mode)
+        self.anchor_noise_std_m = float(anchor_noise_std_m)
         self.depth_noise_std_m = float(depth_noise_std_m)
         self.conf_drop_prob = float(conf_drop_prob)
         self.ext_drop_prob = float(ext_drop_prob)
@@ -1400,17 +1478,33 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         )
         wg = self.manifest.get("wrist_grid", [32, 32])
         self.n_wrist = int(wg[0]) * int(wg[1])
-        tc = torch.load(
-            self.root / text_cache_file, map_location="cpu", weights_only=False
-        )
-        self.text_embeds, self.text_valid, self.parsed = (
-            tc["embeds"],
-            tc["valid_mask"],
-            tc["parsed"],
-        )
-        self.text_dim = int(tc.get("text_dim", self.text_embeds.shape[-1]))
-        self.text_repr_mode = str(tc.get("text_repr_mode", "embed"))
-        self.text_layer_frac = float(tc.get("text_layer_frac", 0.75))
+        task_groups = self.manifest.get("task_groups", [])
+        self._group_to_prim = [resolve_primitive_id(str(g)) for g in task_groups] or [0]
+        self.tgt_pool: dict[str, torch.Tensor] = {}
+        self.dst_pool: dict[str, torch.Tensor] = {}
+        if self.grounding_mode == "anchor_point":
+            pool_p = build_t0_anchor_pool(self.root)
+            pool_d = torch.load(pool_p, map_location="cpu", weights_only=False)
+            self.tgt_pool = pool_d["tgt_pool"]
+            self.dst_pool = pool_d["dst_pool"]
+            self.text_embeds = torch.zeros((1, 1, 1), dtype=torch.float32)
+            self.text_valid = torch.ones((1, 1), dtype=torch.bool)
+            self.parsed: list[dict[str, Any]] = []
+            self.text_dim = 1
+            self.text_repr_mode = "embed"
+            self.text_layer_frac = 0.75
+        else:
+            tc = torch.load(
+                self.root / text_cache_file, map_location="cpu", weights_only=False
+            )
+            self.text_embeds, self.text_valid, self.parsed = (
+                tc["embeds"],
+                tc["valid_mask"],
+                tc["parsed"],
+            )
+            self.text_dim = int(tc.get("text_dim", self.text_embeds.shape[-1]))
+            self.text_repr_mode = str(tc.get("text_repr_mode", "embed"))
+            self.text_layer_frac = float(tc.get("text_layer_frac", 0.75))
         self.index: list[tuple[int, int]] = []
         self.group_indices: dict[int, list[int]] = defaultdict(list)
         for sid, sm in enumerate(self.manifest["shards"]):
@@ -1458,28 +1552,39 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
     def __len__(self) -> int:
         return len(self.index)
 
+    def _sample_anchor_point(
+        self,
+        ep: str,
+        p_raw: torch.Tensor,
+        seg: torch.Tensor,
+        sv: torch.Tensor,
+        seg_val: int,
+        pool: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, bool]:
+        pts: torch.Tensor | None = None
+        if self.anchor_mode == "per_step":
+            m = (seg == seg_val) & sv
+            if bool(m.any()):
+                pts = p_raw[m].float()
+        if pts is None:
+            cached = pool.get(ep)
+            if cached is not None and cached.shape[0] > 0:
+                pts = cached.float()
+            else:
+                m = (seg == seg_val) & sv
+                if bool(m.any()):
+                    pts = p_raw[m].float()
+        if pts is None or pts.shape[0] == 0:
+            return torch.zeros(3, dtype=torch.float32), False
+        ri = int(torch.randint(0, int(pts.shape[0]), (1,)).item())
+        pt = pts[ri].clone()
+        if self.anchor_noise_std_m > 0.0:
+            pt = pt + torch.randn(3, dtype=torch.float32) * self.anchor_noise_std_m
+        return pt, True
+
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         sid, loc = self.index[idx]
         sh, s_sh, d_sh = self._get(sid)
-        pid = int(sh["prompt_id"][loc])
-        t_txt, t_val = self.text_embeds[pid].float(), self.text_valid[pid]
-        pi = self.parsed[pid]
-        if self.grounding_mode == "oracle_role":
-            seg = sh["seg_ids"][loc]
-            s_rel = torch.full(
-                (seg.shape[0], int(t_txt.shape[0])), -2.0, dtype=torch.float32
-            )
-            tr = torch.nonzero(seg == SEG_TARGET, as_tuple=False).squeeze(-1)
-            if tr.numel() > 0 and pi["target_indices"]:
-                s_rel[tr[:, None], torch.tensor(pi["target_indices"])[None, :]] = 4.0
-            dr = torch.nonzero(seg == SEG_DEST, as_tuple=False).squeeze(-1)
-            if dr.numel() > 0 and pi["dest_indices"]:
-                s_rel[dr[:, None], torch.tensor(pi["dest_indices"])[None, :]] = 4.0
-            if self.oracle_noise_std > 0.0:
-                s_rel = s_rel + torch.randn_like(s_rel) * self.oracle_noise_std
-        else:
-            assert s_sh is not None
-            s_rel = s_sh[loc].float()
         geom_src = d_sh if d_sh is not None else sh
         p_scene = geom_src["p_scene"][loc].float()
         n_scene = geom_src["n_scene"][loc].float()
@@ -1507,6 +1612,59 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             conf = conf.clone()
             scene_valid[self.n_wrist :] = False
             conf[self.n_wrist :] = 0.0
+
+        if self.grounding_mode == "anchor_point":
+            ep = str(sh["episode_dir"][loc])
+            p_raw = sh["p_scene"][loc]
+            seg = sh["seg_ids"][loc]
+            sv_raw = sh["scene_valid"][loc]
+            p_src, ok_src = self._sample_anchor_point(
+                ep, p_raw, seg, sv_raw, SEG_TARGET, self.tgt_pool
+            )
+            p_dst, ok_dst = self._sample_anchor_point(
+                ep, p_raw, seg, sv_raw, SEG_DEST, self.dst_pool
+            )
+            gid = int(sh["task_group_id"][loc])
+            prim_id = (
+                self._group_to_prim[gid] if 0 <= gid < len(self._group_to_prim) else 0
+            )
+            return {
+                "p_scene": p_scene,
+                "n_scene": n_scene,
+                "log_rho": log_rho,
+                "conf": conf,
+                "scene_valid": scene_valid,
+                "anchor_pos": torch.stack((p_src, p_dst), dim=0),
+                "anchor_valid": torch.tensor([ok_src, ok_dst], dtype=torch.bool),
+                "primitive_id": torch.tensor(prim_id, dtype=torch.long),
+                "p_ee": sh["p_ee"][loc].float(),
+                "r_ee": sh["r_ee"][loc].float(),
+                "grip": sh["grip"][loc].float(),
+                "prev_delta": sh["prev_delta"][loc].float(),
+                "obs_axes": sh["obs_axes"][loc].float(),
+                "actions": sh["actions"][loc].float(),
+                "action_mask": sh["action_mask"][loc].float(),
+            }
+
+        pid = int(sh["prompt_id"][loc])
+        t_txt, t_val = self.text_embeds[pid].float(), self.text_valid[pid]
+        pi = self.parsed[pid]
+        if self.grounding_mode == "oracle_role":
+            seg = sh["seg_ids"][loc]
+            s_rel = torch.full(
+                (seg.shape[0], int(t_txt.shape[0])), -2.0, dtype=torch.float32
+            )
+            tr = torch.nonzero(seg == SEG_TARGET, as_tuple=False).squeeze(-1)
+            if tr.numel() > 0 and pi["target_indices"]:
+                s_rel[tr[:, None], torch.tensor(pi["target_indices"])[None, :]] = 4.0
+            dr = torch.nonzero(seg == SEG_DEST, as_tuple=False).squeeze(-1)
+            if dr.numel() > 0 and pi["dest_indices"]:
+                s_rel[dr[:, None], torch.tensor(pi["dest_indices"])[None, :]] = 4.0
+            if self.oracle_noise_std > 0.0:
+                s_rel = s_rel + torch.randn_like(s_rel) * self.oracle_noise_std
+        else:
+            assert s_sh is not None
+            s_rel = s_sh[loc].float()
         if (
             self.entity_rand_prob > 0.0
             and float(torch.rand(())) < self.entity_rand_prob

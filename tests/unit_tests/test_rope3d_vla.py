@@ -1406,3 +1406,210 @@ def test_token_salience_modes_and_echo_subspan(tmp_path: Path) -> None:
     )
     assert tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, False)
     assert tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, True)
+
+
+def _make_anchor_obs(
+    b: int = 2, n: int = 64, seed: int = 19
+) -> dict[str, torch.Tensor]:
+    base = _make_obs(b=b, n=n, m=4, ke=1, text_dim=8, seed=seed)
+    g = torch.Generator().manual_seed(seed + 101)
+    return {
+        "p_scene": base["p_scene"],
+        "n_scene": base["n_scene"],
+        "log_rho": base["log_rho"],
+        "conf": base["conf"],
+        "scene_valid": base["scene_valid"],
+        "anchor_pos": torch.randn((b, 2, 3), generator=g) * 0.25,
+        "anchor_valid": torch.tensor([[True, False], [True, True]], dtype=torch.bool),
+        "primitive_id": torch.tensor([0, 1], dtype=torch.long),
+        "p_ee": base["p_ee"],
+        "r_ee": base["r_ee"],
+        "grip": base["grip"],
+        "prev_delta": base["prev_delta"],
+        "obs_axes": base["obs_axes"],
+    }
+
+
+def test_anchor_point_se2z_exact_invariance_and_zero_leak() -> None:
+    """Anchor-point RoPE3DActionDiT must be SE(2)+Z invariant and leak zero from invalid slots."""
+    cfg = RoPE3DVlaConfig(
+        dim=128,
+        depth=3,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        use_obs_axes=False,
+        conditioning_mode="anchor_point",
+    )
+    model = RoPE3DActionDiT(cfg).eval()
+    _activate_zero_init(model)
+    obs = _make_anchor_obs(b=2, n=64, seed=23)
+    x_t = torch.randn(2, 8, 10)
+    t = torch.full((2,), 0.35)
+    dp = torch.tensor([1.5, -0.8, 0.15], dtype=torch.float32)
+
+    with torch.inference_mode():
+        v0 = model(obs, x_t, t)
+        assert float(v0.abs().max()) > 0.05
+        for deg in (0.0, 90.0, 180.0):
+            rz = _rz(deg)
+            obs2 = {
+                **obs,
+                "p_scene": obs["p_scene"] @ rz.T + dp,
+                "n_scene": obs["n_scene"] @ rz.T,
+                "anchor_pos": obs["anchor_pos"] @ rz.T + dp,
+                "p_ee": obs["p_ee"] @ rz.T + dp,
+                "r_ee": torch.einsum("ij,bkjl->bkil", rz, obs["r_ee"]),
+            }
+            dv = float((v0 - model(obs2, x_t, t)).abs().max())
+            assert dv < 1e-5, f"Anchor SE(2)+Z invariance failed at yaw={deg}: {dv}"
+
+        # Perturbing invalid dest slot (batch 0, slot 1) including NaN must have zero effect.
+        obs_inv = {**obs, "anchor_pos": obs["anchor_pos"].clone()}
+        obs_inv["anchor_pos"][0, 1] = float("nan")
+        dv_inv = float((v0[0] - model(obs_inv, x_t, t)[0]).abs().max())
+        assert dv_inv < 1e-6, f"Invalid anchor slot leaked: {dv_inv}"
+
+        # Moving valid source slot (batch 0, slot 0) must change output.
+        obs_mv = {**obs, "anchor_pos": obs["anchor_pos"].clone()}
+        obs_mv["anchor_pos"][0, 0] += 0.12
+        dv_mv = float((v0[0] - model(obs_mv, x_t, t)[0]).abs().max())
+        assert dv_mv > 1e-3, f"Valid anchor slot had no effect: {dv_mv}"
+
+    # Verify training loss + backward + sampling work cleanly.
+    model.train()
+    acts = torch.randn(2, 8, 10) * 0.05
+    loss, metrics = model(obs, actions=acts)
+    assert torch.isfinite(loss) and "pos3" in metrics
+    loss.backward()
+    assert (
+        model.anchor_role_emb is not None
+        and model.anchor_role_emb.weight.grad is not None
+    )
+    model.eval()
+    sampled = model.sample_actions(obs, num_steps=4)
+    assert sampled.shape == (2, 8, 10) and torch.isfinite(sampled).all()
+
+
+def test_anchor_point_dataset_t0_static_vs_per_step_and_vlm_query(
+    tmp_path: Path,
+) -> None:
+    """Dataset must sample static t=0 anchors vs per-step anchors and unproject accurately."""
+    import evaluations.cross_sim.eval_rope3d_vla_closed_loop as ev
+    import evaluations.cross_sim.vlm_point_query as vpq
+    import examples.sft.train_rope3d_vla as tr
+
+    n_tok = 20  # 16 wrist + 4 ext
+    p_scene = torch.zeros((2, n_tok, 3), dtype=torch.float32)
+    p_scene[0, 17] = torch.tensor([0.50, 0.10, 0.05])  # t=0 target on ext
+    p_scene[1, 17] = torch.tensor([0.50, 0.10, 0.35])  # t=10 lifted target
+    seg_ids = torch.zeros((2, n_tok), dtype=torch.uint8)
+    seg_ids[:, 17] = SEG_TARGET
+    sh = {
+        "p_scene": p_scene,
+        "n_scene": torch.zeros((2, n_tok, 3)),
+        "log_rho": torch.zeros((2, n_tok, 1)),
+        "conf": torch.ones((2, n_tok, 1)),
+        "scene_valid": torch.ones((2, n_tok), dtype=torch.bool),
+        "seg_ids": seg_ids,
+        "p_ee": torch.zeros((2, 1, 3)),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3).repeat(2, 1, 1, 1),
+        "grip": torch.ones((2, 1, 1)),
+        "prev_delta": torch.zeros((2, 1, 9)),
+        "obs_axes": torch.zeros((2, 1, 6)),
+        "actions": torch.zeros((2, 8, 10)),
+        "action_mask": torch.ones((2, 8)),
+        "prompt_id": torch.zeros((2,), dtype=torch.long),
+        "task_group_id": torch.tensor([0, 0], dtype=torch.long),
+        "episode_dir": ["/ep/a", "/ep/a"],
+        "step_idx": [0, 10],
+        "ext_cam": ["ext", "ext"],
+    }
+    torch.save(sh, tmp_path / "shard_0000.pt")
+    mf = {
+        "num_samples": 2,
+        "num_shards": 1,
+        "task_groups": ["drawer"],  # canonical primitive id must resolve to 3 (drawer)
+        "group_counts": {"drawer": 2},
+        "action_horizon": 8,
+        "wrist_grid": [4, 4],
+        "ext_grid": [2, 2],
+        "shards": [{"file": "shard_0000.pt", "group_ids": [0, 0]}],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+
+    ds_static = RoPE3DShardDataset(
+        tmp_path,
+        grounding_mode="anchor_point",
+        anchor_mode="t0_static",
+        anchor_noise_std_m=0.0,
+    )
+    item_t10 = ds_static[1]
+    assert int(item_t10["primitive_id"]) == 3
+    assert bool(item_t10["anchor_valid"][0]) and not bool(item_t10["anchor_valid"][1])
+    assert torch.allclose(
+        item_t10["anchor_pos"][0], torch.tensor([0.50, 0.10, 0.05]), atol=1e-3
+    )
+
+    ds_dyn = RoPE3DShardDataset(
+        tmp_path,
+        grounding_mode="anchor_point",
+        anchor_mode="per_step",
+        anchor_noise_std_m=0.0,
+    )
+    assert torch.allclose(
+        ds_dyn[1]["anchor_pos"][0], torch.tensor([0.50, 0.10, 0.35]), atol=1e-3
+    )
+
+    # Single-pixel 3D unprojection parity with compute_fd_normals_base at pixel center (iu+0.5, iv+0.5)
+    from rlinf.models.embodiment.rope3d_vla import (
+        compute_fd_normals_base,
+        resolve_primitive_id,
+    )
+
+    assert resolve_primitive_id("open_loop_pick") == 0
+    assert resolve_primitive_id("drawer_open_close") == 3
+    assert vpq.parse_point_0_1000('{"point_2d": [298, 744]}') == (298.0, 744.0)
+    assert vpq.parse_point_0_1000('{"x": 420, "y": 310}') == (420.0, 310.0)
+    dm = np.full((16, 16), 1.2, dtype=np.float32)
+    intr = (12.0, 14.0, 8.0, 7.5)
+    c2b = np.eye(4, dtype=np.float32)
+    pts_fd, _, _ = compute_fd_normals_base(
+        torch.from_numpy(dm), torch.tensor(intr), torch.from_numpy(c2b)
+    )
+    p3 = vpq.unproject_pixel_to_base(dm, intr, c2b, 5.5, 9.5)
+    assert p3 is not None and np.allclose(p3, pts_fd[9, 5].numpy(), atol=1e-5)
+
+    # CLI flags
+    targs = tr.parse_args(
+        [
+            "--shard-dir",
+            str(tmp_path),
+            "--grounding-mode",
+            "anchor_point",
+            "--anchor-mode",
+            "t0_static",
+            "--anchor-noise-std-m",
+            "0.012",
+        ]
+    )
+    assert targs.grounding_mode == "anchor_point" and targs.anchor_mode == "t0_static"
+    eargs = ev.parse_args(
+        [
+            "--env",
+            "libero",
+            "--ckpt",
+            "/tmp/c",
+            "--grounding-mode",
+            "anchor_point",
+            "--anchor-source",
+            "vllm_point",
+            "--vlm-url",
+            "http://127.0.0.1:18904",
+            "--out-json",
+            "/tmp/o.json",
+        ]
+    )
+    assert (
+        eargs.grounding_mode == "anchor_point" and eargs.anchor_source == "vllm_point"
+    )

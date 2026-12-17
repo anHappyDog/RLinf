@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -16,6 +17,36 @@ import torch.nn.functional as F
 
 TSeq = Sequence[torch.Tensor] | torch.Tensor
 OSeq = Sequence[torch.Tensor | None] | None
+
+
+PRIMITIVE_NAME_TO_ID: dict[str, int] = {
+    "pick": 0,
+    "place": 1,
+    "stack": 2,
+    "articulate": 3,
+    "push": 4,
+    "rim": 5,
+}
+_PRIM_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def resolve_primitive_id(name: str) -> int:
+    """Map a task-group or primitive label to a stable primitive index via token matching."""
+    low = name.strip().lower()
+    if low in PRIMITIVE_NAME_TO_ID:
+        return PRIMITIVE_NAME_TO_ID[low]
+    toks = set(_PRIM_TOKEN_RE.findall(low))
+    if "rim" in toks:
+        return PRIMITIVE_NAME_TO_ID["rim"]
+    if toks & {"drawer", "articulate", "cabinet"}:
+        return PRIMITIVE_NAME_TO_ID["articulate"]
+    if "push" in toks:
+        return PRIMITIVE_NAME_TO_ID["push"]
+    if toks & {"stack", "stacking"}:
+        return PRIMITIVE_NAME_TO_ID["stack"]
+    if toks & {"pnp", "place"}:
+        return PRIMITIVE_NAME_TO_ID["place"]
+    return PRIMITIVE_NAME_TO_ID["pick"]
 
 
 @dataclass
@@ -42,6 +73,9 @@ class RoPE3DVlaConfig:
     text_repr_mode: str = "embed"
     text_layer_frac: float = 0.75
     echo_prefill: bool = False
+    conditioning_mode: str = "visual_firewall"
+    num_anchors: int = 2
+    num_primitives: int = 8
 
     def __post_init__(self) -> None:
         if (
@@ -68,6 +102,12 @@ class RoPE3DVlaConfig:
             raise ValueError(
                 f"text_layer_frac must be in (0, 1], got {self.text_layer_frac!r}"
             )
+        if self.conditioning_mode not in ("visual_firewall", "anchor_point"):
+            raise ValueError(
+                f"Unsupported conditioning_mode={self.conditioning_mode!r}"
+            )
+        if self.num_anchors <= 0 or self.num_primitives <= 0:
+            raise ValueError("num_anchors and num_primitives must be positive")
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
@@ -454,25 +494,39 @@ class RoPE3DActionDiT(nn.Module):
         act_scale = torch.ones(c.action_dim, dtype=torch.float32)
         act_scale[:3] = 20.0
         self.register_buffer("action_scale", act_scale, persistent=False)
-        self.firewall = VisualFirewallFusion(
-            c.dim,
-            c.text_dim,
-            tie_text_proj=c.tie_text_proj,
-            token_salience_mode=c.token_salience_mode,
-        )
+        self.firewall: VisualFirewallFusion | None = None
+        self.text_proj: nn.Module | None = None
+        self.text_pos: nn.Parameter | None = None
+        self.text_order: TextOrderBlock | None = None
+        self.anchor_scene_mlp: nn.Module | None = None
+        self.anchor_geom_mlp: nn.Module | None = None
+        self.anchor_role_emb: nn.Embedding | None = None
+        self.prim_emb: nn.Embedding | None = None
         ee_dim = 22 if c.use_obs_axes else 16
-        self.ee_proj, self.text_proj = (
-            _ln_mlp(ee_dim, c.dim),
-            _ln_mlp(c.text_dim, c.dim),
-        )
+        self.ee_proj = _ln_mlp(ee_dim, c.dim)
+        if c.conditioning_mode == "anchor_point":
+            self.anchor_scene_mlp = _ln_mlp(10 + 5 * c.num_anchors, c.dim)
+            self.anchor_geom_mlp = _ln_mlp(5, c.dim)
+            self.anchor_role_emb = nn.Embedding(c.num_anchors, c.dim)
+            self.prim_emb = nn.Embedding(c.num_primitives, c.dim)
+        else:
+            self.firewall = VisualFirewallFusion(
+                c.dim,
+                c.text_dim,
+                tie_text_proj=c.tie_text_proj,
+                token_salience_mode=c.token_salience_mode,
+            )
+            self.text_proj = _ln_mlp(c.text_dim, c.dim)
+            self.text_pos = (
+                nn.Parameter(torch.randn(1, c.max_text_tokens, c.dim) * 0.02)
+                if c.use_text_pos
+                else None
+            )
+            self.text_order = (
+                TextOrderBlock(c.dim, c.heads) if c.use_text_rope1d else None
+            )
         self.act_proj = nn.Linear(c.action_dim, c.dim)
         self.act_pos = nn.Parameter(torch.randn(1, c.max_action_horizon, c.dim) * 0.02)
-        self.text_pos = (
-            nn.Parameter(torch.randn(1, c.max_text_tokens, c.dim) * 0.02)
-            if c.use_text_pos
-            else None
-        )
-        self.text_order = TextOrderBlock(c.dim, c.heads) if c.use_text_rope1d else None
         self.t_mlp = nn.Sequential(
             nn.Linear(256, c.dim), nn.SiLU(), nn.Linear(c.dim, c.dim)
         )
@@ -484,7 +538,103 @@ class RoPE3DActionDiT(nn.Module):
             nn.init.zeros_(lin.weight)
             nn.init.zeros_(lin.bias)
 
+    def _encode_ctx_anchor(
+        self, obs: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, ...]:
+        assert (
+            self.anchor_scene_mlp is not None
+            and self.anchor_geom_mlp is not None
+            and self.anchor_role_emb is not None
+            and self.prim_emb is not None
+        )
+        b, n = obs["p_scene"].shape[:2]
+        ke, dev = obs["p_ee"].shape[1], obs["p_scene"].device
+        ka = self.config.num_anchors
+        sv = obs.get("scene_valid", torch.ones((b, n), device=dev, dtype=torch.bool))
+        anc_pos = obs["anchor_pos"]
+        if anc_pos.shape[1] != ka:
+            raise ValueError(
+                f"Expected anchor_pos shape [B, {ka}, 3], got {tuple(anc_pos.shape)}"
+            )
+        anc_val = obs.get(
+            "anchor_valid", torch.ones((b, ka), device=dev, dtype=torch.bool)
+        )
+        obs_axes = obs.get("obs_axes")
+        if obs_axes is None:
+            if self.config.use_obs_axes:
+                raise KeyError("obs_axes is required when use_obs_axes=True")
+            obs_axes = torch.zeros((b, 6), device=dev, dtype=obs["p_scene"].dtype)
+        # Jointly canonicalize scene points and 3D anchor points in the exact same SE(2)+Z frame.
+        # Sanitize invalid anchors before canonicalization so NaN/Inf in unused slots cannot leak.
+        anc_safe = torch.where(anc_val[..., None], anc_pos, 0.0)
+        p_all = torch.cat((obs["p_scene"], anc_safe), dim=1)
+        n_pad = torch.cat((obs["n_scene"], torch.zeros_like(anc_safe)), dim=1)
+        p_all_c, n_all_c, pe, r6, oe = canonicalize_se2z(
+            p_all, n_pad, obs["p_ee"], obs["r_ee"], obs_axes
+        )
+        ps, pa_c = p_all_c[:, :n], p_all_c[:, n:]
+        ns = n_all_c[:, :n]
+        av_f = anc_val.to(ps.dtype)
+        pa_c = torch.where(anc_val[..., None], pa_c, 0.0)
+        p_norm = ps.norm(dim=-1, keepdim=True)
+        rel_feats: list[torch.Tensor] = [
+            ps,
+            p_norm,
+            torch.log(p_norm + 1e-3),
+            ns,
+            obs["log_rho"],
+            obs["conf"],
+        ]
+        for k in range(ka):
+            vk = av_f[:, k : k + 1, None]
+            diff = (ps - pa_c[:, k : k + 1]) * vk
+            d_norm = diff.norm(dim=-1, keepdim=True)
+            rel_feats.append(diff)
+            rel_feats.append(torch.log(d_norm + 1e-3) * vk)
+            rel_feats.append(vk.expand(b, n, 1))
+        ts = self.anchor_scene_mlp(torch.cat(rel_feats, dim=-1)) * sv[..., None].to(
+            ps.dtype
+        )
+        ee_in = (
+            torch.cat((r6, obs["grip"], obs["prev_delta"], oe), -1)
+            if self.config.use_obs_axes
+            else torch.cat((r6, obs["grip"], obs["prev_delta"]), -1)
+        )
+        te = self.ee_proj(ee_in)
+        pa_norm = pa_c.norm(dim=-1, keepdim=True)
+        anc_in = torch.cat((pa_c, pa_norm, torch.log(pa_norm + 1e-3)), dim=-1)
+        role_ids = torch.arange(ka, device=dev)
+        ta = (
+            self.anchor_geom_mlp(anc_in) + self.anchor_role_emb(role_ids)[None]
+        ) * av_f[..., None]
+        prim_id = obs.get(
+            "primitive_id", torch.zeros((b,), device=dev, dtype=torch.long)
+        ).long()
+        tp = self.prim_emb(prim_id)[:, None, :].to(ps.dtype)
+        z_p = torch.zeros((b, 1, 3), device=dev, dtype=ps.dtype)
+        rc = torch.ones((b, n + ke + ka + 1), device=dev, dtype=torch.bool)
+        rc[:, n + ke + ka :] = False
+        vc = torch.cat(
+            (
+                sv,
+                torch.ones((b, ke), device=dev, dtype=torch.bool),
+                anc_val,
+                torch.ones((b, 1), device=dev, dtype=torch.bool),
+            ),
+            dim=1,
+        )
+        return (
+            torch.cat((ts, te, ta, tp), dim=1),
+            torch.cat((ps, pe, pa_c, z_p), dim=1),
+            rc,
+            vc,
+            pe,
+        )
+
     def _encode_ctx(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        if self.config.conditioning_mode == "anchor_point":
+            return self._encode_ctx_anchor(obs)
+        assert self.firewall is not None and self.text_proj is not None
         b, n, m = obs["s_rel"].shape
         ke, dev = obs["p_ee"].shape[1], obs["p_scene"].device
         tv = obs.get(
