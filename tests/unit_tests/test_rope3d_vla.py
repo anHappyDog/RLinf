@@ -1914,3 +1914,155 @@ def test_v3_minimal_causal_interface_and_semantic_frontier(tmp_path: Path) -> No
         @ (r0 @ (step_dr @ step_dr @ step_dr))
     )
     assert np.allclose(got_meas[3:9], expected_rot, atol=1e-5)
+
+    # 7. RoboLab & RoboDojo CLI wiring, depth guards, and view-dict conversion.
+    from evaluations.cross_sim import robodojo_env, robolab_env
+
+    for env_name, suite in (
+        ("robolab", "PickOrangeObjectTask"),
+        ("robodojo", "general_pickup"),
+    ):
+        rargs = ev.parse_args(
+            [
+                "--env",
+                env_name,
+                "--task-suite",
+                suite,
+                "--ckpt",
+                "/tmp/c",
+                "--grounding-mode",
+                "anchor_point",
+                "--anchor-source",
+                "vllm_point",
+                "--vlm-url",
+                "http://127.0.0.1:18904",
+                "--out-json",
+                "/tmp/o.json",
+            ]
+        )
+        assert rargs.env == env_name and rargs.task_suite == suite
+
+    rl_sess = robolab_env.RoboLabSession("PickOrangeObjectTask", enable_depth=False)
+    assert rl_sess.rendering_mode == "performance" and rl_sess.disable_viewport_cam
+    with pytest.raises(ValueError, match="enable_depth=True"):
+        rl_sess.capture_views({}, need_depth=True)
+
+    rd_sess = robodojo_env.RoboDojoFR3Session(
+        "general_pickup", enable_depth=False, target_hw=None
+    )
+    assert rd_sess.rendering_mode == "performance" and rd_sess.target_hw is None
+    with pytest.raises(ValueError, match="enable_depth=True"):
+        rd_sess.capture_views(need_depth=True)
+
+    fr = ev._frame_from_view_dict(
+        {
+            "rgb": np.zeros((16, 24, 3), dtype=np.uint8),
+            "depth_m": np.ones((16, 24), dtype=np.float32) * 0.7,
+            "intrinsics": (20.0, 20.0, 12.0, 8.0),
+            "cam2base_cv": np.eye(4, dtype=np.float64),
+        }
+    )
+    assert fr.rgb.shape == (16, 24, 3) and fr.depth_m is not None
+    assert fr.depth_m.shape == (16, 24) and fr.target_mask.shape == (16, 24)
+
+    # Negative validation tests for robolab/robodojo grounding contracts & depth sanitization.
+    cfg_anc = RoPE3DVlaConfig(
+        dim=64, depth=1, heads=4, text_dim=1, conditioning_mode="anchor_point"
+    )
+    cfg_vf = RoPE3DVlaConfig(
+        dim=64, depth=1, heads=4, text_dim=16, conditioning_mode="visual_firewall"
+    )
+    for env_n in ("robolab", "robodojo"):
+        for bad_src in ("oracle_t0", "t0_static_mask", "per_step_mask"):
+            bad_a = ev.parse_args(
+                [
+                    "--env",
+                    env_n,
+                    "--ckpt",
+                    "/tmp/c",
+                    "--grounding-mode",
+                    "anchor_point",
+                    "--anchor-source",
+                    bad_src,
+                    "--out-json",
+                    "/tmp/o.json",
+                ]
+            )
+            with pytest.raises(ValueError):
+                ev._validate_eval_contract(cfg_anc, bad_a)
+        bad_vf = ev.parse_args(
+            [
+                "--env",
+                env_n,
+                "--ckpt",
+                "/tmp/c",
+                "--grounding-mode",
+                "oracle_role",
+                "--out-json",
+                "/tmp/o.json",
+            ]
+        )
+        with pytest.raises(ValueError, match="no GT segmentation masks"):
+            ev._validate_eval_contract(cfg_vf, bad_vf)
+
+    # Verify NaN/Inf/<=0 sanitization in RoboLabSession.capture_views and missing depth in RoboDojo.
+    import types as _types
+
+    raw_d = torch.tensor(
+        [[[[float("inf")], [float("nan")], [-0.2], [0.85]]]], dtype=torch.float32
+    )
+    rl_d = robolab_env.RoboLabSession("PickOrangeObjectTask", enable_depth=True)
+    rl_d.capture_camera_views = lambda _obs: (  # type: ignore[method-assign]
+        (np.zeros((1, 4, 3), dtype=np.uint8), (1.0, 1.0, 2.0, 0.5), np.eye(4)),
+        (np.zeros((1, 4, 3), dtype=np.uint8), (1.0, 1.0, 2.0, 0.5), np.eye(4)),
+    )
+    fake_sensor = _types.SimpleNamespace(
+        data=_types.SimpleNamespace(output={"distance_to_image_plane": raw_d})
+    )
+    rl_d.env = _types.SimpleNamespace(
+        scene=_types.SimpleNamespace(
+            sensors={
+                robolab_env.ROBOLAB_EXT_CAM_NAME: fake_sensor,
+                robolab_env.ROBOLAB_WRIST_CAM_NAME: fake_sensor,
+            }
+        )
+    )
+    ext_v, wri_v = rl_d.capture_views({}, need_depth=True)
+    assert np.allclose(ext_v["depth_m"], np.array([[0.0, 0.0, 0.0, 0.85]]))
+    assert np.allclose(wri_v["depth_m"], np.array([[0.0, 0.0, 0.0, 0.85]]))
+
+    rd_miss = robodojo_env.RoboDojoFR3Session(
+        "general_pickup", enable_depth=True, target_hw=None
+    )
+    rd_miss._root_pose_w = lambda: (np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]))  # type: ignore[method-assign]
+    rd_miss.get_base_link_pose_base = lambda: (np.zeros(3), np.eye(3))  # type: ignore[method-assign]
+    fake_xform = _types.SimpleNamespace(
+        get_world_pose=lambda: (np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]))
+    )
+    rd_miss.env = _types.SimpleNamespace(
+        get_obs=lambda env_idx=0: {
+            "vision": {
+                robodojo_env.ROBODOJO_EXT_CAM_NAME: {
+                    "color": np.zeros((4, 4, 3), dtype=np.uint8),
+                    "intrinsic_matrix": np.eye(3),
+                    "depth": None,
+                },
+                robodojo_env.ROBODOJO_WRIST_CAM_NAME: {
+                    "color": np.zeros((4, 4, 3), dtype=np.uint8),
+                    "intrinsic_matrix": np.eye(3),
+                    "depth": None,
+                },
+            }
+        },
+        camera_manager=_types.SimpleNamespace(
+            camera_names=[
+                [
+                    robodojo_env.ROBODOJO_EXT_CAM_NAME,
+                    robodojo_env.ROBODOJO_WRIST_CAM_NAME,
+                ]
+            ],
+            cameras_xform=[[fake_xform, fake_xform]],
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Missing depth buffer"):
+        rd_miss.capture_views(need_depth=True)

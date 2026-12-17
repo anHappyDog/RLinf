@@ -54,6 +54,8 @@ from evaluations.cross_sim import (  # noqa: E402
     libero_env,
     libero_robotiq_gripper,
     maniskill_env,
+    robodojo_env,
+    robolab_env,
     stress_test,
 )
 from evaluations.cross_sim import eval_three_module_closed_loop as e3m  # noqa: E402
@@ -262,6 +264,51 @@ class DepthAdapter:
         return ds_out, ns_out, cs_out, (time.perf_counter() - t0) * 1e3
 
 
+def _validate_eval_contract(cfg: RoPE3DVlaConfig, args: argparse.Namespace) -> None:
+    """Fail fast on incompatible checkpoint, environment, and grounding arguments."""
+    is_anchor = cfg.conditioning_mode == "anchor_point"
+    if is_anchor != (args.grounding_mode == "anchor_point"):
+        raise ValueError(
+            f"Checkpoint conditioning_mode={cfg.conditioning_mode!r} disagrees with "
+            f"--grounding-mode {args.grounding_mode!r}"
+        )
+    if is_anchor:
+        src_m = str(args.anchor_source)
+        if cfg.use_dense_mask and src_m not in (
+            "t0_static_mask",
+            "per_step_mask",
+            "none",
+        ):
+            raise ValueError(
+                f"Checkpoint use_dense_mask=True disagrees with --anchor-source {src_m!r}"
+            )
+        if (not cfg.use_dense_mask) and src_m in ("t0_static_mask", "per_step_mask"):
+            raise ValueError(
+                f"Checkpoint use_dense_mask=False disagrees with --anchor-source {src_m!r}"
+            )
+        if args.env in ("robolab", "robodojo") and src_m not in ("vllm_point", "none"):
+            raise ValueError(
+                f"--env {args.env!r} has no GT segmentation masks; "
+                "use --anchor-source vllm_point or none"
+            )
+    elif args.env in ("robolab", "robodojo") and (
+        args.grounding_mode == "oracle_role"
+        or (
+            args.grounding_mode == "shuffled_s"
+            and getattr(args, "shuffle_source", "oracle_role") == "oracle_role"
+        )
+    ):
+        raise ValueError(
+            f"--env {args.env!r} has no GT segmentation masks; oracle_role is unsupported"
+        )
+    if bool(getattr(args, "counterfactual_swap", False)) and not (
+        args.env == "libero" and args.libero_eval_mode == "pick"
+    ):
+        raise ValueError(
+            "--counterfactual-swap is only supported for --env libero --libero-eval-mode pick"
+        )
+
+
 class RoPE3DClosedLoopAgent:
     """Policy, grounding, and depth runner for closed-loop evaluation."""
 
@@ -288,34 +335,7 @@ class RoPE3DClosedLoopAgent:
             {e3m._strip_key(k): v for k, v in sd.items()}, strict=True
         )
         self.is_anchor_model = cfg.conditioning_mode == "anchor_point"
-        if self.is_anchor_model != (args.grounding_mode == "anchor_point"):
-            raise ValueError(
-                f"Checkpoint conditioning_mode={cfg.conditioning_mode!r} disagrees with "
-                f"--grounding-mode {args.grounding_mode!r}"
-            )
-        if self.is_anchor_model:
-            src_m = str(args.anchor_source)
-            if cfg.use_dense_mask and src_m not in (
-                "t0_static_mask",
-                "per_step_mask",
-                "none",
-            ):
-                raise ValueError(
-                    f"Checkpoint use_dense_mask=True disagrees with --anchor-source {src_m!r}"
-                )
-            if (not cfg.use_dense_mask) and src_m in (
-                "t0_static_mask",
-                "per_step_mask",
-            ):
-                raise ValueError(
-                    f"Checkpoint use_dense_mask=False disagrees with --anchor-source {src_m!r}"
-                )
-        if bool(getattr(args, "counterfactual_swap", False)) and not (
-            args.env == "libero" and args.libero_eval_mode == "pick"
-        ):
-            raise ValueError(
-                "--counterfactual-swap is only supported for --env libero --libero-eval-mode pick"
-            )
+        _validate_eval_contract(cfg, args)
         txt_vlm = getattr(args, "text_embed_vlm_path", None) or args.vlm_model_path
         if (not self.is_anchor_model) and cfg.text_dim > 256 and txt_vlm is None:
             raise ValueError(
@@ -581,6 +601,18 @@ class RoPE3DClosedLoopAgent:
         if self.args.env == "libero":
             return resolve_primitive_id(
                 "place" if self.args.libero_eval_mode == "e2e" else "pick",
+                prompt=prompt,
+            )
+        if self.args.env == "robolab":
+            return resolve_primitive_id(
+                robolab_env.infer_robolab_task_intent(
+                    str(self.args.task_suite), prompt
+                ),
+                prompt=prompt,
+            )
+        if self.args.env == "robodojo":
+            return resolve_primitive_id(
+                robodojo_env.infer_robodojo_task_intent(str(self.args.task_suite)),
                 prompt=prompt,
             )
         return resolve_primitive_id(str(self.args.task_suite), prompt=prompt)
@@ -1566,12 +1598,225 @@ def _run_ms3_or_libero(
             env.close()
 
 
+def _frame_from_view_dict(view: dict[str, Any]) -> e3m.MultiModalFrame:
+    rgb = np.asarray(view["rgb"], dtype=np.uint8)
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    zmask = np.zeros((h, w), dtype=bool)
+    dm = view.get("depth_m")
+    return e3m.MultiModalFrame(
+        rgb=rgb,
+        depth_m=np.asarray(dm, dtype=np.float64) if dm is not None else None,
+        target_mask=zmask,
+        dest_mask=zmask,
+        robot_mask=zmask,
+        intrinsics=tuple(float(v) for v in view["intrinsics"]),
+        cam2base_cv=np.asarray(view["cam2base_cv"], dtype=np.float64),
+    )
+
+
+def _run_robolab(
+    agent: RoPE3DClosedLoopAgent,
+    session: robolab_env.RoboLabSession,
+) -> list[dict[str, Any]]:
+    episodes: list[dict[str, Any]] = []
+    need_d = agent.args.depth_source == "gt"
+    for ep_idx in range(int(agent.args.limit)):
+        t0 = time.perf_counter()
+        ep_seed = int(agent.args.seed) + ep_idx
+        obs = session.reset_episode(ep_seed)
+        prompt = str(session.prompt)
+        max_steps = int(agent.args.max_steps or min(session.max_episode_steps, 260))
+        step = 0
+
+        def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
+            ext_d, wri_d = session.capture_views(obs, need_depth=need_d)
+            return _frame_from_view_dict(ext_d), _frame_from_view_dict(wri_d)
+
+        def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
+            nonlocal obs, step
+            cur_p, cur_r = session.get_d18_tcp_pose_base()
+            dec = contract.decode_d18_ee_local_chunk(
+                raw,
+                anchor_d18_pos=cur_p,
+                anchor_d18_rot=cur_r,
+                expected_horizon=int(raw.shape[0]),
+            )
+            assert dec.target_positions is not None and dec.target_rotations is not None
+            hs = max(1, min(int(eh), int(raw.shape[0])))
+            ran = 0
+            for k in range(hs):
+                if step >= max_steps:
+                    return ran, True
+                act = robolab_env.d18_tcp_to_robolab_abs_ik_action(
+                    dec.target_positions[k],
+                    dec.target_rotations[k],
+                    float(dec.gripper_closedness[k]),
+                )
+                obs, done = session.step_action(act)
+                step += 1
+                ran += 1
+                if done:
+                    return ran, True
+            return ran, False
+
+        lats = _rollout_loop(
+            agent,
+            prompt,
+            max_steps,
+            robolab_env.ROBOLAB_MAX_OPEN_WIDTH_M,
+            _cap,
+            session.get_d18_tcp_pose_base,
+            session.get_gripper_width_m,
+            _exec,
+            ep_seed,
+        )
+        verdict = session.get_episode_verdict()
+        ok_ep = bool(verdict.get("success") is True)
+        sub_s = verdict.get("subtask_score")
+        raw_bk = (
+            "success"
+            if ok_ep
+            else (
+                "grasp_fail"
+                if (sub_s is not None and float(sub_s) > 0.0)
+                else "approach_miss"
+            )
+        )
+        rec = {
+            "case_id": f"robolab_{agent.args.task_suite}_{ep_idx:03d}",
+            "prompt": prompt,
+            "success": ok_ep,
+            "failure_bucket": raw_bk,
+            "raw_bucket": raw_bk,
+            "subtask_score": sub_s,
+            "subtask_completed": verdict.get("subtask_completed"),
+            "steps": step,
+            "wall_s": round(time.perf_counter() - t0, 2),
+            "latency": {k: _lat_stats(v) for k, v in lats.items()},
+        }
+        print(
+            f"[RoboLab {ep_idx + 1:02d}/{agent.args.limit:02d}] ok={ok_ep} "
+            f"sub={sub_s} steps={step} wall={rec['wall_s']}s",
+            flush=True,
+        )
+        episodes.append(rec)
+    return episodes
+
+
+def _run_robodojo(
+    agent: RoPE3DClosedLoopAgent,
+    session: robodojo_env.RoboDojoFR3Session,
+) -> list[dict[str, Any]]:
+    episodes: list[dict[str, Any]] = []
+    need_d = agent.args.depth_source == "gt"
+    for ep_idx in range(int(agent.args.limit)):
+        t0 = time.perf_counter()
+        ep_seed = int(agent.args.seed) + ep_idx
+        err_msg: str | None = None
+        verdict: dict[str, Any] = {}
+        lats: dict[str, list[float]] = {
+            k: [] for k in ("depth_ms", "vlm_ms", "policy_ms", "total_ms")
+        }
+        prompt = str(agent.args.task_suite)
+        step = 0
+        try:
+            session.reset_episode(ep_seed)
+            prompt = str(session.prompt)
+            max_steps = int(agent.args.max_steps or session.max_episode_steps)
+
+            def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
+                ext_d, wri_d = session.capture_views(need_depth=need_d)
+                return _frame_from_view_dict(ext_d), _frame_from_view_dict(wri_d)
+
+            def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
+                nonlocal step, verdict
+                cur_p, cur_r = session.get_d18_ee_pose_base()
+                dec = contract.decode_d18_ee_local_chunk(
+                    raw,
+                    anchor_d18_pos=cur_p,
+                    anchor_d18_rot=cur_r,
+                    expected_horizon=int(raw.shape[0]),
+                )
+                assert (
+                    dec.target_positions is not None
+                    and dec.target_rotations is not None
+                )
+                hs = max(1, min(int(eh), int(raw.shape[0])))
+                ran = 0
+                for k in range(hs):
+                    if step >= max_steps:
+                        return ran, True
+                    done, info = session.step_d18_tcp(
+                        dec.target_positions[k],
+                        dec.target_rotations[k],
+                        float(dec.gripper_closedness[k]),
+                    )
+                    verdict = info
+                    step += 1
+                    ran += 1
+                    if done:
+                        return ran, True
+                return ran, False
+
+            lats = _rollout_loop(
+                agent,
+                prompt,
+                max_steps,
+                robodojo_env.ROBODOJO_MAX_OPEN_WIDTH_M,
+                _cap,
+                session.get_d18_ee_pose_base,
+                session.get_gripper_width_m,
+                _exec,
+                ep_seed,
+            )
+            _, verdict = session.check_success()
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}:{exc}"
+
+        ok_ep = bool(err_msg is None and verdict.get("strict_success") is True)
+        obj_goal = bool(verdict.get("object_goal_satisfied", False))
+        raw_bk = (
+            "sim_error"
+            if err_msg is not None
+            else (
+                "success" if ok_ep else ("grasp_fail" if obj_goal else "approach_miss")
+            )
+        )
+        rec = {
+            "case_id": f"robodojo_{agent.args.task_suite}_{ep_idx:03d}",
+            "prompt": prompt,
+            "success": ok_ep,
+            "object_goal_satisfied": obj_goal,
+            "process_score": verdict.get("process_score"),
+            "failure_bucket": raw_bk,
+            "raw_bucket": raw_bk,
+            "error": err_msg,
+            "steps": step,
+            "wall_s": round(time.perf_counter() - t0, 2),
+            "latency": {k: _lat_stats(v) for k, v in lats.items()},
+        }
+        print(
+            f"[RoboDojo {ep_idx + 1:02d}/{agent.args.limit:02d}] ok={ok_ep} "
+            f"goal={obj_goal} steps={step} wall={rec['wall_s']}s err={err_msg}",
+            flush=True,
+        )
+        episodes.append(rec)
+    return episodes
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for closed-loop evaluation."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--env",
-        choices=("mujoco_dp", "maniskill", "maniskill3", "libero"),
+        choices=(
+            "mujoco_dp",
+            "maniskill",
+            "maniskill3",
+            "libero",
+            "robolab",
+            "robodojo",
+        ),
         required=True,
     )
     ap.add_argument("--task-suite", default="all")
@@ -1634,27 +1879,65 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.env == "maniskill":
         args.env = "maniskill3"
-    agent = RoPE3DClosedLoopAgent(args)
+    # Resolve all CLI paths before Isaac Sim sessions (RoboLab chdirs into third_party/robolab).
+    for attr in (
+        "ckpt",
+        "out_json",
+        "panel_path",
+        "depth_ckpt",
+        "dinov2_model_path",
+        "vlm_model_path",
+        "text_embed_vlm_path",
+        "vlm_head_profile",
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            setattr(args, attr, Path(val).expanduser().resolve())
     episodes: list[dict[str, Any]] = []
-    if args.env == "mujoco_dp":
-        episodes = [_run_mujoco_dp(agent, i) for i in range(args.limit)]
-    elif args.env == "maniskill3" and args.task_suite == "stack_cube":
-        cases = [
-            {"case_id": f"ms3_stack_cube_{i:03d}", "seed": int(args.seed) + i}
-            for i in range(args.limit)
-        ]
-        episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+    if args.env == "robolab":
+        with robolab_env.RoboLabSession(
+            args.task_suite,
+            seed=args.seed,
+            enable_depth=(args.depth_source == "gt"),
+            rendering_mode="performance",
+        ) as session:
+            agent = RoPE3DClosedLoopAgent(args)
+            episodes = _run_robolab(agent, session)
+    elif args.env == "robodojo":
+        with robodojo_env.RoboDojoFR3Session(
+            args.task_suite,
+            seed=args.seed,
+            enable_depth=(args.depth_source == "gt"),
+            target_hw=(
+                None if args.depth_source == "gt" else robodojo_env.ROBODOJO_TARGET_HW
+            ),
+            rendering_mode="performance",
+        ) as session:
+            agent = RoPE3DClosedLoopAgent(args)
+            episodes = _run_robodojo(agent, session)
     else:
-        pp = args.panel_path or (
-            g3d.DEFAULT_LIBERO_PANEL if args.env == "libero" else g3d.DEFAULT_MS3_PANEL
-        )
-        panel = json.loads(pp.read_text(encoding="utf-8"))
-        cases = [
-            c
-            for c in panel["cases"]
-            if args.task_suite == "all" or c["suite"] == args.task_suite
-        ][: args.limit]
-        episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+        agent = RoPE3DClosedLoopAgent(args)
+        if args.env == "mujoco_dp":
+            episodes = [_run_mujoco_dp(agent, i) for i in range(args.limit)]
+        elif args.env == "maniskill3" and args.task_suite == "stack_cube":
+            cases = [
+                {"case_id": f"ms3_stack_cube_{i:03d}", "seed": int(args.seed) + i}
+                for i in range(args.limit)
+            ]
+            episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+        else:
+            pp = args.panel_path or (
+                g3d.DEFAULT_LIBERO_PANEL
+                if args.env == "libero"
+                else g3d.DEFAULT_MS3_PANEL
+            )
+            panel = json.loads(pp.read_text(encoding="utf-8"))
+            cases = [
+                c
+                for c in panel["cases"]
+                if args.task_suite == "all" or c["suite"] == args.task_suite
+            ][: args.limit]
+            episodes = [_run_ms3_or_libero(agent, c) for c in cases]
     n_ok = sum(1 for e in episodes if e["success"])
     all_lat = {
         k: [

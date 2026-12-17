@@ -159,7 +159,8 @@ class RoboDojoFR3Session:
         decimation: int = 16,
         dls_lambda: float = 0.05,
         enable_depth: bool = True,
-        target_hw: tuple[int, int] = ROBODOJO_TARGET_HW,
+        target_hw: tuple[int, int] | None = ROBODOJO_TARGET_HW,
+        rendering_mode: str = "performance",
         max_reset_retries: int = 3,
         save_dir: Path | None = None,
     ) -> None:
@@ -171,7 +172,10 @@ class RoboDojoFR3Session:
         self.decimation = int(decimation)
         self.dls_lambda = float(dls_lambda)
         self.enable_depth = bool(enable_depth)
-        self.target_hw = (int(target_hw[0]), int(target_hw[1]))
+        self.target_hw = (
+            (int(target_hw[0]), int(target_hw[1])) if target_hw is not None else None
+        )
+        self.rendering_mode = str(rendering_mode)
         self.max_reset_retries = max(1, int(max_reset_retries))
         self.save_dir = Path(save_dir or (DEFAULT_ROBODOJO_CACHE_DIR / "out")).resolve()
         self._app_launcher = self._sim_app = self.env = self._robot_art = (
@@ -215,6 +219,8 @@ class RoboDojoFR3Session:
             f"--/renderer/activeGpu={self.active_gpu} --/renderer/multiGpu/enabled=false "
             "--/rtx/verifyDriverVersion/enabled=false --/ngx/enabled=false "
             "--/rtx/post/aa/op=0 --/rtx-transient/dlssg/enabled=false "
+            "--/plugins/carb.tasking.plugin/threadCount=8 "
+            "--/plugins/omni.tbb.globalcontrol/maxThreadCount=8 "
             "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
         )
         self._app_launcher = AppLauncher(
@@ -263,6 +269,21 @@ class RoboDojoFR3Session:
         )
         OmegaConf.update(env_cfg, "sim.scene.num_envs", 1, force_add=True)
         OmegaConf.update(env_cfg, "collect_cfg.num_envs", 1, force_add=True)
+        if self.rendering_mode == "performance":
+            OmegaConf.update(
+                env_cfg,
+                "sim.render",
+                {
+                    "rendering_mode": "performance",
+                    "enable_translucency": False,
+                    "enable_reflections": False,
+                    "enable_global_illumination": False,
+                    "antialiasing_mode": "Off",
+                    "dlss_mode": 0,
+                    "enable_dl_denoiser": False,
+                },
+                force_add=True,
+            )
         env_cfg = process_randomization(env_cfg)
         env_cfg, _ = process_config(
             env_cfg, task_name=self.task_name, preserve_robot=True
@@ -364,6 +385,10 @@ class RoboDojoFR3Session:
         self, need_depth: bool = False
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Render and return calibrated ``(ext_frame, wrist_frame)`` dicts."""
+        if need_depth and not self.enable_depth:
+            raise ValueError(
+                "RoboDojoFR3Session(enable_depth=True) is required when need_depth=True"
+            )
         vision = self.env.get_obs(env_idx=0)["vision"]
         rp_w, rq_w = self._root_pose_w()
         p_bl, r_bl = self.get_base_link_pose_base()
@@ -374,22 +399,31 @@ class RoboDojoFR3Session:
             e = vision[name]
             k = np.asarray(e["intrinsic_matrix"], dtype=np.float64)
             rgb = np.ascontiguousarray(e["color"][:, :, :3], dtype=np.uint8)
-            depth = (
-                np.ascontiguousarray(e["depth"], dtype=np.float32)
-                if (need_depth and e.get("depth") is not None)
-                else None
-            )
+            depth: np.ndarray | None = None
+            if need_depth:
+                raw_d = e.get("depth")
+                if raw_d is None:
+                    raise RuntimeError(
+                        f"Missing depth buffer for RoboDojo camera {name!r}"
+                    )
+                d_arr = np.asarray(raw_d, dtype=np.float32)
+                if d_arr.ndim == 3 and d_arr.shape[-1] == 1:
+                    d_arr = d_arr[..., 0]
+                depth = np.ascontiguousarray(
+                    np.where(np.isfinite(d_arr) & (d_arr > 0.0), d_arr, 0.0),
+                    dtype=np.float32,
+                )
             fx, fy, cx, cy = (
                 float(k[0, 0]),
                 float(k[1, 1]),
                 float(k[0, 2]),
                 float(k[1, 2]),
             )
-            th, tw = self.target_hw
             sh, sw = int(rgb.shape[0]), int(rgb.shape[1])
-            if (sh, sw) != (th, tw):
+            if self.target_hw is not None and (sh, sw) != self.target_hw:
                 import cv2
 
+                th, tw = self.target_hw
                 sx, sy = float(tw) / float(sw), float(th) / float(sh)
                 rgb = np.ascontiguousarray(
                     cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_AREA),

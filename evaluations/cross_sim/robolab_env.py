@@ -185,6 +185,9 @@ class RoboLabSession:
         robolab_root: Path | None = None,
         output_dir: Path | None = None,
         target_hw: tuple[int, int] = ROBOLAB_DEFAULT_IMAGE_HW,
+        enable_depth: bool = False,
+        rendering_mode: str = "performance",
+        disable_viewport_cam: bool = True,
     ) -> None:
         self.task_name = str(task_name)
         self.seed = int(seed)
@@ -192,6 +195,9 @@ class RoboLabSession:
         self.robolab_root = Path(robolab_root or DEFAULT_ROBOLAB_ROOT).resolve()
         self.output_dir = Path(output_dir or DEFAULT_ROBOLAB_OUTPUT_DIR).resolve()
         self.target_hw = (int(target_hw[0]), int(target_hw[1]))
+        self.enable_depth = bool(enable_depth)
+        self.rendering_mode = str(rendering_mode)
+        self.disable_viewport_cam = bool(disable_viewport_cam)
         self._orig_cwd: str | None = None
         self._sim_app: Any = None
         self.env: Any = None
@@ -221,6 +227,7 @@ class RoboLabSession:
         ).app
 
         import robolab.constants
+        from robolab.core.environments.config import parse_env_cfg
         from robolab.core.environments.runtime import create_env
         from robolab.core.task.instruction import primary_instruction
         from robolab.registrations.droid.auto_env_registrations_abs_ik import (
@@ -230,13 +237,37 @@ class RoboLabSession:
         robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = True
         robolab.constants.set_output_dir(str(self.output_dir))
         auto_register_droid_abs_ik_envs(task=self.task_name)
-        self.env, self.env_cfg = create_env(
+        env_cfg = parse_env_cfg(
             self.task_name,
+            device="cuda:0",
+            seed=self.seed,
+            num_envs=1,
+            use_fabric=True,
+        )
+        # Render directly at target_hw (4x fewer pixels than 1280x720) with identical 16:9 FOV.
+        th, tw = self.target_hw
+        for cam_attr in (ROBOLAB_EXT_CAM_NAME, ROBOLAB_WRIST_CAM_NAME):
+            cam_cfg = getattr(env_cfg.scene, cam_attr, None)
+            if cam_cfg is not None:
+                cam_cfg.height = th
+                cam_cfg.width = tw
+                if self.enable_depth:
+                    cam_cfg.data_types = ["rgb", "distance_to_image_plane"]
+        if self.enable_depth:
+            env_cfg.scene.lazy_sensor_update = False
+        if self.disable_viewport_cam:
+            if hasattr(env_cfg.scene, "egocentric_mirrored_camera"):
+                env_cfg.scene.egocentric_mirrored_camera = None
+            if hasattr(env_cfg.observations, "viewport_cam"):
+                env_cfg.observations.viewport_cam = None
+        self.env, self.env_cfg = create_env(
+            env_cfg,
             device="cuda:0",
             seed=self.seed,
             num_envs=1,
             policy="rlinf",
             renderer="realtime",
+            rendering_mode=self.rendering_mode,
         )
         _, self.prompt = primary_instruction(self.env_cfg.instruction)
         self.max_episode_steps = int(getattr(self.env, "max_episode_length", 450))
@@ -351,6 +382,55 @@ class RoboLabSession:
         wri_rgb, wri_intr = _cam_rgb_intr(ROBOLAB_WRIST_CAM_NAME)
         wri_c2b = compute_robolab_wrist_cam2base_cv(p_bl, r_bl)
         return (ext_rgb, ext_intr, ext_c2b), (wri_rgb, wri_intr, wri_c2b)
+
+    def capture_views(
+        self, obs: dict[str, Any], *, need_depth: bool = False
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Extract calibrated ``(ext, wrist)`` dicts with optional metric ``depth_m``."""
+        if need_depth and not self.enable_depth:
+            raise ValueError(
+                "RoboLabSession(enable_depth=True) is required when need_depth=True"
+            )
+        (ext_rgb, ext_intr, ext_c2b), (wri_rgb, wri_intr, wri_c2b) = (
+            self.capture_camera_views(obs)
+        )
+        sensors = self.env.scene.sensors
+
+        def _depth(name: str, rgb_hw: tuple[int, int]) -> np.ndarray | None:
+            if not need_depth:
+                return None
+            raw = (
+                sensors[name]
+                .data.output["distance_to_image_plane"][0]
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            d = (raw[..., 0] if raw.ndim == 3 else raw).astype(np.float32, copy=False)
+            if d.shape[:2] != rgb_hw:
+                import cv2
+
+                d = cv2.resize(
+                    d, (rgb_hw[1], rgb_hw[0]), interpolation=cv2.INTER_NEAREST
+                ).astype(np.float32)
+            return np.ascontiguousarray(
+                np.where(np.isfinite(d) & (d > 0.0), d, 0.0), dtype=np.float32
+            )
+
+        return (
+            {
+                "rgb": ext_rgb,
+                "depth_m": _depth(ROBOLAB_EXT_CAM_NAME, ext_rgb.shape[:2]),
+                "intrinsics": ext_intr,
+                "cam2base_cv": ext_c2b,
+            },
+            {
+                "rgb": wri_rgb,
+                "depth_m": _depth(ROBOLAB_WRIST_CAM_NAME, wri_rgb.shape[:2]),
+                "intrinsics": wri_intr,
+                "cam2base_cv": wri_c2b,
+            },
+        )
 
     def get_episode_verdict(self) -> dict[str, Any]:
         """Return RoboLab native termination result and subtask progress telemetry."""
