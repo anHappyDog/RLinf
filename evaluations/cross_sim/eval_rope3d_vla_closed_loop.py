@@ -60,6 +60,7 @@ from evaluations.cross_sim import eval_three_module_closed_loop as e3m  # noqa: 
 from evaluations.cross_sim import geometry_3d_probe as g3d  # noqa: E402
 from evaluations.cross_sim import vlm_point_query as vpq  # noqa: E402
 from rlinf.data.datasets.openpi_official.action_space import (  # noqa: E402
+    rotation_from_6d,
     rotation_to_6d,
 )
 from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
@@ -292,6 +293,29 @@ class RoPE3DClosedLoopAgent:
                 f"Checkpoint conditioning_mode={cfg.conditioning_mode!r} disagrees with "
                 f"--grounding-mode {args.grounding_mode!r}"
             )
+        if self.is_anchor_model:
+            src_m = str(args.anchor_source)
+            if cfg.use_dense_mask and src_m not in (
+                "t0_static_mask",
+                "per_step_mask",
+                "none",
+            ):
+                raise ValueError(
+                    f"Checkpoint use_dense_mask=True disagrees with --anchor-source {src_m!r}"
+                )
+            if (not cfg.use_dense_mask) and src_m in (
+                "t0_static_mask",
+                "per_step_mask",
+            ):
+                raise ValueError(
+                    f"Checkpoint use_dense_mask=False disagrees with --anchor-source {src_m!r}"
+                )
+        if bool(getattr(args, "counterfactual_swap", False)) and not (
+            args.env == "libero" and args.libero_eval_mode == "pick"
+        ):
+            raise ValueError(
+                "--counterfactual-swap is only supported for --env libero --libero-eval-mode pick"
+            )
         txt_vlm = getattr(args, "text_embed_vlm_path", None) or args.vlm_model_path
         if (not self.is_anchor_model) and cfg.text_dim > 256 and txt_vlm is None:
             raise ValueError(
@@ -385,6 +409,49 @@ class RoPE3DClosedLoopAgent:
             }
         return self._text_cache[prompt]
 
+    @staticmethod
+    def _extract_mask_3d_points(
+        dm: np.ndarray,
+        fr: e3m.MultiModalFrame,
+        mask: np.ndarray,
+        max_pts: int = 64,
+    ) -> np.ndarray | None:
+        ys, xs = np.nonzero(mask)
+        if ys.size == 0:
+            return None
+        if ys.size > max_pts * 4:
+            idx = np.linspace(0, ys.size - 1, max_pts * 4).round().astype(np.int64)
+            ys, xs = ys[idx], xs[idx]
+        pts = []
+        for y, x in zip(ys, xs):
+            p3 = vpq.unproject_pixel_to_base(
+                dm, fr.intrinsics, fr.cam2base_cv, float(x) + 0.5, float(y) + 0.5
+            )
+            if p3 is not None:
+                pts.append(p3)
+        if not pts:
+            return None
+        arr = np.asarray(pts, dtype=np.float32)
+        if arr.shape[0] <= max_pts:
+            return arr
+        idx = np.linspace(0, arr.shape[0] - 1, max_pts).round().astype(np.int64)
+        return arr[idx]
+
+    @staticmethod
+    def _fps_select(pts: np.ndarray, k: int) -> np.ndarray:
+        n = int(pts.shape[0])
+        mean = pts.mean(axis=0, keepdims=True)
+        sel = [int(np.argmin(np.sum((pts - mean) ** 2, axis=-1)))]
+        min_d = np.linalg.norm(pts - pts[sel[0]], axis=-1)
+        for _ in range(1, k):
+            if len(sel) < n:
+                nxt = int(np.argmax(min_d))
+                sel.append(nxt)
+                min_d = np.minimum(min_d, np.linalg.norm(pts - pts[nxt], axis=-1))
+            else:
+                sel.append(sel[-1])
+        return pts[sel]
+
     def _resolve_episode_anchors(
         self,
         ext_f: e3m.MultiModalFrame,
@@ -392,12 +459,42 @@ class RoPE3DClosedLoopAgent:
         depths: list[np.ndarray],
         prompt: str,
         need_dest: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+        rng: np.random.Generator,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor | None], float]:
         """Resolve static t=0 3D surface anchor points (source, optional dest) in base frame."""
         v_ms = 0.0
-        pos = np.zeros((2, 3), dtype=np.float32)
-        val = np.zeros((2,), dtype=bool)
-        if self.args.anchor_source == "vllm_point":
+        kpr = int(self.model.config.points_per_role)
+        nr = int(self.model.config.num_anchors)
+        ka = nr * kpr
+        pos = np.zeros((ka, 3), dtype=np.float32)
+        val = np.zeros((ka,), dtype=bool)
+        t0_pools: list[torch.Tensor | None] = [None] * nr
+        src_mode = str(self.args.anchor_source)
+        if src_mode in ("none", "per_step_mask"):
+            return (
+                torch.from_numpy(pos).to(self.dev),
+                torch.from_numpy(val).to(self.dev),
+                t0_pools,
+                v_ms,
+            )
+        if src_mode == "t0_static_mask":
+            for slot, attr in ((0, "target_mask"), (1, "dest_mask")):
+                if slot == 1 and not need_dest:
+                    continue
+                for dm, fr in ((depths[1], ext_f), (depths[0], wrist_f)):
+                    pts = self._extract_mask_3d_points(
+                        dm, fr, np.asarray(getattr(fr, attr), dtype=bool), max_pts=64
+                    )
+                    if pts is not None:
+                        t0_pools[slot] = torch.from_numpy(pts).to(self.dev)
+                        break
+            return (
+                torch.from_numpy(pos).to(self.dev),
+                torch.from_numpy(val).to(self.dev),
+                t0_pools,
+                v_ms,
+            )
+        if src_mode == "vllm_point":
             assert self._vllm_opener is not None and self._vllm_chat_url is not None
             h, w = int(ext_f.rgb.shape[0]), int(ext_f.rgb.shape[1])
             pt_s, dt_s, _, _ = vpq.query_native_point_vllm(
@@ -418,7 +515,7 @@ class RoPE3DClosedLoopAgent:
                     pt_s[1] / 1000.0 * h,
                 )
                 if p3 is not None:
-                    pos[0], val[0] = p3, True
+                    pos[:kpr], val[:kpr] = p3, True
             if need_dest:
                 pt_d, dt_d, _, _ = vpq.query_native_point_vllm(
                     self._vllm_opener,
@@ -438,32 +535,45 @@ class RoPE3DClosedLoopAgent:
                         pt_d[1] / 1000.0 * h,
                     )
                     if p3d is not None:
-                        pos[1], val[1] = p3d, True
+                        pos[kpr : 2 * kpr], val[kpr : 2 * kpr] = p3d, True
         else:
-            # oracle_t0: single visible interior surface pixel from t=0 GT mask (zero subsequent masks).
+            # oracle_t0: K visible interior surface pixels from t=0 GT mask (zero subsequent masks).
             for slot, attr in ((0, "target_mask"), (1, "dest_mask")):
                 if slot == 1 and not need_dest:
                     continue
+                s0, s1 = slot * kpr, (slot + 1) * kpr
                 for dm, fr in ((depths[1], ext_f), (depths[0], wrist_f)):
                     m = np.asarray(getattr(fr, attr), dtype=bool)
-                    ys, xs = np.nonzero(m)
-                    if ys.size == 0:
-                        continue
-                    cu, cv = float(xs.mean()), float(ys.mean())
-                    bi = int(np.argmin((xs - cu) ** 2 + (ys - cv) ** 2))
-                    p3 = vpq.unproject_pixel_to_base(
-                        dm,
-                        fr.intrinsics,
-                        fr.cam2base_cv,
-                        float(xs[bi]) + 0.5,
-                        float(ys[bi]) + 0.5,
-                    )
-                    if p3 is not None:
-                        pos[slot], val[slot] = p3, True
-                        break
+                    if kpr == 1:
+                        ys, xs = np.nonzero(m)
+                        if ys.size == 0:
+                            continue
+                        cu, cv = float(xs.mean()), float(ys.mean())
+                        bi = int(np.argmin((xs - cu) ** 2 + (ys - cv) ** 2))
+                        p3 = vpq.unproject_pixel_to_base(
+                            dm,
+                            fr.intrinsics,
+                            fr.cam2base_cv,
+                            float(xs[bi]) + 0.5,
+                            float(ys[bi]) + 0.5,
+                        )
+                        if p3 is not None:
+                            pos[s0], val[s0] = p3, True
+                            break
+                    else:
+                        pts = self._extract_mask_3d_points(dm, fr, m, max_pts=64)
+                        if pts is not None:
+                            pos[s0:s1] = self._fps_select(pts, kpr)
+                            val[s0:s1] = True
+                            break
+        noise_mm = float(getattr(self.args, "anchor_noise_mm", 0.0))
+        if noise_mm > 0.0 and bool(val.any()):
+            sigma_m = noise_mm / 1000.0
+            pos[val] += rng.normal(0.0, sigma_m, size=pos[val].shape).astype(np.float32)
         return (
             torch.from_numpy(pos).to(self.dev),
             torch.from_numpy(val).to(self.dev),
+            t0_pools,
             v_ms,
         )
 
@@ -501,11 +611,31 @@ class RoPE3DClosedLoopAgent:
                 PRIMITIVE_NAME_TO_ID["push"],
             )
             if s_state is None or "anchor_pos" not in s_state:
-                anc_pos, anc_val, v_ms = self._resolve_episode_anchors(
-                    ext_f, wrist_f, depths, prompt, need_dest
+                anc_pos, anc_val, t0_pools, v_ms = self._resolve_episode_anchors(
+                    ext_f, wrist_f, depths, prompt, need_dest, rng
                 )
-                s_state = {"anchor_pos": anc_pos, "anchor_valid": anc_val}
+                s_state = {
+                    "anchor_pos": anc_pos,
+                    "anchor_valid": anc_val,
+                    "t0_pools": t0_pools,
+                }
             tp0 = time.perf_counter()
+            need_seg = (
+                bool(self.model.config.use_dense_mask)
+                and str(self.args.anchor_source) == "per_step_mask"
+            )
+            seg_maps = (
+                [
+                    np.where(
+                        f.target_mask,
+                        SEG_TARGET,
+                        np.where(f.dest_mask, SEG_DEST, 0),
+                    ).astype(np.uint8)
+                    for f in (wrist_f, ext_f)
+                ]
+                if need_seg
+                else None
+            )
             toks = lift_multiview_depth_to_tokens(
                 depths,
                 [wrist_f.cam2base_cv, ext_f.cam2base_cv],
@@ -513,11 +643,13 @@ class RoPE3DClosedLoopAgent:
                 grid_sizes=((32, 32), (16, 16)),
                 normals_base=norms,
                 confidences=confs,
+                seg_maps=seg_maps,
                 device=self.dev,
             )
             obs_ax = compute_observer_axes_base(
                 torch.as_tensor(ext_f.cam2base_cv, dtype=torch.float32, device=self.dev)
             )
+            p_scene_t = toks["p_scene"][None].to(self.dev)
             conf_t = toks["conf"][None].to(self.dev)
             sv_t = toks["scene_valid"][None].to(self.dev)
             if getattr(self.args, "drop_ext", False):
@@ -525,8 +657,23 @@ class RoPE3DClosedLoopAgent:
                 conf_t = conf_t.clone()
                 sv_t[:, 1024:] = False
                 conf_t[:, 1024:] = 0.0
+            local_r = float(getattr(self.args, "local_radius_m", 0.0))
+            if local_r > 0.0:
+                p_ee_t = torch.as_tensor(
+                    ee_p, dtype=torch.float32, device=self.dev
+                ).view(1, 1, 3)
+                keep = (p_scene_t - p_ee_t).norm(dim=-1) <= local_r
+                anc_p = s_state["anchor_pos"]
+                anc_v = s_state["anchor_valid"]
+                for k in range(int(anc_p.shape[0])):
+                    if bool(anc_v[k]):
+                        keep = keep | (
+                            (p_scene_t - anc_p[k].view(1, 1, 3)).norm(dim=-1) <= local_r
+                        )
+                sv_t = sv_t & keep
+                conf_t = torch.where(keep[..., None], conf_t, 0.0)
             obs = {
-                "p_scene": toks["p_scene"][None].to(self.dev),
+                "p_scene": p_scene_t,
                 "n_scene": toks["n_scene"][None].to(self.dev),
                 "log_rho": toks["log_rho"][None].to(self.dev),
                 "conf": conf_t,
@@ -550,6 +697,23 @@ class RoPE3DClosedLoopAgent:
                 ).view(1, 1, 9),
                 "obs_axes": obs_ax.view(1, 1, 6),
             }
+            if bool(self.model.config.use_dense_mask):
+                n_tok = int(p_scene_t.shape[1])
+                dm_t = torch.zeros(
+                    (1, n_tok, int(self.model.config.num_anchors)),
+                    dtype=torch.float32,
+                    device=self.dev,
+                )
+                if str(self.args.anchor_source) == "per_step_mask":
+                    seg_t = toks["seg_ids"].to(self.dev)
+                    dm_t[0, :, 0] = ((seg_t == SEG_TARGET) & sv_t[0]).float()
+                    dm_t[0, :, 1] = ((seg_t == SEG_DEST) & sv_t[0]).float()
+                else:
+                    for ch, pool_t in enumerate(s_state.get("t0_pools", [])):
+                        if pool_t is not None and pool_t.shape[0] > 0:
+                            d_min = torch.cdist(p_scene_t[0], pool_t).amin(dim=-1)
+                            dm_t[0, :, ch] = ((d_min <= 0.025) & sv_t[0]).float()
+                obs["dense_mask"] = dm_t
             with torch.amp.autocast(
                 self.dev.type, dtype=torch.bfloat16, enabled=self.use_amp
             ):
@@ -735,6 +899,40 @@ class RoPE3DClosedLoopAgent:
         )
 
 
+def _compute_prev_delta_from_chunk(
+    last_chunk: np.ndarray, exec_horizon: int
+) -> np.ndarray:
+    """Reconstruct last 1-step backward delta in endpoint EE frame from predicted chunk."""
+    hi = max(0, min(exec_horizon, int(last_chunk.shape[0])) - 1)
+    p_cur = np.asarray(last_chunk[hi, :3], dtype=np.float64)
+    r_cur = rotation_from_6d(np.asarray(last_chunk[hi, 3:9], dtype=np.float64))
+    if hi > 0:
+        p_prev = np.asarray(last_chunk[hi - 1, :3], dtype=np.float64)
+        r_prev = rotation_from_6d(np.asarray(last_chunk[hi - 1, 3:9], dtype=np.float64))
+    else:
+        p_prev = np.zeros(3, dtype=np.float64)
+        r_prev = np.eye(3, dtype=np.float64)
+    return np.concatenate(
+        (r_cur.T @ (p_cur - p_prev), rotation_to_6d(r_cur.T @ r_prev))
+    ).astype(np.float32)
+
+
+def _compute_measured_prev_delta(
+    cur_p: np.ndarray,
+    cur_r: np.ndarray,
+    prev_p: np.ndarray,
+    prev_r: np.ndarray,
+    step_div: int,
+) -> np.ndarray:
+    """Normalize multi-step measured EE displacement to 1-step backward delta in current EE frame."""
+    div = float(max(1, step_div))
+    dp_1 = (cur_p - prev_p) / div
+    dr_1 = Rotation.from_rotvec(
+        Rotation.from_matrix(cur_r.T @ prev_r).as_rotvec() / div
+    ).as_matrix()
+    return np.concatenate((cur_r.T @ dp_1, rotation_to_6d(dr_1))).astype(np.float32)
+
+
 def _rollout_loop(
     agent: RoPE3DClosedLoopAgent,
     prompt: str,
@@ -751,23 +949,30 @@ def _rollout_loop(
     }
     rng, (prev_p, prev_r) = np.random.default_rng(seed), ee_fn()
     prev_d = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
+    prev_mode = getattr(agent.args, "prev_delta_mode", "measured")
+    last_chunk: np.ndarray | None = None
     cached_s: dict[str, Any] | None = None
     step, ci, last_ran = 0, 0, 1
     while step < max_steps:
         ext_f, wri_f = capture_fn()
         cur_p, cur_r = ee_fn()
         if ci > 0:
-            # Normalize multi-step chunk displacement to approximate 1-step delta scale.
-            step_div = max(1, last_ran)
-            dp_1 = (cur_p - prev_p) / float(step_div)
-            prev_d = np.concatenate(
-                (cur_r.T @ dp_1, rotation_to_6d(cur_r.T @ prev_r))
-            ).astype(np.float32)
+            if prev_mode == "zero":
+                prev_d = np.array([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=np.float32)
+            elif prev_mode == "pred" and last_chunk is not None:
+                prev_d = _compute_prev_delta_from_chunk(
+                    last_chunk, agent.args.exec_horizon
+                )
+            else:
+                prev_d = _compute_measured_prev_delta(
+                    cur_p, cur_r, prev_p, prev_r, last_ran
+                )
         prev_p, prev_r = cur_p.copy(), cur_r.copy()
         gn = float(np.clip(gw_fn() / max(max_gw, 1e-6), 0.0, 1.0))
         chunk, cached_s, lc = agent.predict_chunk(
             wri_f, ext_f, prompt, cur_p, cur_r, gn, prev_d, ci, cached_s, rng
         )
+        last_chunk = chunk
         for k, v in lc.items():
             lats[k].append(v)
         ran, done = exec_fn(chunk, agent.args.exec_horizon)
@@ -1039,6 +1244,11 @@ def _run_ms3_or_libero(
                     if n != tname and "basket" not in n and "plate" not in n
                 ],
             )
+            if bool(getattr(agent.args, "counterfactual_swap", False)) and dnames:
+                swap_obj = next((n for n in dnames if "bowl" in n), dnames[0])
+                dnames = [n for n in dnames if n != swap_obj] + [tname]
+                tname = swap_obj
+                tgids = libero_env._resolve_object_geom_ids(env, tname)
             tracker = contract.LiftHoldTracker(
                 initial_target_z=float(libero_env._get_libero_body_pos(env, tname)[2]),
                 initial_distractor_z={
@@ -1380,9 +1590,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument(
         "--anchor-source",
-        choices=("oracle_t0", "vllm_point"),
+        choices=("oracle_t0", "vllm_point", "none", "t0_static_mask", "per_step_mask"),
         default="oracle_t0",
     )
+    ap.add_argument("--anchor-noise-mm", type=float, default=0.0)
+    ap.add_argument("--counterfactual-swap", action="store_true")
     ap.add_argument("--vlm-url", type=str, default=None)
     ap.add_argument("--vlm-model", type=str, default="Qwen3.8-27B")
     ap.add_argument(
@@ -1397,6 +1609,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")
     ap.add_argument("--mask-non-overlap", action="store_true")
     ap.add_argument("--drop-ext", action="store_true")
+    ap.add_argument("--local-radius-m", type=float, default=0.0)
+    ap.add_argument(
+        "--prev-delta-mode",
+        choices=("measured", "zero", "pred"),
+        default="measured",
+    )
     ap.add_argument("--depth-ckpt", type=Path, default=None)
     ap.add_argument("--dinov2-model-path", type=Path, default=None)
     ap.add_argument("--exec-horizon", type=int, default=4)
@@ -1457,6 +1675,10 @@ def main(argv: list[str] | None = None) -> None:
         "mask_non_overlap": bool(args.mask_non_overlap),
         "warp_cached_vlm_s": bool(args.warp_cached_vlm_s),
         "drop_ext": bool(args.drop_ext),
+        "local_radius_m": float(args.local_radius_m),
+        "prev_delta_mode": str(args.prev_delta_mode),
+        "anchor_noise_mm": float(args.anchor_noise_mm),
+        "counterfactual_swap": bool(args.counterfactual_swap),
         "n_episodes": len(episodes),
         "success_count": n_ok,
         "success_rate_pct": round(100.0 * n_ok / max(len(episodes), 1), 2),

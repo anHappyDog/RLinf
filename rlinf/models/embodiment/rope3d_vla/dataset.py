@@ -1430,7 +1430,9 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         grounding_mode: str = "oracle_role",
         oracle_noise_std: float = 0.25,
         anchor_mode: str = "t0_static",
+        points_per_role: int = 1,
         anchor_noise_std_m: float = 0.012,
+        static_mask_radius_m: float = 0.025,
         depth_noise_std_m: float = 0.0,
         conf_drop_prob: float = 0.0,
         ext_drop_prob: float = 0.0,
@@ -1443,10 +1445,19 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
     ) -> None:
         if grounding_mode not in ("oracle_role", "live_vlm_s", "anchor_point"):
             raise ValueError(f"Unsupported grounding_mode={grounding_mode!r}")
-        if anchor_mode not in ("t0_static", "per_step"):
+        if anchor_mode not in (
+            "t0_static",
+            "per_step",
+            "none",
+            "t0_static_mask",
+            "per_step_mask",
+        ):
             raise ValueError(f"Unsupported anchor_mode={anchor_mode!r}")
         if (
-            not math.isfinite(anchor_noise_std_m)
+            int(points_per_role) <= 0
+            or not math.isfinite(static_mask_radius_m)
+            or static_mask_radius_m <= 0.0
+            or not math.isfinite(anchor_noise_std_m)
             or anchor_noise_std_m < 0.0
             or not math.isfinite(depth_noise_std_m)
             or depth_noise_std_m < 0.0
@@ -1467,7 +1478,9 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             max(1, cache_shards),
         )
         self.anchor_mode = str(anchor_mode)
+        self.points_per_role = int(points_per_role)
         self.anchor_noise_std_m = float(anchor_noise_std_m)
+        self.static_mask_radius_m = float(static_mask_radius_m)
         self.depth_noise_std_m = float(depth_noise_std_m)
         self.conf_drop_prob = float(conf_drop_prob)
         self.ext_drop_prob = float(ext_drop_prob)
@@ -1564,7 +1577,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
     def __len__(self) -> int:
         return len(self.index)
 
-    def _sample_anchor_point(
+    def _sample_anchor_points(
         self,
         ep: str,
         p_raw: torch.Tensor,
@@ -1572,7 +1585,8 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         sv: torch.Tensor,
         seg_val: int,
         pool: dict[str, torch.Tensor],
-    ) -> tuple[torch.Tensor, bool]:
+        k: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         pts: torch.Tensor | None = None
         if self.anchor_mode == "per_step":
             m = (seg == seg_val) & sv
@@ -1587,12 +1601,52 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
                 if bool(m.any()):
                     pts = p_raw[m].float()
         if pts is None or pts.shape[0] == 0:
-            return torch.zeros(3, dtype=torch.float32), False
-        ri = int(torch.randint(0, int(pts.shape[0]), (1,)).item())
-        pt = pts[ri].clone()
+            return torch.zeros((k, 3), dtype=torch.float32), torch.zeros(
+                (k,), dtype=torch.bool
+            )
+        n_pts = int(pts.shape[0])
+        if k == 1:
+            ri = int(torch.randint(0, n_pts, (1,)).item())
+            chosen = pts[ri : ri + 1].clone()
+        else:
+            # Randomized farthest-point sampling for K spread surface anchors.
+            sel = [int(torch.randint(0, n_pts, (1,)).item())]
+            min_d = (pts - pts[sel[0]]).norm(dim=-1)
+            for _ in range(1, k):
+                if len(sel) < n_pts:
+                    nxt = int(min_d.argmax().item())
+                    sel.append(nxt)
+                    min_d = torch.minimum(min_d, (pts - pts[nxt]).norm(dim=-1))
+                else:
+                    sel.append(int(torch.randint(0, n_pts, (1,)).item()))
+            chosen = pts[torch.tensor(sel, dtype=torch.long)].clone()
         if self.anchor_noise_std_m > 0.0:
-            pt = pt + torch.randn(3, dtype=torch.float32) * self.anchor_noise_std_m
-        return pt, True
+            chosen = chosen + torch.randn_like(chosen) * self.anchor_noise_std_m
+        return chosen, torch.ones((k,), dtype=torch.bool)
+
+    def _build_dense_mask(
+        self,
+        ep: str,
+        p_scene: torch.Tensor,
+        seg: torch.Tensor,
+        sv: torch.Tensor,
+    ) -> torch.Tensor:
+        n = int(p_scene.shape[0])
+        dm = torch.zeros((n, 2), dtype=torch.float32)
+        if self.anchor_mode == "per_step_mask":
+            dm[:, 0] = ((seg == SEG_TARGET) & sv).float()
+            dm[:, 1] = ((seg == SEG_DEST) & sv).float()
+            return dm
+        for ch, (pool, seg_val) in enumerate(
+            ((self.tgt_pool, SEG_TARGET), (self.dst_pool, SEG_DEST))
+        ):
+            ref = pool.get(ep)
+            if ref is not None and ref.shape[0] > 0:
+                dists = torch.cdist(p_scene, ref.float()).amin(dim=-1)
+                dm[:, ch] = ((dists <= self.static_mask_radius_m) & sv).float()
+            else:
+                dm[:, ch] = ((seg == seg_val) & sv).float()
+        return dm
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         sid, loc = self.index[idx]
@@ -1630,12 +1684,19 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             p_raw = sh["p_scene"][loc]
             seg = sh["seg_ids"][loc]
             sv_raw = sh["scene_valid"][loc]
-            p_src, ok_src = self._sample_anchor_point(
-                ep, p_raw, seg, sv_raw, SEG_TARGET, self.tgt_pool
-            )
-            p_dst, ok_dst = self._sample_anchor_point(
-                ep, p_raw, seg, sv_raw, SEG_DEST, self.dst_pool
-            )
+            kpr = self.points_per_role
+            if self.anchor_mode in ("none", "t0_static_mask", "per_step_mask"):
+                anc_pos = torch.zeros((2 * kpr, 3), dtype=torch.float32)
+                anc_val = torch.zeros((2 * kpr,), dtype=torch.bool)
+            else:
+                p_src, ok_src = self._sample_anchor_points(
+                    ep, p_raw, seg, sv_raw, SEG_TARGET, self.tgt_pool, kpr
+                )
+                p_dst, ok_dst = self._sample_anchor_points(
+                    ep, p_raw, seg, sv_raw, SEG_DEST, self.dst_pool, kpr
+                )
+                anc_pos = torch.cat((p_src, p_dst), dim=0)
+                anc_val = torch.cat((ok_src, ok_dst), dim=0)
             gid = int(sh["task_group_id"][loc])
             pid = int(sh["prompt_id"][loc])
             if 0 <= gid < len(self._task_groups) and 0 <= pid < len(self._prompts):
@@ -1646,14 +1707,14 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
                 prim_id = self._group_to_prim[gid]
             else:
                 prim_id = 0
-            return {
+            out: dict[str, torch.Tensor] = {
                 "p_scene": p_scene,
                 "n_scene": n_scene,
                 "log_rho": log_rho,
                 "conf": conf,
                 "scene_valid": scene_valid,
-                "anchor_pos": torch.stack((p_src, p_dst), dim=0),
-                "anchor_valid": torch.tensor([ok_src, ok_dst], dtype=torch.bool),
+                "anchor_pos": anc_pos,
+                "anchor_valid": anc_val,
                 "primitive_id": torch.tensor(prim_id, dtype=torch.long),
                 "p_ee": sh["p_ee"][loc].float(),
                 "r_ee": sh["r_ee"][loc].float(),
@@ -1663,6 +1724,11 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
                 "actions": sh["actions"][loc].float(),
                 "action_mask": sh["action_mask"][loc].float(),
             }
+            if self.anchor_mode in ("t0_static_mask", "per_step_mask"):
+                out["dense_mask"] = self._build_dense_mask(
+                    ep, p_scene, seg, scene_valid
+                )
+            return out
 
         pid = int(sh["prompt_id"][loc])
         t_txt, t_val = self.text_embeds[pid].float(), self.text_valid[pid]

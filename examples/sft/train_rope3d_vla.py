@@ -224,6 +224,7 @@ def train(args: argparse.Namespace) -> None:
         grounding_mode=args.grounding_mode,
         oracle_noise_std=args.oracle_noise_std,
         anchor_mode=args.anchor_mode,
+        points_per_role=args.points_per_role,
         anchor_noise_std_m=args.anchor_noise_std_m,
         depth_noise_std_m=args.depth_noise_std_m,
         conf_drop_prob=args.conf_drop_prob,
@@ -241,6 +242,10 @@ def train(args: argparse.Namespace) -> None:
         args.grounding_mode, ds.s_rel_root, bool(args.echo_prefill)
     )
     is_anchor = args.grounding_mode == "anchor_point"
+    use_dense_mask = is_anchor and args.anchor_mode in (
+        "t0_static_mask",
+        "per_step_mask",
+    )
     cfg = RoPE3DVlaConfig(
         dim=args.dim,
         depth=args.depth,
@@ -251,6 +256,11 @@ def train(args: argparse.Namespace) -> None:
         max_text_tokens=int(ds.manifest.get("max_text_tokens", 32)),
         use_rope3d=not bool(args.no_rope3d),
         use_obs_axes=not bool(args.no_obs_axes),
+        use_prev_delta=not bool(args.no_prev_delta),
+        use_log_rho=not bool(args.no_log_rho),
+        use_dense_mask=use_dense_mask,
+        points_per_role=int(args.points_per_role),
+        local_radius_m=float(args.local_radius_m),
         use_text_pos=bool(args.use_text_pos),
         text_ctx_drop_prob=float(args.text_ctx_drop_prob),
         tie_text_proj=bool(args.tie_text_proj),
@@ -309,7 +319,11 @@ def train(args: argparse.Namespace) -> None:
             lr = _lr_at(step, args.max_steps, args.warmup_steps, args.lr, args.min_lr)
             for pg in opt.param_groups:
                 pg["lr"] = lr
-            obs_keys = _ANCHOR_OBS_KEYS if is_anchor else _OBS_KEYS
+            obs_keys = (
+                (*_ANCHOR_OBS_KEYS, "dense_mask")
+                if use_dense_mask
+                else (_ANCHOR_OBS_KEYS if is_anchor else _OBS_KEYS)
+            )
             obs = {k: batch[k].to(dev, non_blocking=True) for k in obs_keys}
             acts = batch["actions"].to(dev, non_blocking=True)
             amask = batch["action_mask"].to(dev, non_blocking=True)
@@ -412,9 +426,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="oracle_role",
     )
     ap.add_argument(
-        "--anchor-mode", choices=("t0_static", "per_step"), default="t0_static"
+        "--anchor-mode",
+        choices=("t0_static", "per_step", "none", "t0_static_mask", "per_step_mask"),
+        default="t0_static",
     )
+    ap.add_argument("--points-per-role", type=int, default=1)
     ap.add_argument("--anchor-noise-std-m", type=float, default=0.012)
+    ap.add_argument("--local-radius-m", type=float, default=0.0)
+    ap.add_argument("--no-prev-delta", action="store_true")
+    ap.add_argument("--no-log-rho", action="store_true")
     ap.add_argument("--sample-stride", type=int, default=2)
     ap.add_argument("--keyframe-stride", type=int, default=1)
     ap.add_argument("--warp-wrist-3d", action="store_true")

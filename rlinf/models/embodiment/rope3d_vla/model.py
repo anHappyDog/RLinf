@@ -83,7 +83,12 @@ class RoPE3DVlaConfig:
     echo_prefill: bool = False
     conditioning_mode: str = "visual_firewall"
     num_anchors: int = 2
+    points_per_role: int = 1
     num_primitives: int = 8
+    use_prev_delta: bool = True
+    use_log_rho: bool = True
+    use_dense_mask: bool = False
+    local_radius_m: float = 0.0
 
     def __post_init__(self) -> None:
         if (
@@ -114,8 +119,28 @@ class RoPE3DVlaConfig:
             raise ValueError(
                 f"Unsupported conditioning_mode={self.conditioning_mode!r}"
             )
-        if self.num_anchors <= 0 or self.num_primitives <= 0:
-            raise ValueError("num_anchors and num_primitives must be positive")
+        if (
+            self.num_anchors <= 0
+            or self.points_per_role <= 0
+            or self.num_primitives <= 0
+        ):
+            raise ValueError(
+                "num_anchors, points_per_role, and num_primitives must be positive"
+            )
+        if not math.isfinite(self.local_radius_m) or self.local_radius_m < 0.0:
+            raise ValueError(
+                f"local_radius_m must be finite and >= 0, got {self.local_radius_m!r}"
+            )
+        if self.conditioning_mode == "visual_firewall" and (
+            not self.use_log_rho
+            or self.use_dense_mask
+            or self.points_per_role != 1
+            or self.local_radius_m > 0.0
+        ):
+            raise ValueError(
+                "Anchor-only options (use_log_rho=False, use_dense_mask=True, "
+                "points_per_role!=1, local_radius_m>0) require conditioning_mode='anchor_point'"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
@@ -510,10 +535,14 @@ class RoPE3DActionDiT(nn.Module):
         self.anchor_geom_mlp: nn.Module | None = None
         self.anchor_role_emb: nn.Embedding | None = None
         self.prim_emb: nn.Embedding | None = None
-        ee_dim = 22 if c.use_obs_axes else 16
+        ee_dim = 7 + (9 if c.use_prev_delta else 0) + (6 if c.use_obs_axes else 0)
         self.ee_proj = _ln_mlp(ee_dim, c.dim)
         if c.conditioning_mode == "anchor_point":
-            self.anchor_scene_mlp = _ln_mlp(10 + 5 * c.num_anchors, c.dim)
+            geom_dim = 10 if c.use_log_rho else 9
+            mask_dim = c.num_anchors if c.use_dense_mask else 0
+            self.anchor_scene_mlp = _ln_mlp(
+                geom_dim + 5 * c.num_anchors + mask_dim, c.dim
+            )
             self.anchor_geom_mlp = _ln_mlp(5, c.dim)
             self.anchor_role_emb = nn.Embedding(c.num_anchors, c.dim)
             self.prim_emb = nn.Embedding(c.num_primitives, c.dim)
@@ -557,7 +586,8 @@ class RoPE3DActionDiT(nn.Module):
         )
         b, n = obs["p_scene"].shape[:2]
         ke, dev = obs["p_ee"].shape[1], obs["p_scene"].device
-        ka = self.config.num_anchors
+        nr, kpr = self.config.num_anchors, self.config.points_per_role
+        ka = nr * kpr
         sv = obs.get("scene_valid", torch.ones((b, n), device=dev, dtype=torch.bool))
         anc_pos = obs["anchor_pos"]
         if anc_pos.shape[1] != ka:
@@ -584,34 +614,64 @@ class RoPE3DActionDiT(nn.Module):
         ns = n_all_c[:, :n]
         av_f = anc_val.to(ps.dtype)
         pa_c = torch.where(anc_val[..., None], pa_c, 0.0)
+        if self.config.local_radius_m > 0.0:
+            r_lim = float(self.config.local_radius_m)
+            keep = (ps[:, :, None, :] - pe[:, None, :, :]).norm(dim=-1).amin(
+                dim=-1
+            ) <= r_lim
+            for k in range(ka):
+                dk = (ps - pa_c[:, k : k + 1]).norm(dim=-1)
+                keep = keep | (anc_val[:, k : k + 1] & (dk <= r_lim))
+            sv = sv & keep
         p_norm = ps.norm(dim=-1, keepdim=True)
         rel_feats: list[torch.Tensor] = [
             ps,
             p_norm,
             torch.log(p_norm + 1e-3),
             ns,
-            obs["log_rho"],
-            obs["conf"],
         ]
-        for k in range(ka):
-            vk = av_f[:, k : k + 1, None]
-            diff = (ps - pa_c[:, k : k + 1]) * vk
-            d_norm = diff.norm(dim=-1, keepdim=True)
+        if self.config.use_log_rho:
+            rel_feats.append(obs["log_rho"])
+        rel_feats.append(obs["conf"])
+        for r in range(nr):
+            s0, s1 = r * kpr, (r + 1) * kpr
+            if kpr == 1:
+                vk = av_f[:, s0 : s0 + 1, None]
+                diff = (ps - pa_c[:, s0 : s0 + 1]) * vk
+                d_norm = diff.norm(dim=-1, keepdim=True)
+            else:
+                v_role = anc_val[:, s0:s1]
+                vk = v_role.any(dim=-1).to(ps.dtype)[:, None, None]
+                diffs = ps[:, :, None, :] - pa_c[:, None, s0:s1, :]
+                dists = diffs.norm(dim=-1).masked_fill(~v_role[:, None, :], 1e6)
+                bi = dists.argmin(dim=-1)
+                diff = diffs.gather(2, bi[:, :, None, None].expand(b, n, 1, 3)).squeeze(
+                    2
+                )
+                diff = diff * vk
+                d_norm = diff.norm(dim=-1, keepdim=True)
             rel_feats.append(diff)
             rel_feats.append(torch.log(d_norm + 1e-3) * vk)
             rel_feats.append(vk.expand(b, n, 1))
+        if self.config.use_dense_mask:
+            dm = obs["dense_mask"].to(ps.dtype)
+            if dm.shape != (b, n, nr):
+                raise ValueError(
+                    f"Expected dense_mask shape {(b, n, nr)}, got {tuple(dm.shape)}"
+                )
+            rel_feats.append(dm)
         ts = self.anchor_scene_mlp(torch.cat(rel_feats, dim=-1)) * sv[..., None].to(
             ps.dtype
         )
-        ee_in = (
-            torch.cat((r6, obs["grip"], obs["prev_delta"], oe), -1)
-            if self.config.use_obs_axes
-            else torch.cat((r6, obs["grip"], obs["prev_delta"]), -1)
-        )
-        te = self.ee_proj(ee_in)
+        ee_parts = [r6, obs["grip"]]
+        if self.config.use_prev_delta:
+            ee_parts.append(obs["prev_delta"])
+        if self.config.use_obs_axes:
+            ee_parts.append(oe)
+        te = self.ee_proj(torch.cat(ee_parts, -1))
         pa_norm = pa_c.norm(dim=-1, keepdim=True)
         anc_in = torch.cat((pa_c, pa_norm, torch.log(pa_norm + 1e-3)), dim=-1)
-        role_ids = torch.arange(ka, device=dev)
+        role_ids = torch.arange(ka, device=dev) // kpr
         ta = (
             self.anchor_geom_mlp(anc_in) + self.anchor_role_emb(role_ids)[None]
         ) * av_f[..., None]
@@ -665,12 +725,12 @@ class RoPE3DActionDiT(nn.Module):
         t_proj = self.text_proj(obs["t_txt"])
         fw_txt = t_proj if self.config.tie_text_proj else obs["t_txt"]
         ts = self.firewall(gm, obs["s_rel"], fw_txt, tv) * sv[..., None].to(ps.dtype)
-        ee_in = (
-            torch.cat((r6, obs["grip"], obs["prev_delta"], oe), -1)
-            if self.config.use_obs_axes
-            else torch.cat((r6, obs["grip"], obs["prev_delta"]), -1)
-        )
-        te = self.ee_proj(ee_in)
+        ee_parts = [r6, obs["grip"]]
+        if self.config.use_prev_delta:
+            ee_parts.append(obs["prev_delta"])
+        if self.config.use_obs_axes:
+            ee_parts.append(oe)
+        te = self.ee_proj(torch.cat(ee_parts, -1))
         tt = t_proj
         if self.text_pos is not None:
             if m > self.text_pos.shape[1]:

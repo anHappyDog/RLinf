@@ -1633,3 +1633,284 @@ def test_anchor_point_dataset_t0_static_vs_per_step_and_vlm_query(
     assert (
         eargs.grounding_mode == "anchor_point" and eargs.anchor_source == "vllm_point"
     )
+
+
+def test_v3_minimal_causal_interface_and_semantic_frontier(tmp_path: Path) -> None:
+    """Verify v3 Markovian/no-log-rho/local-radius firewalls, K=4 symmetry, and dense-mask arms."""
+    import evaluations.cross_sim.eval_rope3d_vla_closed_loop as ev
+    import examples.sft.train_rope3d_vla as tr
+
+    # 1. Markovian (use_prev_delta=False) + no_log_rho + local_radius_m=0.30 zero-leak & SE(2)+Z.
+    cfg_m = RoPE3DVlaConfig(
+        dim=128,
+        depth=2,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        local_radius_m=0.30,
+        conditioning_mode="anchor_point",
+    )
+    model_m = RoPE3DActionDiT(cfg_m).eval()
+    _activate_zero_init(model_m)
+    obs = _make_anchor_obs(b=2, n=32, seed=31)
+    # Place token 0 strictly inside 0.1m of EE and token 1 far away (> 2.0m from EE and anchors).
+    obs["p_scene"] = obs["p_scene"].clone()
+    obs["p_scene"][:, 0] = obs["p_ee"][:, 0] + 0.05
+    obs["p_scene"][:, 1] = obs["p_ee"][:, 0] + 3.0
+    x_t, t = torch.randn(2, 8, 10), torch.full((2,), 0.5)
+    with torch.inference_mode():
+        v0 = model_m(obs, x_t, t)
+        obs_pert = {
+            **obs,
+            "prev_delta": obs["prev_delta"] + 50.0,
+            "log_rho": obs["log_rho"] + 25.0,
+            "p_scene": obs["p_scene"].clone(),
+        }
+        obs_pert["p_scene"][:, 1] += 2.5
+        dv_leak = float((v0 - model_m(obs_pert, x_t, t)).abs().max())
+        assert dv_leak < 1e-6, f"v3 causal firewall leaked: {dv_leak}"
+
+        rz = _rz(90.0)
+        dp = torch.tensor([0.8, -0.5, 0.2], dtype=torch.float32)
+        obs_se2 = {
+            **obs,
+            "p_scene": obs["p_scene"] @ rz.T + dp,
+            "n_scene": obs["n_scene"] @ rz.T,
+            "anchor_pos": obs["anchor_pos"] @ rz.T + dp,
+            "p_ee": obs["p_ee"] @ rz.T + dp,
+            "r_ee": torch.einsum("ij,bkjl->bkil", rz, obs["r_ee"]),
+        }
+        dv_se2 = float((v0 - model_m(obs_se2, x_t, t)).abs().max())
+        assert dv_se2 < 1e-5, f"v3 local-radius SE(2)+Z invariance failed: {dv_se2}"
+
+    # 2. K=4 points_per_role permutation invariance across points of the same role.
+    cfg_k4 = RoPE3DVlaConfig(
+        dim=128,
+        depth=2,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        points_per_role=4,
+        conditioning_mode="anchor_point",
+    )
+    model_k4 = RoPE3DActionDiT(cfg_k4).eval()
+    _activate_zero_init(model_k4)
+    g = torch.Generator().manual_seed(41)
+    obs_k4 = {
+        **obs,
+        "anchor_pos": torch.randn((2, 8, 3), generator=g) * 0.2,
+        "anchor_valid": torch.tensor(
+            [
+                [True, True, True, True, False, False, False, False],
+                [True, True, True, True, True, True, True, True],
+            ],
+            dtype=torch.bool,
+        ),
+    }
+    perm = torch.tensor([2, 0, 3, 1, 6, 4, 7, 5], dtype=torch.long)
+    obs_k4_perm = {
+        **obs_k4,
+        "anchor_pos": obs_k4["anchor_pos"][:, perm],
+        "anchor_valid": obs_k4["anchor_valid"][:, perm],
+    }
+    with torch.inference_mode():
+        dv_perm = float(
+            (model_k4(obs_k4, x_t, t) - model_k4(obs_k4_perm, x_t, t)).abs().max()
+        )
+        assert dv_perm < 1e-5, f"K=4 role permutation invariance failed: {dv_perm}"
+
+    # 3. Dense mask arm forward/backward + negative validation.
+    cfg_dm = RoPE3DVlaConfig(
+        dim=128,
+        depth=2,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        use_dense_mask=True,
+        conditioning_mode="anchor_point",
+    )
+    model_dm = RoPE3DActionDiT(cfg_dm)
+    obs_dm = {
+        **obs,
+        "anchor_valid": torch.zeros((2, 2), dtype=torch.bool),
+        "dense_mask": torch.zeros((2, 32, 2), dtype=torch.float32),
+    }
+    obs_dm["dense_mask"][:, :4, 0] = 1.0
+    loss_dm, _ = model_dm(obs_dm, actions=torch.randn(2, 8, 10) * 0.05)
+    assert torch.isfinite(loss_dm)
+    loss_dm.backward()
+    with pytest.raises(ValueError, match="dense_mask"):
+        model_dm({**obs_dm, "dense_mask": torch.zeros((2, 32, 3))}, x_t, t)
+    with pytest.raises(ValueError, match="points_per_role"):
+        RoPE3DVlaConfig(points_per_role=0)
+    with pytest.raises(ValueError, match="local_radius_m"):
+        RoPE3DVlaConfig(local_radius_m=-0.1)
+
+    # 4. Dataset frontier modes (none, t0_static K=4, t0_static_mask, per_step_mask).
+    n_tok = 20
+    p_scene = torch.zeros((2, n_tok, 3), dtype=torch.float32)
+    for j in range(4):
+        p_scene[0, 16 + j] = torch.tensor([0.4 + 0.02 * j, 0.1, 0.05])
+        p_scene[1, 16 + j] = torch.tensor([0.4 + 0.02 * j, 0.1, 0.35])
+    seg_ids = torch.zeros((2, n_tok), dtype=torch.uint8)
+    seg_ids[:, 16:20] = SEG_TARGET
+    sh = {
+        "p_scene": p_scene,
+        "n_scene": torch.zeros((2, n_tok, 3)),
+        "log_rho": torch.zeros((2, n_tok, 1)),
+        "conf": torch.ones((2, n_tok, 1)),
+        "scene_valid": torch.ones((2, n_tok), dtype=torch.bool),
+        "seg_ids": seg_ids,
+        "p_ee": torch.zeros((2, 1, 3)),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3).repeat(2, 1, 1, 1),
+        "grip": torch.ones((2, 1, 1)),
+        "prev_delta": torch.zeros((2, 1, 9)),
+        "obs_axes": torch.zeros((2, 1, 6)),
+        "actions": torch.zeros((2, 8, 10)),
+        "action_mask": torch.ones((2, 8)),
+        "prompt_id": torch.tensor([0, 0], dtype=torch.long),
+        "task_group_id": torch.tensor([0, 0], dtype=torch.long),
+        "episode_dir": ["/ep/z", "/ep/z"],
+        "step_idx": [0, 10],
+        "ext_cam": ["ext", "ext"],
+    }
+    torch.save(sh, tmp_path / "shard_0000.pt")
+    torch.save({"parsed": [{"prompt": "Pick up the mug."}]}, tmp_path / "text_cache.pt")
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "num_samples": 2,
+                "num_shards": 1,
+                "task_groups": ["pick"],
+                "group_counts": {"pick": 2},
+                "action_horizon": 8,
+                "wrist_grid": [4, 4],
+                "ext_grid": [2, 2],
+                "shards": [{"file": "shard_0000.pt", "group_ids": [0, 0]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ds_none = RoPE3DShardDataset(
+        tmp_path, grounding_mode="anchor_point", anchor_mode="none"
+    )
+    assert not bool(ds_none[0]["anchor_valid"].any())
+    ds_k4 = RoPE3DShardDataset(
+        tmp_path,
+        grounding_mode="anchor_point",
+        anchor_mode="t0_static",
+        points_per_role=4,
+        anchor_noise_std_m=0.0,
+    )
+    it_k4 = ds_k4[1]
+    assert it_k4["anchor_pos"].shape == (8, 3)
+    assert bool(it_k4["anchor_valid"][:4].all()) and not bool(
+        it_k4["anchor_valid"][4:].any()
+    )
+    ds_sm = RoPE3DShardDataset(
+        tmp_path, grounding_mode="anchor_point", anchor_mode="t0_static_mask"
+    )
+    assert float(ds_sm[0]["dense_mask"][16:20, 0].sum()) == 4.0
+    assert float(ds_sm[1]["dense_mask"][16:20, 0].sum()) == 0.0  # lifted 30cm away
+    ds_dm = RoPE3DShardDataset(
+        tmp_path, grounding_mode="anchor_point", anchor_mode="per_step_mask"
+    )
+    assert float(ds_dm[1]["dense_mask"][16:20, 0].sum()) == 4.0
+
+    targs = tr.parse_args(
+        [
+            "--shard-dir",
+            str(tmp_path),
+            "--grounding-mode",
+            "anchor_point",
+            "--anchor-mode",
+            "t0_static",
+            "--points-per-role",
+            "4",
+            "--no-prev-delta",
+            "--no-log-rho",
+            "--local-radius-m",
+            "0.30",
+        ]
+    )
+    assert (
+        targs.no_prev_delta
+        and targs.no_log_rho
+        and targs.points_per_role == 4
+        and targs.local_radius_m == pytest.approx(0.30)
+    )
+    eargs = ev.parse_args(
+        [
+            "--env",
+            "libero",
+            "--ckpt",
+            "/tmp/c",
+            "--grounding-mode",
+            "anchor_point",
+            "--anchor-source",
+            "oracle_t0",
+            "--prev-delta-mode",
+            "zero",
+            "--anchor-noise-mm",
+            "20.0",
+            "--counterfactual-swap",
+            "--out-json",
+            "/tmp/o.json",
+        ]
+    )
+    assert (
+        eargs.prev_delta_mode == "zero"
+        and eargs.anchor_noise_mm == pytest.approx(20.0)
+        and eargs.counterfactual_swap
+    )
+
+    # 5. Anchor-only config options must fail fast under visual_firewall mode.
+    for kw in (
+        {"use_log_rho": False},
+        {"use_dense_mask": True},
+        {"points_per_role": 4},
+        {"local_radius_m": 0.30},
+    ):
+        with pytest.raises(ValueError, match="Anchor-only options"):
+            RoPE3DVlaConfig(conditioning_mode="visual_firewall", **kw)
+
+    # 6. Verify _compute_prev_delta_from_chunk & _compute_measured_prev_delta parity with training.
+    from scipy.spatial.transform import Rotation as ScipyRot
+
+    from rlinf.data.datasets.openpi_official.action_space import rotation_to_6d
+
+    p0 = np.array([0.4, -0.1, 0.25], dtype=np.float64)
+    r0 = ScipyRot.from_euler("xyz", [0.2, -0.3, 0.5]).as_matrix()
+    step_dp = np.array([0.01, -0.005, 0.004], dtype=np.float64)
+    step_dr = ScipyRot.from_rotvec(np.array([0.02, -0.01, 0.03])).as_matrix()
+    ps = [p0]
+    rs = [r0]
+    for _ in range(4):
+        ps.append(ps[-1] + rs[-1] @ step_dp)
+        rs.append(rs[-1] @ step_dr)
+    chunk = np.zeros((4, 10), dtype=np.float32)
+    for k in range(4):
+        chunk[k, :3] = r0.T @ (ps[k + 1] - p0)
+        chunk[k, 3:9] = rotation_to_6d(r0.T @ rs[k + 1])
+    expected_1step = np.concatenate(
+        (rs[4].T @ (ps[4] - ps[3]), rotation_to_6d(rs[4].T @ rs[3]))
+    ).astype(np.float32)
+    got_pred = ev._compute_prev_delta_from_chunk(chunk, exec_horizon=4)
+    assert np.allclose(got_pred, expected_1step, atol=1e-5)
+    got_meas = ev._compute_measured_prev_delta(
+        p0 + 4.0 * step_dp, r0 @ (step_dr @ step_dr @ step_dr @ step_dr), p0, r0, 4
+    )
+    expected_rot = rotation_to_6d(
+        (r0 @ (step_dr @ step_dr @ step_dr @ step_dr)).T
+        @ (r0 @ (step_dr @ step_dr @ step_dr))
+    )
+    assert np.allclose(got_meas[3:9], expected_rot, atol=1e-5)
