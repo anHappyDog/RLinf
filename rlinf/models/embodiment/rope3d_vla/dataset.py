@@ -179,14 +179,175 @@ def _load_embed_weight(vlm_path: Path) -> torch.Tensor:
         )
 
 
+def _find_subspan_last(seq: list[int], sub: list[int]) -> tuple[int, int]:
+    """Find the last exact or boundary-merged occurrence of ``sub`` in ``seq``."""
+    if not sub or len(sub) > len(seq):
+        raise RuntimeError(
+            f"Empty or overlong subspan (sub={len(sub)}, seq={len(seq)})"
+        )
+    best: tuple[int, int] | None = None
+    for k in range(len(seq) - len(sub), -1, -1):
+        if seq[k : k + len(sub)] == sub:
+            best = (k, k + len(sub))
+            break
+    if len(sub) >= 2:
+        tail = sub[1:]
+        for k in range(len(seq) - len(tail), 0, -1):
+            if seq[k : k + len(tail)] == tail:
+                cand = (k - 1, k + len(tail))
+                if best is None or cand[0] > best[0]:
+                    best = cand
+                break
+    if best is not None:
+        return best
+    raise RuntimeError(
+        f"Failed to align Echo-Prefill 2nd copy token span (sub_len={len(sub)}, seq_len={len(seq)})"
+    )
+
+
+def _load_vlm_model_and_processor(
+    vlm_model_path: str | Path,
+    device: str,
+    *,
+    attn_implementation: str = "eager",
+) -> tuple[Any, Any, str]:
+    """Load a frozen Qwen-VL model and its processor on ``device``."""
+    import transformers
+    from transformers import AutoConfig, AutoProcessor
+
+    mp_ = str(Path(vlm_model_path).expanduser().resolve())
+    mtype = AutoConfig.from_pretrained(mp_).model_type
+    cls_name = (
+        "Qwen2_5_VLForConditionalGeneration"
+        if mtype == "qwen2_5_vl"
+        else "Qwen3VLForConditionalGeneration"
+    )
+    cls = getattr(transformers, cls_name, None)
+    if cls is None:
+        raise ImportError(
+            f"{cls_name} is unavailable in transformers=={transformers.__version__}"
+        )
+    model = cls.from_pretrained(
+        mp_,
+        torch_dtype=torch.bfloat16,
+        attn_implementation=attn_implementation,
+        device_map=device,
+    ).eval()
+    return model, AutoProcessor.from_pretrained(mp_), mtype
+
+
+@torch.inference_mode()
 def extract_vlm_text_embeddings(
     prompts: Sequence[str],
     *,
     vlm_model_path: str | Path | None = None,
     max_tokens: int = 32,
     fallback_dim: int = 256,
+    text_repr_mode: str = "embed",
+    text_layer_frac: float = 0.75,
+    device: str | None = None,
+    batch_size: int = 64,
+    vlm_model: Any = None,
+    vlm_processor: Any = None,
 ) -> dict[str, Any]:
-    """Build frozen prompt text embeddings shared by oracle and live VLM modes."""
+    """Build frozen prompt text embeddings (static ``embed`` or text-only ``echo_hidden``)."""
+    if text_repr_mode not in ("embed", "echo_hidden"):
+        raise ValueError(f"Unsupported text_repr_mode={text_repr_mode!r}")
+    if not (0.0 < float(text_layer_frac) <= 1.0):
+        raise ValueError(f"text_layer_frac must be in (0, 1], got {text_layer_frac!r}")
+    if text_repr_mode == "echo_hidden":
+        if vlm_model is None or vlm_processor is None:
+            if vlm_model_path is None:
+                raise ValueError(
+                    "text_repr_mode='echo_hidden' requires vlm_model_path or (vlm_model, vlm_processor)"
+                )
+            dev = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+            vlm_model, vlm_processor, _ = _load_vlm_model_and_processor(
+                vlm_model_path, dev, attn_implementation="sdpa"
+            )
+        dev_m = next(vlm_model.parameters()).device
+        tok = vlm_processor.tokenizer
+        tcfg = getattr(vlm_model.config, "text_config", vlm_model.config)
+        nl = int(tcfg.num_hidden_layers)
+        tdim = int(tcfg.hidden_size)
+        layer_idx = max(1, min(nl, int(round(nl * float(text_layer_frac)))))
+        parsed = [
+            parse_entity_token_roles(p, tok, max_tokens=max_tokens) for p in prompts
+        ]
+        embs = torch.zeros((len(parsed), max_tokens, tdim), dtype=torch.float16)
+        valid = torch.zeros((len(parsed), max_tokens), dtype=torch.bool)
+        if not parsed:
+            return {
+                "embeds": embs,
+                "valid_mask": valid,
+                "parsed": parsed,
+                "text_dim": tdim,
+                "text_repr_mode": text_repr_mode,
+                "text_layer_frac": float(text_layer_frac),
+            }
+        prev_pad_side = getattr(tok, "padding_side", "right")
+        tok.padding_side = "right"
+        try:
+            bs = max(1, int(batch_size))
+            for st in range(0, len(parsed), bs):
+                chunk = parsed[st : st + bs]
+                chats = [
+                    vlm_processor.apply_chat_template(
+                        [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": f"{it['prompt']}\n{it['prompt']}",
+                                    }
+                                ],
+                            }
+                        ],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                    for it in chunk
+                ]
+                inp = tok(chats, return_tensors="pt", padding=True).to(dev_m)
+                out = vlm_model(
+                    **inp,
+                    output_attentions=False,
+                    output_hidden_states=True,
+                    use_cache=False,
+                )
+                hs_layer = out.hidden_states[layer_idx]
+                ids_b = inp["input_ids"]
+                am_b = inp["attention_mask"]
+                im_end = tok.convert_tokens_to_ids("<|im_end|>")
+                for bi, it in enumerate(chunk):
+                    n = int(it["num_tokens"])
+                    if not n:
+                        continue
+                    valid[st + bi, :n] = True
+                    vpos = torch.nonzero(am_b[bi].bool(), as_tuple=False).squeeze(-1)
+                    vids = ids_b[bi, vpos].tolist()
+                    if isinstance(im_end, int) and im_end in vids:
+                        # Trim to the last user turn end (before assistant generation header).
+                        cut = len(vids) - 1 - vids[::-1].index(im_end)
+                        vpos = vpos[:cut]
+                        vids = vids[:cut]
+                    s0, s1 = _find_subspan_last(vids, it["input_ids"][:n])
+                    sel_pos = vpos[s0:s1]
+                    embs[st + bi, :n] = hs_layer[bi, sel_pos].to(
+                        device="cpu", dtype=torch.float16
+                    )
+        finally:
+            tok.padding_side = prev_pad_side
+        return {
+            "embeds": embs,
+            "valid_mask": valid,
+            "parsed": parsed,
+            "text_dim": tdim,
+            "text_repr_mode": text_repr_mode,
+            "text_layer_frac": float(text_layer_frac),
+        }
+
     tok, ew = None, None
     if vlm_model_path is not None:
         from transformers import AutoTokenizer
@@ -217,7 +378,45 @@ def extract_vlm_text_embeddings(
                     (tdim,), generator=torch.Generator().manual_seed(int(tid) + 1)
                 )
                 embs[i, j] = (v / v.norm().clamp_min(1e-6)).to(torch.float16)
-    return {"embeds": embs, "valid_mask": valid, "parsed": parsed, "text_dim": tdim}
+    return {
+        "embeds": embs,
+        "valid_mask": valid,
+        "parsed": parsed,
+        "text_dim": tdim,
+        "text_repr_mode": text_repr_mode,
+        "text_layer_frac": float(text_layer_frac),
+    }
+
+
+def build_vlm_text_cache(
+    shard_dir: str | Path,
+    vlm_model_path: str | Path,
+    *,
+    text_cache_file: str = "text_cache_echo_hidden.pt",
+    text_repr_mode: str = "echo_hidden",
+    text_layer_frac: float = 0.75,
+    device: str = "cuda:0",
+    batch_size: int = 64,
+) -> Path:
+    """Build an alternate frozen VLM text cache aligned to existing shard ``prompt_id``s."""
+    root = Path(shard_dir).expanduser().resolve()
+    mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    base_tc = torch.load(root / "text_cache.pt", map_location="cpu", weights_only=False)
+    prompts = [p["prompt"] for p in base_tc["parsed"]]
+    tc = extract_vlm_text_embeddings(
+        prompts,
+        vlm_model_path=vlm_model_path,
+        max_tokens=int(mf["max_text_tokens"]),
+        text_repr_mode=text_repr_mode,
+        text_layer_frac=text_layer_frac,
+        device=device,
+        batch_size=batch_size,
+    )
+    out_p = root / text_cache_file
+    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
+    torch.save(tc, tmp_p)
+    os.replace(tmp_p, out_p)
+    return out_p
 
 
 @dataclass(frozen=True)
@@ -317,8 +516,9 @@ def extract_vlm_s_for_views(
     max_tokens: int = 32,
     null_prompt: str = NULL_PROMPT,
     head_profile: VlmHeadProfile | None = None,
+    echo_prefill: bool = False,
 ) -> list[torch.Tensor]:
-    """Run sink-removed 1-step prefill ``text->vision`` scalar relevance."""
+    """Run sink-removed 1-step (or symmetric Echo) prefill ``text->vision`` scalar relevance."""
     from PIL import Image
 
     dev = next(model.parameters()).device
@@ -342,8 +542,24 @@ def extract_vlm_s_for_views(
                 )
     im_end = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
     out_m: list[torch.Tensor] = []
+    clean_p = prompt.strip()
+    clean_n = null_prompt.strip()
+    p_ids = (
+        processor.tokenizer(
+            clean_p, add_special_tokens=False, truncation=True, max_length=max_tokens
+        )["input_ids"]
+        if echo_prefill
+        else None
+    )
+    n_ids = (
+        processor.tokenizer(clean_n, add_special_tokens=False)["input_ids"]
+        if echo_prefill
+        else None
+    )
 
-    def _pf(img: Image.Image, text: str) -> torch.Tensor:
+    def _pf(
+        img: Image.Image, text: str, *, slice_last_sub: list[int] | None = None
+    ) -> torch.Tensor:
         msg = [
             {
                 "role": "user",
@@ -365,6 +581,9 @@ def extract_vlm_s_for_views(
             v1 + 1,
             (v1 + int(ends[0]) if ends.numel() > 0 else int(ids.shape[0]) - 1),
         )
+        if slice_last_sub is not None:
+            s0, s1 = _find_subspan_last(ids[t0:t1].tolist(), slice_last_sub)
+            t0, t1 = t0 + s0, t0 + s1
         gh, gw = (
             int(inp["image_grid_thw"][0, 1]) // ms,
             int(inp["image_grid_thw"][0, 2]) // ms,
@@ -383,9 +602,12 @@ def extract_vlm_s_for_views(
         return a.reshape(t1 - t0, gh, gw)
 
     use_joint = bool(head_profile.joint_scale) if head_profile is not None else False
+    eff_p = f"{clean_p}\n{clean_p}" if echo_prefill else prompt
+    eff_n = f"{clean_n}\n{clean_n}" if echo_prefill else null_prompt
     for rgb in rgb_views:
         img = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
-        ap, an = _pf(img, prompt), _pf(img, null_prompt).mean(0)
+        ap = _pf(img, eff_p, slice_last_sub=p_ids)
+        an = _pf(img, eff_n, slice_last_sub=n_ids).mean(0)
         pn = an / an.sum().clamp_min(1e-12)
         pp = ap[:max_tokens] / ap[:max_tokens].sum((-2, -1), keepdim=True).clamp_min(
             1e-12
@@ -753,14 +975,15 @@ def build_vlm_s_cache(
     head_profile: VlmHeadProfile | None = None,
     s_rel_subdir: str | None = None,
     warp_wrist_3d: bool = False,
+    echo_prefill: bool = False,
 ) -> None:
     """Compute aligned ``s_rel_shard_XXXX.pt`` using frozen VLM sink-removed prefill."""
-    import transformers
-    from transformers import AutoConfig, AutoProcessor
-
     root = Path(shard_dir).expanduser().resolve()
     out_root = root / s_rel_subdir if s_rel_subdir else root
     out_root.mkdir(parents=True, exist_ok=True)
+    model, proc, mtype = _load_vlm_model_and_processor(
+        vlm_model_path, device, attn_implementation="eager"
+    )
     if rank == 0:
         prof_p = out_root / "vlm_head_profile.json"
         if head_profile is not None:
@@ -771,6 +994,21 @@ def build_vlm_s_cache(
             os.replace(tmp_p, prof_p)
         elif prof_p.is_file():
             prof_p.unlink()
+        meta_p = out_root / "s_rel_meta.json"
+        tmp_m = meta_p.with_name(f".{meta_p.name}.tmp.{os.getpid()}")
+        tmp_m.write_text(
+            json.dumps(
+                {
+                    "echo_prefill": bool(echo_prefill),
+                    "model_type": mtype,
+                    "vlm_model_name": Path(vlm_model_path).name,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_m, meta_p)
     mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     prompts = [
         p["prompt"]
@@ -783,25 +1021,6 @@ def build_vlm_s_cache(
         tuple(mf["ext_grid"]),
         int(mf["max_text_tokens"]),
     )
-    mp_ = str(Path(vlm_model_path).expanduser().resolve())
-    mtype = AutoConfig.from_pretrained(mp_).model_type
-    cls_name = (
-        "Qwen2_5_VLForConditionalGeneration"
-        if mtype == "qwen2_5_vl"
-        else "Qwen3VLForConditionalGeneration"
-    )
-    cls = getattr(transformers, cls_name, None)
-    if cls is None:
-        raise ImportError(
-            f"{cls_name} is unavailable in transformers=={transformers.__version__}"
-        )
-    model = cls.from_pretrained(
-        mp_,
-        torch_dtype=torch.bfloat16,
-        attn_implementation="eager",
-        device_map=device,
-    ).eval()
-    proc = AutoProcessor.from_pretrained(mp_)
     for sid in range(rank, len(mf["shards"]), world_size):
         sh = torch.load(
             root / mf["shards"][sid]["file"], map_location="cpu", weights_only=False
@@ -848,6 +1067,7 @@ def build_vlm_s_cache(
                         prompts[int(sh["prompt_id"][i])],
                         max_tokens=mt,
                         head_profile=head_profile,
+                        echo_prefill=echo_prefill,
                     )
                     rw = (
                         F.interpolate(
@@ -1146,6 +1366,7 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         entity_rand_prob: float = 0.0,
         s_rel_subdir: str | None = None,
         depth_cache_subdir: str | None = None,
+        text_cache_file: str = "text_cache.pt",
         cache_shards: int = 8,
     ) -> None:
         if grounding_mode not in ("oracle_role", "live_vlm_s"):
@@ -1180,13 +1401,16 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         wg = self.manifest.get("wrist_grid", [32, 32])
         self.n_wrist = int(wg[0]) * int(wg[1])
         tc = torch.load(
-            self.root / "text_cache.pt", map_location="cpu", weights_only=False
+            self.root / text_cache_file, map_location="cpu", weights_only=False
         )
         self.text_embeds, self.text_valid, self.parsed = (
             tc["embeds"],
             tc["valid_mask"],
             tc["parsed"],
         )
+        self.text_dim = int(tc.get("text_dim", self.text_embeds.shape[-1]))
+        self.text_repr_mode = str(tc.get("text_repr_mode", "embed"))
+        self.text_layer_frac = float(tc.get("text_layer_frac", 0.75))
         self.index: list[tuple[int, int]] = []
         self.group_indices: dict[int, list[int]] = defaultdict(list)
         for sid, sm in enumerate(self.manifest["shards"]):

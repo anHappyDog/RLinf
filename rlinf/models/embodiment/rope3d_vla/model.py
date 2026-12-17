@@ -38,6 +38,10 @@ class RoPE3DVlaConfig:
     text_ctx_drop_prob: float = 0.0
     tie_text_proj: bool = False
     use_text_rope1d: bool = False
+    token_salience_mode: str = "none"
+    text_repr_mode: str = "embed"
+    text_layer_frac: float = 0.75
+    echo_prefill: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -54,6 +58,16 @@ class RoPE3DVlaConfig:
         self.max_action_horizon = max(self.max_action_horizon, self.action_horizon)
         if self.loss_balance not in ("subspace", "element"):
             raise ValueError(f"Unsupported loss_balance={self.loss_balance!r}")
+        if self.token_salience_mode not in ("none", "log_gate", "w_only"):
+            raise ValueError(
+                f"Unsupported token_salience_mode={self.token_salience_mode!r}"
+            )
+        if self.text_repr_mode not in ("embed", "echo_hidden"):
+            raise ValueError(f"Unsupported text_repr_mode={self.text_repr_mode!r}")
+        if not (0.0 < float(self.text_layer_frac) <= 1.0):
+            raise ValueError(
+                f"text_layer_frac must be in (0, 1], got {self.text_layer_frac!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
@@ -240,9 +254,19 @@ def lift_multiview_depth_to_tokens(
 class VisualFirewallFusion(nn.Module):
     """Absolute-gated Visual Firewall with separate LayerNorm geom/semantic branches."""
 
-    def __init__(self, dim: int, text_dim: int, *, tie_text_proj: bool = False) -> None:
+    def __init__(
+        self,
+        dim: int,
+        text_dim: int,
+        *,
+        tie_text_proj: bool = False,
+        token_salience_mode: str = "none",
+    ) -> None:
         super().__init__()
+        if token_salience_mode not in ("none", "log_gate", "w_only"):
+            raise ValueError(f"Unsupported token_salience_mode={token_salience_mode!r}")
         self.tie_text_proj = bool(tie_text_proj)
+        self.token_salience_mode = str(token_salience_mode)
         self.fg_bias = nn.Parameter(torch.tensor(0.5))
         self.log_fg_temp = nn.Parameter(torch.tensor(math.log(0.5)))
         self.log_sem_temp = nn.Parameter(torch.zeros(1))
@@ -252,16 +276,53 @@ class VisualFirewallFusion(nn.Module):
         self.sem_branch: nn.Module = (
             nn.LayerNorm(dim) if self.tie_text_proj else _ln_mlp(text_dim, dim)
         )
+        self.salience_norm: nn.Module | None = None
+        self.salience_head: nn.Linear | None = None
+        if self.token_salience_mode != "none":
+            self.salience_norm = nn.LayerNorm(sem_in)
+            self.salience_head = nn.Linear(sem_in, 1)
+            nn.init.zeros_(self.salience_head.weight)
+            nn.init.constant_(
+                self.salience_head.bias,
+                2.0 if self.token_salience_mode == "log_gate" else 0.0,
+            )
+
+    def compute_token_salience(self, t_txt: torch.Tensor) -> torch.Tensor:
+        """Compute text-only token salience bias ``u [B, M]`` (``<= 0`` for ``log_gate``)."""
+        if self.salience_norm is None or self.salience_head is None:
+            return torch.zeros(
+                t_txt.shape[:2], device=t_txt.device, dtype=torch.float32
+            )
+        raw = self.salience_head(self.salience_norm(t_txt)).squeeze(-1).float()
+        return F.logsigmoid(raw) if self.token_salience_mode == "log_gate" else raw
 
     def compute_gate(
-        self, s_rel: torch.Tensor, text_valid: torch.Tensor
+        self,
+        s_rel: torch.Tensor,
+        text_valid: torch.Tensor,
+        t_txt: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute absolute foreground gate ``g_i`` and role softmax weights ``w_i``."""
-        ms = s_rel.masked_fill(~text_valid.unsqueeze(1), -1e4)
+        s_g = s_rel.float()
+        s_w = s_g
+        if self.token_salience_mode != "none":
+            if t_txt is None:
+                raise ValueError(
+                    f"t_txt is required when token_salience_mode={self.token_salience_mode!r}"
+                )
+            u = self.compute_token_salience(t_txt).unsqueeze(1)
+            if self.token_salience_mode == "log_gate":
+                s_g = s_g + u
+                s_w = s_g
+            else:
+                s_w = s_g + u
+        mask_invalid = ~text_valid.unsqueeze(1)
+        ms_g = s_g.masked_fill(mask_invalid, -1e4)
+        ms_w = s_w.masked_fill(mask_invalid, -1e4)
         ft = self.log_fg_temp.exp().clamp(0.1, 10.0)
-        g = torch.sigmoid((ms.max(-1, keepdim=True).values - self.fg_bias) / ft)
+        g = torch.sigmoid((ms_g.max(-1, keepdim=True).values - self.fg_bias) / ft)
         g = torch.where(text_valid.any(-1, keepdim=True).unsqueeze(1), g, 0.0)
-        return g, F.softmax(ms / self.log_sem_temp.exp().clamp(0.1, 10.0), dim=-1)
+        return g, F.softmax(ms_w / self.log_sem_temp.exp().clamp(0.1, 10.0), dim=-1)
 
     def forward(
         self,
@@ -271,9 +332,12 @@ class VisualFirewallFusion(nn.Module):
         tv: torch.Tensor,
     ) -> torch.Tensor:
         """Fuse normalized 3D geometry and pure-text gated semantic embeddings."""
-        g, w = self.compute_gate(s_rel, tv)
+        g, w = self.compute_gate(s_rel, tv, t_txt)
         bg = self.t_bg.expand(s_rel.shape[0], s_rel.shape[1], -1)
-        e_sem = g * torch.bmm(w.to(t_txt.dtype), t_txt) + (1.0 - g) * bg
+        e_sem = (
+            g.to(t_txt.dtype) * torch.bmm(w.to(t_txt.dtype), t_txt)
+            + (1.0 - g.to(t_txt.dtype)) * bg
+        )
         return self.geom_branch(geom) + self.sem_branch(e_sem)
 
 
@@ -391,7 +455,10 @@ class RoPE3DActionDiT(nn.Module):
         act_scale[:3] = 20.0
         self.register_buffer("action_scale", act_scale, persistent=False)
         self.firewall = VisualFirewallFusion(
-            c.dim, c.text_dim, tie_text_proj=c.tie_text_proj
+            c.dim,
+            c.text_dim,
+            tie_text_proj=c.tie_text_proj,
+            token_salience_mode=c.token_salience_mode,
         )
         ee_dim = 22 if c.use_obs_axes else 16
         self.ee_proj, self.text_proj = (

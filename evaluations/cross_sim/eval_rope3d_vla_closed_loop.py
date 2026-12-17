@@ -341,11 +341,21 @@ class RoPE3DClosedLoopAgent:
                 getattr(self.args, "text_embed_vlm_path", None)
                 or self.args.vlm_model_path
             )
+            reuse_vlm = (
+                self.vlm_model is not None
+                and self.vlm_proc is not None
+                and getattr(self.args, "text_embed_vlm_path", None) is None
+            )
             tc = extract_vlm_text_embeddings(
                 [prompt],
                 vlm_model_path=txt_vlm,
                 max_tokens=self.args.max_text_tokens,
                 fallback_dim=self.model.config.text_dim,
+                text_repr_mode=self.model.config.text_repr_mode,
+                text_layer_frac=self.model.config.text_layer_frac,
+                device=str(self.dev),
+                vlm_model=self.vlm_model if reuse_vlm else None,
+                vlm_processor=self.vlm_proc if reuse_vlm else None,
             )
             self._text_cache[prompt] = {
                 "t_txt": tc["embeds"][0].float().to(self.dev),
@@ -381,6 +391,10 @@ class RoPE3DClosedLoopAgent:
             s_maps is None or chunk_idx % max(1, self.args.vlm_refresh_every) == 0
         ):
             t0 = time.perf_counter()
+            use_echo = bool(
+                getattr(self.args, "echo_prefill", False)
+                or self.model.config.echo_prefill
+            )
             s_maps = extract_vlm_s_for_views(
                 self.vlm_model,
                 self.vlm_proc,
@@ -388,6 +402,7 @@ class RoPE3DClosedLoopAgent:
                 prompt,
                 max_tokens=self.args.max_text_tokens,
                 head_profile=self.head_profile,
+                echo_prefill=use_echo,
             )
             if self.dev.type == "cuda":
                 torch.cuda.synchronize(self.dev)
@@ -1176,6 +1191,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vlm-model-path", type=Path, default=None)
     ap.add_argument("--text-embed-vlm-path", type=Path, default=None)
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
+    ap.add_argument("--echo-prefill", action="store_true")
     ap.add_argument("--vlm-refresh-every", type=int, default=4)
     ap.add_argument("--warp-cached-vlm-s", action="store_true")
     ap.add_argument("--depth-source", choices=("gt", "frustum_head"), default="gt")

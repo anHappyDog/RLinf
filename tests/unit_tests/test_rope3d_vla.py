@@ -1243,3 +1243,166 @@ def test_tie_text_proj_text_rope1d_and_entity_rand(tmp_path: Path) -> None:
     assert float(dm_msk[:, :, 4:].abs().max()) == 0.0
     assert float(cf_msk[:, :, 4:].abs().max()) == 0.0
     assert torch.allclose(nc_msk[:, 2, :, :4], torch.ones((2, 8, 4)), atol=1e-5)
+
+
+def test_token_salience_modes_and_echo_subspan(tmp_path: Path) -> None:
+    """Verify non-positive log_gate, w_only invariance, gradient flow, and Echo alignment."""
+    from evaluations.cross_sim import eval_rope3d_vla_closed_loop as ev
+    from examples.sft import train_rope3d_vla as tr
+    from rlinf.models.embodiment.rope3d_vla.dataset import _find_subspan_last
+    from rlinf.models.embodiment.rope3d_vla.model import VisualFirewallFusion
+
+    # Config validation (negative tests)
+    for kw in (
+        {"token_salience_mode": "invalid"},
+        {"text_repr_mode": "invalid"},
+        {"text_layer_frac": 0.0},
+        {"text_layer_frac": 1.5},
+    ):
+        with pytest.raises(ValueError):
+            RoPE3DVlaConfig(**kw)
+
+    # Subspan alignment: picks 2nd copy cleanly and rejects missing spans
+    seq = [10, 11, 12, 99, 10, 11, 12, 5]
+    assert _find_subspan_last(seq, [10, 11, 12]) == (4, 7)
+    assert _find_subspan_last([10, 11, 12, 55, 11, 12], [10, 11, 12]) == (3, 6)
+    with pytest.raises(RuntimeError):
+        _find_subspan_last([1, 2, 3], [4, 5])
+
+    torch.manual_seed(0)
+    b, n, m, d = 2, 16, 6, 32
+    s_rel = torch.randn(b, n, m)
+    tv = torch.ones(b, m, dtype=torch.bool)
+    tv[:, -1] = False
+    t_txt = torch.randn(b, m, d)
+
+    fw_none = VisualFirewallFusion(d, d, tie_text_proj=True, token_salience_mode="none")
+    g_none, w_none = fw_none.compute_gate(s_rel, tv, t_txt)
+
+    # log_gate: u <= 0 strictly, so g_log <= g_none everywhere (never inflates background)
+    fw_lg = VisualFirewallFusion(
+        d, d, tie_text_proj=True, token_salience_mode="log_gate"
+    )
+    with torch.no_grad():
+        fw_lg.salience_head.weight.fill_(1.0)
+        fw_lg.salience_head.bias.fill_(50.0)
+    u_lg = fw_lg.compute_token_salience(t_txt)
+    assert float(u_lg.max().item()) <= 0.0
+    g_lg, _ = fw_lg.compute_gate(s_rel, tv, t_txt)
+    assert bool((g_lg <= g_none + 1e-6).all())
+
+    # w_only: g is strictly invariant to salience_head, while w changes
+    fw_wo = VisualFirewallFusion(d, d, tie_text_proj=True, token_salience_mode="w_only")
+    with torch.no_grad():
+        fw_wo.salience_head.weight.normal_(0.0, 2.0)
+        fw_wo.salience_head.bias.fill_(3.0)
+    g_wo, w_wo = fw_wo.compute_gate(s_rel, tv, t_txt)
+    assert torch.allclose(g_wo, g_none, atol=1e-6)
+    assert not torch.allclose(w_wo, w_none, atol=1e-3)
+
+    # Missing t_txt must fail loudly for non-none modes
+    with pytest.raises(ValueError, match="t_txt is required"):
+        fw_lg.compute_gate(s_rel, tv, None)
+    with pytest.raises(ValueError, match="t_txt is required"):
+        fw_wo.compute_gate(s_rel, tv, None)
+
+    # End-to-end training step gradient check for both modes
+    for mode in ("log_gate", "w_only"):
+        cfg = RoPE3DVlaConfig(
+            dim=64,
+            depth=2,
+            heads=4,
+            text_dim=32,
+            action_horizon=4,
+            tie_text_proj=True,
+            use_obs_axes=False,
+            token_salience_mode=mode,
+            text_repr_mode="echo_hidden",
+            echo_prefill=True,
+        )
+        mdl = RoPE3DActionDiT(cfg)
+        # Un-zero DiT output head and adaLN gates to verify end-to-end grad path to salience_head
+        with torch.no_grad():
+            mdl.head.weight.normal_(0.0, 0.05)
+            for blk in mdl.blocks:
+                blk.ada[1].weight.normal_(0.0, 0.05)
+        obs = {
+            "p_scene": torch.randn(2, 16, 3),
+            "n_scene": torch.randn(2, 16, 3),
+            "log_rho": torch.zeros(2, 16, 1),
+            "conf": torch.ones(2, 16, 1),
+            "scene_valid": torch.ones(2, 16, dtype=torch.bool),
+            "s_rel": torch.randn(2, 16, 6),
+            "t_txt": torch.randn(2, 6, 32),
+            "text_valid_mask": tv,
+            "p_ee": torch.zeros(2, 1, 3),
+            "r_ee": torch.eye(3).view(1, 1, 3, 3).expand(2, 1, 3, 3).clone(),
+            "grip": torch.zeros(2, 1, 1),
+            "prev_delta": torch.zeros(2, 1, 9),
+        }
+        loss, _ = mdl(obs, actions=torch.randn(2, 4, 10), action_mask=torch.ones(2, 4))
+        loss.backward()
+        assert mdl.firewall.salience_head is not None
+        assert mdl.firewall.salience_head.weight.grad is not None
+        assert float(mdl.firewall.salience_head.weight.grad.abs().sum().item()) > 0.0
+
+    # CLI flags parse cleanly
+    targs = tr.parse_args(
+        [
+            "--shard-dir",
+            "/tmp/s",
+            "--build-vlm-text-cache",
+            "--text-cache-file",
+            "tc_echo.pt",
+            "--text-repr-mode",
+            "echo_hidden",
+            "--text-layer-frac",
+            "0.75",
+            "--echo-prefill",
+            "--token-salience-mode",
+            "log_gate",
+        ]
+    )
+    assert targs.build_vlm_text_cache and targs.echo_prefill
+    assert (
+        targs.token_salience_mode == "log_gate"
+        and targs.text_repr_mode == "echo_hidden"
+    )
+    eargs = ev.parse_args(
+        [
+            "--env",
+            "mujoco_dp",
+            "--ckpt",
+            "/tmp/c",
+            "--echo-prefill",
+            "--out-json",
+            "/tmp/o.json",
+        ]
+    )
+    assert eargs.echo_prefill
+
+    # Untied tie_text_proj=False salience paths & s_rel_meta.json contract checks
+    for mode in ("log_gate", "w_only"):
+        fw_u = VisualFirewallFusion(
+            d, d + 8, tie_text_proj=False, token_salience_mode=mode
+        )
+        tu = torch.randn(b, m, d + 8)
+        gu, wu = fw_u.compute_gate(s_rel, tv, tu)
+        assert gu.shape == (b, n, 1) and wu.shape == (b, n, m)
+
+    # Legacy cache (no s_rel_meta.json) or echo_prefill=False must reject CLI --echo-prefill
+    legacy_dir = tmp_path / "legacy_srel"
+    legacy_dir.mkdir()
+    assert not tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, False)
+    with pytest.raises(ValueError, match="echo_prefill=False"):
+        tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, True)
+    (legacy_dir / "s_rel_meta.json").write_text(
+        json.dumps({"echo_prefill": False}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="echo_prefill=False"):
+        tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, True)
+    (legacy_dir / "s_rel_meta.json").write_text(
+        json.dumps({"echo_prefill": True}), encoding="utf-8"
+    )
+    assert tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, False)
+    assert tr.resolve_train_echo_prefill("live_vlm_s", legacy_dir, True)

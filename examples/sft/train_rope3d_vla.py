@@ -34,6 +34,7 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     build_frustum_depth_cache,
     build_shard_cache,
     build_vlm_s_cache,
+    build_vlm_text_cache,
     load_vlm_head_profile,
 )
 
@@ -172,6 +173,25 @@ def resolve_train_head_profile(
     return cli_prof or cache_prof
 
 
+def resolve_train_echo_prefill(
+    grounding_mode: str, s_rel_root: Path, cli_echo_prefill: bool
+) -> bool:
+    """Resolve and cross-check cache vs CLI ``echo_prefill`` contract."""
+    if grounding_mode != "live_vlm_s":
+        return bool(cli_echo_prefill)
+    meta_p = s_rel_root / "s_rel_meta.json"
+    cache_echo = (
+        bool(json.loads(meta_p.read_text(encoding="utf-8")).get("echo_prefill", False))
+        if meta_p.is_file()
+        else False
+    )
+    if cli_echo_prefill and not cache_echo:
+        raise ValueError(
+            f"CLI --echo-prefill=True disagrees with cache {s_rel_root} (echo_prefill=False)"
+        )
+    return cache_echo
+
+
 def train(args: argparse.Namespace) -> None:
     """Run DDP BF16 training with step-50 and step-500 health logging."""
     rank, world, dev = _init_ddp()
@@ -187,15 +207,19 @@ def train(args: argparse.Namespace) -> None:
         entity_rand_prob=args.entity_rand_prob,
         s_rel_subdir=args.s_rel_subdir,
         depth_cache_subdir=args.depth_cache_subdir,
+        text_cache_file=args.text_cache_file or "text_cache.pt",
     )
     head_profile = resolve_train_head_profile(
         args.grounding_mode, ds.s_rel_root, args.vlm_head_profile
+    )
+    echo_prefill = resolve_train_echo_prefill(
+        args.grounding_mode, ds.s_rel_root, bool(args.echo_prefill)
     )
     cfg = RoPE3DVlaConfig(
         dim=args.dim,
         depth=args.depth,
         heads=args.heads,
-        text_dim=int(ds.manifest["text_dim"]),
+        text_dim=int(ds.text_dim),
         action_horizon=int(ds.manifest["action_horizon"]),
         num_t_samples=args.num_t_samples,
         max_text_tokens=int(ds.manifest.get("max_text_tokens", 32)),
@@ -205,6 +229,10 @@ def train(args: argparse.Namespace) -> None:
         text_ctx_drop_prob=float(args.text_ctx_drop_prob),
         tie_text_proj=bool(args.tie_text_proj),
         use_text_rope1d=bool(args.use_text_rope1d),
+        token_salience_mode=str(args.token_salience_mode),
+        text_repr_mode=str(ds.text_repr_mode),
+        text_layer_frac=float(ds.text_layer_frac),
+        echo_prefill=echo_prefill,
     )
     model: torch.nn.Module = RoPE3DActionDiT(cfg).to(dev)
     if args.resume_ckpt:
@@ -326,6 +354,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-shard-cache", action="store_true")
     ap.add_argument("--build-vlm-s-cache", action="store_true")
+    ap.add_argument("--build-vlm-text-cache", action="store_true")
     ap.add_argument("--build-frustum-depth-cache", action="store_true")
     ap.add_argument("--dataset-dirs", nargs="+", default=[])
     ap.add_argument("--task-groups", nargs="+", default=None)
@@ -334,6 +363,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--vlm-model-path", type=Path, default=None)
     ap.add_argument("--vlm-head-profile", type=Path, default=None)
     ap.add_argument("--s-rel-subdir", type=str, default=None)
+    ap.add_argument("--text-cache-file", type=str, default=None)
+    ap.add_argument(
+        "--text-repr-mode", choices=("embed", "echo_hidden"), default="echo_hidden"
+    )
+    ap.add_argument("--text-layer-frac", type=float, default=0.75)
+    ap.add_argument("--echo-prefill", action="store_true")
+    ap.add_argument(
+        "--token-salience-mode",
+        choices=("none", "log_gate", "w_only"),
+        default="none",
+    )
     ap.add_argument("--depth-cache-subdir", type=str, default=None)
     ap.add_argument("--depth-ckpt", type=Path, default=None)
     ap.add_argument("--dinov2-model-path", type=Path, default=None)
@@ -426,8 +466,29 @@ def main(argv: list[str] | None = None) -> None:
             head_profile=hp,
             s_rel_subdir=args.s_rel_subdir,
             warp_wrist_3d=bool(args.warp_wrist_3d),
+            echo_prefill=bool(args.echo_prefill),
         )
         print(f"[RoPE3D-VLA] rank {rk}/{ws} finished VLM scalar cache", flush=True)
+        return
+    if args.build_vlm_text_cache:
+        if args.vlm_model_path is None:
+            raise ValueError("--vlm-model-path is required with --build-vlm-text-cache")
+        dev = (
+            f"cuda:{os.environ.get('LOCAL_RANK', '0')}"
+            if torch.cuda.is_available()
+            else "cpu"
+        )
+        tc_file = args.text_cache_file or f"text_cache_{args.text_repr_mode}.pt"
+        out_tc = build_vlm_text_cache(
+            args.shard_dir,
+            args.vlm_model_path,
+            text_cache_file=tc_file,
+            text_repr_mode=args.text_repr_mode,
+            text_layer_frac=float(args.text_layer_frac),
+            device=dev,
+            batch_size=args.batch_size,
+        )
+        print(f"[RoPE3D-VLA] built VLM text cache -> {out_tc}", flush=True)
         return
     if args.build_frustum_depth_cache:
         if (
