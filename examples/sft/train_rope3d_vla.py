@@ -246,6 +246,11 @@ def train(args: argparse.Namespace) -> None:
         "t0_static_mask",
         "per_step_mask",
     )
+    scales = (
+        tuple(float(v) for v in args.spatial_decay_scales_m.split(",") if v.strip())
+        if args.spatial_decay_scales_m
+        else ()
+    )
     cfg = RoPE3DVlaConfig(
         dim=args.dim,
         depth=args.depth,
@@ -261,6 +266,10 @@ def train(args: argparse.Namespace) -> None:
         use_dense_mask=use_dense_mask,
         points_per_role=int(args.points_per_role),
         local_radius_m=float(args.local_radius_m),
+        spatial_decay_mode=str(args.spatial_decay_mode),
+        spatial_decay_scales_m=scales,
+        bounded_geom=bool(args.bounded_geom),
+        num_registers=int(args.num_registers),
         use_text_pos=bool(args.use_text_pos),
         text_ctx_drop_prob=float(args.text_ctx_drop_prob),
         tie_text_proj=bool(args.tie_text_proj),
@@ -433,6 +442,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--points-per-role", type=int, default=1)
     ap.add_argument("--anchor-noise-std-m", type=float, default=0.012)
     ap.add_argument("--local-radius-m", type=float, default=0.0)
+    ap.add_argument(
+        "--spatial-decay-mode",
+        choices=("none", "gaussian", "linear"),
+        default="none",
+    )
+    ap.add_argument("--spatial-decay-scales-m", type=str, default="")
+    ap.add_argument("--bounded-geom", action="store_true")
+    ap.add_argument("--num-registers", type=int, default=0)
     ap.add_argument("--no-prev-delta", action="store_true")
     ap.add_argument("--no-log-rho", action="store_true")
     ap.add_argument("--sample-stride", type=int, default=2)

@@ -89,8 +89,15 @@ class RoPE3DVlaConfig:
     use_log_rho: bool = True
     use_dense_mask: bool = False
     local_radius_m: float = 0.0
+    spatial_decay_mode: str = "none"
+    spatial_decay_scales_m: tuple[float, ...] = ()
+    bounded_geom: bool = False
+    num_registers: int = 0
 
     def __post_init__(self) -> None:
+        self.spatial_decay_scales_m = tuple(
+            float(v) for v in self.spatial_decay_scales_m
+        )
         if (
             self.dim % self.heads != 0
             or self.depth <= 0
@@ -131,20 +138,45 @@ class RoPE3DVlaConfig:
             raise ValueError(
                 f"local_radius_m must be finite and >= 0, got {self.local_radius_m!r}"
             )
+        if self.spatial_decay_mode not in ("none", "gaussian", "linear"):
+            raise ValueError(
+                f"Unsupported spatial_decay_mode={self.spatial_decay_mode!r}"
+            )
+        if self.spatial_decay_mode == "none":
+            if self.spatial_decay_scales_m:
+                raise ValueError(
+                    "spatial_decay_scales_m must be empty when spatial_decay_mode='none'"
+                )
+        else:
+            if len(self.spatial_decay_scales_m) != self.heads or any(
+                (not math.isfinite(s)) or s <= 0.0 for s in self.spatial_decay_scales_m
+            ):
+                raise ValueError(
+                    f"spatial_decay_scales_m must contain {self.heads} finite positive values, "
+                    f"got {self.spatial_decay_scales_m!r}"
+                )
+        if self.num_registers < 0:
+            raise ValueError(f"num_registers must be >= 0, got {self.num_registers!r}")
         if self.conditioning_mode == "visual_firewall" and (
             not self.use_log_rho
             or self.use_dense_mask
             or self.points_per_role != 1
             or self.local_radius_m > 0.0
+            or self.spatial_decay_mode != "none"
+            or self.bounded_geom
+            or self.num_registers > 0
         ):
             raise ValueError(
                 "Anchor-only options (use_log_rho=False, use_dense_mask=True, "
-                "points_per_role!=1, local_radius_m>0) require conditioning_mode='anchor_point'"
+                "points_per_role!=1, local_radius_m>0, spatial_decay_mode!='none', "
+                "bounded_geom=True, num_registers>0) require conditioning_mode='anchor_point'"
             )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
-        return {**asdict(self), "model_type": "RoPE3DActionDiT"}
+        d = asdict(self)
+        d["spatial_decay_scales_m"] = list(self.spatial_decay_scales_m)
+        return {**d, "model_type": "RoPE3DActionDiT"}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RoPE3DVlaConfig:
@@ -154,6 +186,15 @@ class RoPE3DVlaConfig:
 
 def _f32(x: Any, dev: torch.device | None = None) -> torch.Tensor:
     return torch.as_tensor(x, device=dev, dtype=torch.float32)
+
+
+_BOUNDED_GEOM_SCALE_M = 0.05
+
+
+def _bounded_rel_vec(v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map unbounded 3D vector to smooth bounded direction and log-compressed norm."""
+    r = v.norm(dim=-1, keepdim=True)
+    return v / (r + _BOUNDED_GEOM_SCALE_M), torch.log1p(r / _BOUNDED_GEOM_SCALE_M)
 
 
 def _ln_mlp(in_d: int, out_d: int) -> nn.Sequential:
@@ -535,17 +576,33 @@ class RoPE3DActionDiT(nn.Module):
         self.anchor_geom_mlp: nn.Module | None = None
         self.anchor_role_emb: nn.Embedding | None = None
         self.prim_emb: nn.Embedding | None = None
+        self.reg_tokens: nn.Parameter | None = None
+        if c.spatial_decay_mode != "none":
+            self.register_buffer(
+                "spatial_decay_inv_scales",
+                torch.tensor(
+                    [1.0 / s for s in c.spatial_decay_scales_m], dtype=torch.float32
+                ).view(1, c.heads, 1, 1),
+                persistent=False,
+            )
+        else:
+            self.spatial_decay_inv_scales = None
         ee_dim = 7 + (9 if c.use_prev_delta else 0) + (6 if c.use_obs_axes else 0)
         self.ee_proj = _ln_mlp(ee_dim, c.dim)
         if c.conditioning_mode == "anchor_point":
-            geom_dim = 10 if c.use_log_rho else 9
+            base_geom = 8 if c.bounded_geom else 9
+            geom_dim = base_geom + (1 if c.use_log_rho else 0)
             mask_dim = c.num_anchors if c.use_dense_mask else 0
             self.anchor_scene_mlp = _ln_mlp(
                 geom_dim + 5 * c.num_anchors + mask_dim, c.dim
             )
-            self.anchor_geom_mlp = _ln_mlp(5, c.dim)
+            self.anchor_geom_mlp = _ln_mlp(4 if c.bounded_geom else 5, c.dim)
             self.anchor_role_emb = nn.Embedding(c.num_anchors, c.dim)
             self.prim_emb = nn.Embedding(c.num_primitives, c.dim)
+            if c.num_registers > 0:
+                self.reg_tokens = nn.Parameter(
+                    torch.randn(1, c.num_registers, c.dim) * 0.02
+                )
         else:
             self.firewall = VisualFirewallFusion(
                 c.dim,
@@ -623,13 +680,17 @@ class RoPE3DActionDiT(nn.Module):
                 dk = (ps - pa_c[:, k : k + 1]).norm(dim=-1)
                 keep = keep | (anc_val[:, k : k + 1] & (dk <= r_lim))
             sv = sv & keep
-        p_norm = ps.norm(dim=-1, keepdim=True)
-        rel_feats: list[torch.Tensor] = [
-            ps,
-            p_norm,
-            torch.log(p_norm + 1e-3),
-            ns,
-        ]
+        if self.config.bounded_geom:
+            ps_dir, ps_log = _bounded_rel_vec(ps)
+            rel_feats: list[torch.Tensor] = [ps_dir, ps_log, ns]
+        else:
+            p_norm = ps.norm(dim=-1, keepdim=True)
+            rel_feats = [
+                ps,
+                p_norm,
+                torch.log(p_norm + 1e-3),
+                ns,
+            ]
         if self.config.use_log_rho:
             rel_feats.append(obs["log_rho"])
         rel_feats.append(obs["conf"])
@@ -638,7 +699,6 @@ class RoPE3DActionDiT(nn.Module):
             if kpr == 1:
                 vk = av_f[:, s0 : s0 + 1, None]
                 diff = (ps - pa_c[:, s0 : s0 + 1]) * vk
-                d_norm = diff.norm(dim=-1, keepdim=True)
             else:
                 v_role = anc_val[:, s0:s1]
                 vk = v_role.any(dim=-1).to(ps.dtype)[:, None, None]
@@ -649,9 +709,14 @@ class RoPE3DActionDiT(nn.Module):
                     2
                 )
                 diff = diff * vk
+            if self.config.bounded_geom:
+                d_dir, d_log = _bounded_rel_vec(diff)
+                rel_feats.append(d_dir * vk)
+                rel_feats.append(d_log * vk)
+            else:
                 d_norm = diff.norm(dim=-1, keepdim=True)
-            rel_feats.append(diff)
-            rel_feats.append(torch.log(d_norm + 1e-3) * vk)
+                rel_feats.append(diff)
+                rel_feats.append(torch.log(d_norm + 1e-3) * vk)
             rel_feats.append(vk.expand(b, n, 1))
         if self.config.use_dense_mask:
             dm = obs["dense_mask"].to(ps.dtype)
@@ -669,8 +734,11 @@ class RoPE3DActionDiT(nn.Module):
         if self.config.use_obs_axes:
             ee_parts.append(oe)
         te = self.ee_proj(torch.cat(ee_parts, -1))
-        pa_norm = pa_c.norm(dim=-1, keepdim=True)
-        anc_in = torch.cat((pa_c, pa_norm, torch.log(pa_norm + 1e-3)), dim=-1)
+        if self.config.bounded_geom:
+            anc_in = torch.cat(_bounded_rel_vec(pa_c), dim=-1)
+        else:
+            pa_norm = pa_c.norm(dim=-1, keepdim=True)
+            anc_in = torch.cat((pa_c, pa_norm, torch.log(pa_norm + 1e-3)), dim=-1)
         role_ids = torch.arange(ka, device=dev) // kpr
         ta = (
             self.anchor_geom_mlp(anc_in) + self.anchor_role_emb(role_ids)[None]
@@ -679,24 +747,32 @@ class RoPE3DActionDiT(nn.Module):
             "primitive_id", torch.zeros((b,), device=dev, dtype=torch.long)
         ).long()
         tp = self.prim_emb(prim_id)[:, None, :].to(ps.dtype)
-        z_p = torch.zeros((b, 1, 3), device=dev, dtype=ps.dtype)
-        rc = torch.ones((b, n + ke + ka + 1), device=dev, dtype=torch.bool)
+        n_non_spatial = 1 + self.config.num_registers
+        toks_list = [ts, te, ta, tp]
+        if self.reg_tokens is not None:
+            toks_list.append(self.reg_tokens.to(ps.dtype).expand(b, -1, -1))
+        z_ns = torch.zeros((b, n_non_spatial, 3), device=dev, dtype=ps.dtype)
+        s_ctx = n + ke + ka + n_non_spatial
+        rc = torch.ones((b, s_ctx), device=dev, dtype=torch.bool)
         rc[:, n + ke + ka :] = False
+        sc_mask = torch.zeros((b, s_ctx), device=dev, dtype=torch.bool)
+        sc_mask[:, :n] = True
         vc = torch.cat(
             (
                 sv,
                 torch.ones((b, ke), device=dev, dtype=torch.bool),
                 anc_val,
-                torch.ones((b, 1), device=dev, dtype=torch.bool),
+                torch.ones((b, n_non_spatial), device=dev, dtype=torch.bool),
             ),
             dim=1,
         )
         return (
-            torch.cat((ts, te, ta, tp), dim=1),
-            torch.cat((ps, pe, pa_c, z_p), dim=1),
+            torch.cat(toks_list, dim=1),
+            torch.cat((ps, pe, pa_c, z_ns), dim=1),
             rc,
             vc,
             pe,
+            sc_mask,
         )
 
     def _encode_ctx(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
@@ -751,12 +827,57 @@ class RoPE3DActionDiT(nn.Module):
         vc = torch.cat(
             (sv, torch.ones((b, ke), device=dev, dtype=torch.bool), tv_ctx), 1
         )
-        return torch.cat((ts, te, tt), 1), torch.cat((ps, pe, z_m), 1), rc, vc, pe
+        sc_mask = torch.zeros((b, n + ke + m), device=dev, dtype=torch.bool)
+        sc_mask[:, :n] = True
+        return (
+            torch.cat((ts, te, tt), 1),
+            torch.cat((ps, pe, z_m), 1),
+            rc,
+            vc,
+            pe,
+            sc_mask,
+        )
+
+    def _build_attn_mask(
+        self,
+        pos_all: torch.Tensor,
+        pos_mask: torch.Tensor,
+        vm: torch.Tensor,
+        sc_all: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        if self.config.spatial_decay_mode == "none":
+            if self.config.num_registers == 0:
+                return None if bool(vm.all()) else vm[:, None, None, :]
+            allow = vm[:, None, None, :] & ~(
+                (~pos_mask)[:, None, :, None] & sc_all[:, None, None, :]
+            )
+            return allow
+        assert self.spatial_decay_inv_scales is not None
+        dist = torch.cdist(
+            pos_all.float(),
+            pos_all.float(),
+            compute_mode="donot_use_mm_for_euclid_dist",
+        ).to(dtype)
+        scaled = dist.unsqueeze(1) * self.spatial_decay_inv_scales.to(dtype)
+        bias = (
+            -0.5 * (scaled * scaled)
+            if self.config.spatial_decay_mode == "gaussian"
+            else -scaled
+        )
+        decay_pair = pos_mask[:, None, :, None] & sc_all[:, None, None, :]
+        bias = torch.where(
+            decay_pair, bias, torch.zeros((), device=pos_all.device, dtype=dtype)
+        )
+        block = (~vm[:, None, None, :]) | (
+            (~pos_mask)[:, None, :, None] & sc_all[:, None, None, :]
+        )
+        return bias.masked_fill(block, float("-inf")).to(dtype)
 
     def _decode(
         self, ctx: tuple[torch.Tensor, ...], x_t: torch.Tensor, t: torch.Tensor
     ) -> torch.Tensor:
-        c_tok, pos_c, rc, vc, pe = ctx
+        c_tok, pos_c, rc, vc, pe, sc_mask = ctx
         b, h, dev, ke = x_t.shape[0], x_t.shape[1], x_t.device, pe.shape[1]
         ta = self.act_proj(x_t.to(c_tok.dtype)) + self.act_pos[:, :h]
         x = torch.cat((c_tok, ta), 1)
@@ -766,15 +887,25 @@ class RoPE3DActionDiT(nn.Module):
             else pe[:, torch.arange(h, device=dev) % ke]
         )
         oh = torch.ones((b, h), device=dev, dtype=torch.bool)
+        pos_mask = torch.cat((rc, oh), 1)
         rm = (
-            torch.cat((rc, oh), 1)
+            pos_mask
             if self.config.use_rope3d
             else torch.zeros((b, rc.shape[1] + h), device=dev, dtype=torch.bool)
         )
         vm = torch.cat((vc, oh), 1)
-        amask = None if bool(vm.all()) else vm[:, None, None, :]
+        sc_all = torch.cat(
+            (sc_mask, torch.zeros((b, h), device=dev, dtype=torch.bool)), 1
+        )
+        pos_all = torch.cat((pos_c, pa), 1)
+        attn_dtype = (
+            torch.get_autocast_dtype(dev.type)
+            if torch.is_autocast_enabled(dev.type)
+            else c_tok.dtype
+        )
+        amask = self._build_attn_mask(pos_all, pos_mask, vm, sc_all, attn_dtype)
         hdim = self.config.dim // self.config.heads
-        cos, sin = self.rope.cos_sin(torch.cat((pos_c, pa), 1), rm, hdim)
+        cos, sin = self.rope.cos_sin(pos_all, rm, hdim)
         fr = torch.exp(-math.log(1e4) * torch.arange(128, device=dev) / 128.0)
         ang = t.float()[:, None] * fr[None]
         cond = self.t_mlp(torch.cat((ang.cos(), ang.sin()), -1).to(c_tok.dtype))

@@ -858,9 +858,9 @@ def test_text_pos_and_decoupled_ctx_drop() -> None:
 
     # In train() mode with text_ctx_drop_prob=1.0, Path B is masked out while Path A stays intact.
     model.train()
-    c_tr, _, _, vc_tr, _ = model._encode_ctx(obs)
+    c_tr, _, _, vc_tr, *_ = model._encode_ctx(obs)
     model.eval()
-    c_ev, _, _, vc_ev, _ = model._encode_ctx(obs)
+    c_ev, _, _, vc_ev, *_ = model._encode_ctx(obs)
     assert torch.equal(c_tr[:, : n + 1], c_ev[:, : n + 1])
     assert torch.all(c_tr[:, n + 1 :] == 0.0)
     assert not vc_tr[:, n + 1 :].any()
@@ -2066,3 +2066,296 @@ def test_v3_minimal_causal_interface_and_semantic_frontier(tmp_path: Path) -> No
     )
     with pytest.raises(RuntimeError, match="Missing depth buffer"):
         rd_miss.capture_views(need_depth=True)
+
+
+def test_spatial_decay_bounded_geom_registers_invariance_and_grads() -> None:
+    """Verify v4 Gaussian/Linear spatial decay, bounded geom, registers, SE(2)+Z, and far-field invariance."""
+    # 1. Config round-trip, legacy compatibility, and negative validation checks.
+    cfg_g = RoPE3DVlaConfig(
+        dim=128,
+        depth=3,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        conditioning_mode="anchor_point",
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        spatial_decay_mode="gaussian",
+        spatial_decay_scales_m=(0.06, 0.12, 0.20, 0.30),
+        bounded_geom=True,
+        num_registers=4,
+    )
+    rt = RoPE3DVlaConfig.from_dict(json.loads(json.dumps(cfg_g.to_dict())))
+    assert rt == cfg_g
+    legacy = RoPE3DVlaConfig.from_dict(
+        {
+            "dim": 64,
+            "depth": 2,
+            "heads": 4,
+            "text_dim": 1,
+            "conditioning_mode": "anchor_point",
+            "model_type": "RoPE3DActionDiT",
+        }
+    )
+    assert (
+        legacy.spatial_decay_mode == "none"
+        and not legacy.bounded_geom
+        and legacy.num_registers == 0
+    )
+
+    for bad_kw in (
+        {"spatial_decay_mode": "bad"},
+        {"spatial_decay_mode": "none", "spatial_decay_scales_m": (0.1, 0.2, 0.3, 0.4)},
+        {"spatial_decay_mode": "gaussian", "spatial_decay_scales_m": (0.1, 0.2)},
+        {
+            "spatial_decay_mode": "gaussian",
+            "spatial_decay_scales_m": (0.1, 0.0, 0.2, 0.3),
+        },
+        {"num_registers": -1},
+        {"conditioning_mode": "visual_firewall", "bounded_geom": True},
+        {"conditioning_mode": "visual_firewall", "num_registers": 2},
+        {
+            "conditioning_mode": "visual_firewall",
+            "spatial_decay_mode": "gaussian",
+            "spatial_decay_scales_m": (0.1, 0.2, 0.3, 0.4),
+        },
+    ):
+        base = {
+            "dim": 64,
+            "depth": 1,
+            "heads": 4,
+            "text_dim": 16,
+            "conditioning_mode": "anchor_point",
+        }
+        base.update(bad_kw)
+        with pytest.raises(ValueError):
+            RoPE3DVlaConfig(**base)
+
+    # 2. SE(2)+Z exact equivariance + asymptotic far-field invariance + 2-hop isolation.
+    def _anchor_obs(n_near: int = 32, n_far: int = 0) -> dict[str, torch.Tensor]:
+        g = torch.Generator().manual_seed(29)
+        p_near = torch.randn((2, n_near, 3), generator=g) * 0.12
+        n_near_v = torch.randn((2, n_near, 3), generator=g)
+        n_near_v = n_near_v / n_near_v.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        if n_far > 0:
+            p_far = torch.randn((2, n_far, 3), generator=g) * 0.2 + torch.tensor(
+                [2.2, -1.5, -0.52]
+            )
+            n_far_v = torch.tensor([0.0, 0.0, 1.0]).view(1, 1, 3).expand(2, n_far, 3)
+            p_sc = torch.cat((p_near, p_far), dim=1)
+            n_sc = torch.cat((n_near_v, n_far_v), dim=1)
+        else:
+            p_sc, n_sc = p_near, n_near_v
+        n_tot = n_near + n_far
+        angles = torch.tensor([[0.4], [2.1]])
+        r_ee = torch.stack(
+            [
+                torch.stack([_rz(float(a) * 180 / math.pi) for a in row])
+                for row in angles
+            ]
+        )
+        anc = torch.zeros((2, 2, 3))
+        anc[:, 0] = torch.tensor([[0.15, -0.05, 0.02], [-0.10, 0.12, -0.03]])
+        return {
+            "p_scene": p_sc,
+            "n_scene": n_sc,
+            "conf": torch.ones((2, n_tot, 1)),
+            "scene_valid": torch.ones((2, n_tot), dtype=torch.bool),
+            "anchor_pos": anc,
+            "anchor_valid": torch.tensor([[True, False], [True, False]]),
+            "primitive_id": torch.tensor([0, 3], dtype=torch.long),
+            "p_ee": torch.tensor([[[0.02, -0.01, 0.05]], [[-0.03, 0.04, 0.02]]]),
+            "r_ee": r_ee,
+            "grip": torch.tensor([[[0.8]], [[0.3]]]),
+        }
+
+    for mode in ("gaussian", "linear"):
+        cfg_m = RoPE3DVlaConfig(
+            dim=128,
+            depth=3,
+            heads=4,
+            text_dim=1,
+            action_horizon=8,
+            conditioning_mode="anchor_point",
+            use_obs_axes=False,
+            use_prev_delta=False,
+            use_log_rho=False,
+            spatial_decay_mode=mode,
+            spatial_decay_scales_m=(0.06, 0.12, 0.20, 0.30),
+            bounded_geom=True,
+            num_registers=4,
+        )
+        model = RoPE3DActionDiT(cfg_m).eval()
+        _activate_zero_init(model)
+        obs0 = _anchor_obs(n_near=32, n_far=0)
+        x_t = torch.randn(2, 8, 10, generator=torch.Generator().manual_seed(5))
+        t = torch.full((2,), 0.4)
+        dp = torch.tensor([1.3, -0.7, 0.22])
+        with torch.inference_mode():
+            v0 = model(obs0, x_t, t)
+            assert float(v0.abs().max()) > 0.05
+            rz = _rz(135.0)
+            obs_rot = {
+                **obs0,
+                "p_scene": obs0["p_scene"] @ rz.T + dp,
+                "n_scene": obs0["n_scene"] @ rz.T,
+                "anchor_pos": obs0["anchor_pos"] @ rz.T + dp,
+                "p_ee": obs0["p_ee"] @ rz.T + dp,
+                "r_ee": torch.einsum("ij,bkjl->bkil", rz, obs0["r_ee"]),
+            }
+            dv = float((v0 - model(obs_rot, x_t, t)).abs().max())
+            assert dv < 1e-5, f"SE(2)+Z violated for mode={mode}: max |dv|={dv}"
+            if mode == "gaussian":
+                obs_far = _anchor_obs(n_near=32, n_far=64)
+                v_far = model(obs_far, x_t, t)
+                far_diff = float((v0 - v_far).abs().max())
+                assert far_diff < 1e-4, f"Far-field invariance violated: {far_diff}"
+                # Verify 2-hop isolation: Prim/Reg queries to Scene keys are strictly -inf.
+                ctx = model._encode_ctx(obs_far)
+                pos_c, rc, vc, pe, sc_m = ctx[1], ctx[2], ctx[3], ctx[4], ctx[5]
+                oh = torch.ones((2, 8), dtype=torch.bool)
+                pos_all = torch.cat((pos_c, pe[:, :1].expand(2, 8, 3)), dim=1)
+                am = model._build_attn_mask(
+                    pos_all,
+                    torch.cat((rc, oh), dim=1),
+                    torch.cat((vc, oh), dim=1),
+                    torch.cat((sc_m, torch.zeros((2, 8), dtype=torch.bool)), dim=1),
+                    torch.float32,
+                )
+                assert am is not None
+                ns_q = ~torch.cat((rc, oh), dim=1)[0]
+                assert bool(torch.isneginf(am[:, :, ns_q, :96]).all())
+
+    # 3. Gradients (fp32 + bf16 CUDA if available) across all ablation configs.
+    for kw in (
+        {
+            "spatial_decay_mode": "gaussian",
+            "spatial_decay_scales_m": (0.06, 0.12, 0.20, 0.30),
+            "bounded_geom": True,
+            "num_registers": 4,
+        },
+        {
+            "spatial_decay_mode": "linear",
+            "spatial_decay_scales_m": (0.06, 0.12, 0.20, 0.30),
+            "bounded_geom": True,
+            "num_registers": 4,
+        },
+        {
+            "spatial_decay_mode": "none",
+            "spatial_decay_scales_m": (),
+            "bounded_geom": True,
+            "num_registers": 4,
+        },
+        {
+            "spatial_decay_mode": "gaussian",
+            "spatial_decay_scales_m": (0.06, 0.12, 0.20, 0.30),
+            "bounded_geom": False,
+            "num_registers": 0,
+        },
+    ):
+        cfg_t = RoPE3DVlaConfig(
+            dim=64,
+            depth=2,
+            heads=4,
+            text_dim=1,
+            action_horizon=8,
+            num_t_samples=2,
+            conditioning_mode="anchor_point",
+            use_obs_axes=False,
+            use_prev_delta=False,
+            use_log_rho=False,
+            **kw,
+        )
+        m_t = RoPE3DActionDiT(cfg_t)
+        obs_t = _anchor_obs(n_near=24, n_far=8)
+        loss, _ = m_t.compute_loss(obs_t, torch.randn(2, 8, 10))
+        assert torch.isfinite(loss)
+        loss.backward()
+        for nm, p in m_t.named_parameters():
+            if p.requires_grad:
+                assert p.grad is not None and torch.isfinite(p.grad).all(), (
+                    f"Bad grad: {nm}"
+                )
+        out_s = m_t.sample_actions(obs_t, num_steps=2)
+        assert out_s.shape == (2, 8, 10) and torch.isfinite(out_s).all()
+
+    # 4. Edge cases: empty scene_valid, use_rope3d=False, points_per_role=2 + bounded_geom.
+    obs_empty = _anchor_obs(n_near=16, n_far=0)
+    obs_empty["scene_valid"] = torch.zeros_like(obs_empty["scene_valid"])
+    cfg_nr = RoPE3DVlaConfig(
+        dim=64,
+        depth=2,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        conditioning_mode="anchor_point",
+        use_rope3d=False,
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        spatial_decay_mode="gaussian",
+        spatial_decay_scales_m=(0.06, 0.12, 0.20, 0.30),
+        bounded_geom=True,
+        num_registers=4,
+    )
+    m_nr = RoPE3DActionDiT(cfg_nr)
+    loss_e, _ = m_nr.compute_loss(obs_empty, torch.randn(2, 8, 10))
+    assert torch.isfinite(loss_e)
+    loss_e.backward()
+
+    cfg_kpr = RoPE3DVlaConfig(
+        dim=64,
+        depth=1,
+        heads=4,
+        text_dim=1,
+        action_horizon=8,
+        conditioning_mode="anchor_point",
+        points_per_role=2,
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        bounded_geom=True,
+        num_registers=2,
+    )
+    obs_kpr = _anchor_obs(n_near=16, n_far=0)
+    obs_kpr["anchor_pos"] = torch.zeros((2, 4, 3))
+    obs_kpr["anchor_pos"][:, 0] = 0.1
+    obs_kpr["anchor_valid"] = torch.tensor(
+        [[True, False, False, False], [True, True, False, False]]
+    )
+    assert torch.isfinite(
+        RoPE3DActionDiT(cfg_kpr).sample_actions(obs_kpr, num_steps=2)
+    ).all()
+
+    # 5. CUDA bf16 autocast parity: amask must stay bf16 (no fp32 promotion / HBM blowup).
+    if torch.cuda.is_available():
+        dev_c = torch.device("cuda:0")
+        m_c = RoPE3DActionDiT(cfg_g).to(dev_c)
+        obs_c = {k: v.to(dev_c) for k, v in _anchor_obs(n_near=24, n_far=8).items()}
+        acts_c = torch.randn(2, 8, 10, device=dev_c)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ctx_c = m_c._encode_ctx(obs_c)
+            oh_c = torch.ones((2, 8), device=dev_c, dtype=torch.bool)
+            am_c = m_c._build_attn_mask(
+                torch.cat((ctx_c[1], ctx_c[4][:, :1].expand(2, 8, 3)), dim=1),
+                torch.cat((ctx_c[2], oh_c), dim=1),
+                torch.cat((ctx_c[3], oh_c), dim=1),
+                torch.cat(
+                    (ctx_c[5], torch.zeros((2, 8), device=dev_c, dtype=torch.bool)),
+                    dim=1,
+                ),
+                torch.get_autocast_dtype("cuda"),
+            )
+            assert am_c is not None and am_c.dtype == torch.bfloat16
+            loss_c, _ = m_c.compute_loss(obs_c, acts_c)
+        assert torch.isfinite(loss_c)
+        loss_c.backward()
+        for nm, p in m_c.named_parameters():
+            if p.requires_grad:
+                assert p.grad is not None and torch.isfinite(p.grad).all(), (
+                    f"Bad CUDA grad: {nm}"
+                )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_c = m_c.sample_actions(obs_c, num_steps=2)
+        assert out_c.shape == (2, 8, 10) and torch.isfinite(out_c).all()
