@@ -2170,7 +2170,7 @@ def test_spatial_decay_bounded_geom_registers_invariance_and_grads() -> None:
             "grip": torch.tensor([[[0.8]], [[0.3]]]),
         }
 
-    for mode in ("gaussian", "linear"):
+    for mode in ("gaussian", "linear", "plateau"):
         cfg_m = RoPE3DVlaConfig(
             dim=128,
             depth=3,
@@ -2206,11 +2206,13 @@ def test_spatial_decay_bounded_geom_registers_invariance_and_grads() -> None:
             }
             dv = float((v0 - model(obs_rot, x_t, t)).abs().max())
             assert dv < 1e-5, f"SE(2)+Z violated for mode={mode}: max |dv|={dv}"
-            if mode == "gaussian":
+            if mode in ("gaussian", "plateau"):
                 obs_far = _anchor_obs(n_near=32, n_far=64)
                 v_far = model(obs_far, x_t, t)
                 far_diff = float((v0 - v_far).abs().max())
-                assert far_diff < 1e-4, f"Far-field invariance violated: {far_diff}"
+                assert far_diff < 1e-4, (
+                    f"Far-field invariance violated ({mode}): {far_diff}"
+                )
                 # Verify 2-hop isolation: Prim/Reg queries to Scene keys are strictly -inf.
                 ctx = model._encode_ctx(obs_far)
                 pos_c, rc, vc, pe, sc_m = ctx[1], ctx[2], ctx[3], ctx[4], ctx[5]
@@ -2226,12 +2228,24 @@ def test_spatial_decay_bounded_geom_registers_invariance_and_grads() -> None:
                 assert am is not None
                 ns_q = ~torch.cat((rc, oh), dim=1)[0]
                 assert bool(torch.isneginf(am[:, :, ns_q, :96]).all())
+                if mode == "plateau":
+                    # Inside r <= scale_h, plateau bias must be exact 0.0 (zero near-field penalty).
+                    d_mat = torch.cdist(pos_all, pos_all)
+                    for hi, sc in enumerate(cfg_m.spatial_decay_scales_m):
+                        near_pair = d_mat[:, :32, :32] <= sc - 1e-4
+                        assert bool((am[:, hi, :32, :32][near_pair] == 0.0).all())
 
     # 3. Gradients (fp32 + bf16 CUDA if available) across all ablation configs.
     for kw in (
         {
             "spatial_decay_mode": "gaussian",
             "spatial_decay_scales_m": (0.06, 0.12, 0.20, 0.30),
+            "bounded_geom": True,
+            "num_registers": 4,
+        },
+        {
+            "spatial_decay_mode": "plateau",
+            "spatial_decay_scales_m": (0.10, 0.16, 0.24, 0.36),
             "bounded_geom": True,
             "num_registers": 4,
         },

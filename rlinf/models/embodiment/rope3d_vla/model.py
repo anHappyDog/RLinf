@@ -138,7 +138,7 @@ class RoPE3DVlaConfig:
             raise ValueError(
                 f"local_radius_m must be finite and >= 0, got {self.local_radius_m!r}"
             )
-        if self.spatial_decay_mode not in ("none", "gaussian", "linear"):
+        if self.spatial_decay_mode not in ("none", "gaussian", "linear", "plateau"):
             raise ValueError(
                 f"Unsupported spatial_decay_mode={self.spatial_decay_mode!r}"
             )
@@ -860,11 +860,13 @@ class RoPE3DActionDiT(nn.Module):
             compute_mode="donot_use_mm_for_euclid_dist",
         ).to(dtype)
         scaled = dist.unsqueeze(1) * self.spatial_decay_inv_scales.to(dtype)
-        bias = (
-            -0.5 * (scaled * scaled)
-            if self.config.spatial_decay_mode == "gaussian"
-            else -scaled
-        )
+        if self.config.spatial_decay_mode == "gaussian":
+            bias = -0.5 * (scaled * scaled)
+        elif self.config.spatial_decay_mode == "plateau":
+            excess = F.relu(scaled - 1.0) * (1.0 / 0.35)
+            bias = -0.5 * (excess * excess)
+        else:
+            bias = -scaled
         decay_pair = pos_mask[:, None, :, None] & sc_all[:, None, None, :]
         bias = torch.where(
             decay_pair, bias, torch.zeros((), device=pos_all.device, dtype=dtype)

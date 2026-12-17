@@ -444,7 +444,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--local-radius-m", type=float, default=0.0)
     ap.add_argument(
         "--spatial-decay-mode",
-        choices=("none", "gaussian", "linear"),
+        choices=("none", "gaussian", "linear", "plateau"),
         default="none",
     )
     ap.add_argument("--spatial-decay-scales-m", type=str, default="")
