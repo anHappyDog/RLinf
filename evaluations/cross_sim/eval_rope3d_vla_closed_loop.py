@@ -1874,70 +1874,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Run closed-loop evaluation and write strict JSON summary."""
-    args = parse_args(argv)
-    if args.env == "maniskill":
-        args.env = "maniskill3"
-    # Resolve all CLI paths before Isaac Sim sessions (RoboLab chdirs into third_party/robolab).
-    for attr in (
-        "ckpt",
-        "out_json",
-        "panel_path",
-        "depth_ckpt",
-        "dinov2_model_path",
-        "vlm_model_path",
-        "text_embed_vlm_path",
-        "vlm_head_profile",
-    ):
-        val = getattr(args, attr, None)
-        if val is not None:
-            setattr(args, attr, Path(val).expanduser().resolve())
-    episodes: list[dict[str, Any]] = []
-    if args.env == "robolab":
-        with robolab_env.RoboLabSession(
-            args.task_suite,
-            seed=args.seed,
-            enable_depth=(args.depth_source == "gt"),
-            rendering_mode="performance",
-        ) as session:
-            agent = RoPE3DClosedLoopAgent(args)
-            episodes = _run_robolab(agent, session)
-    elif args.env == "robodojo":
-        with robodojo_env.RoboDojoFR3Session(
-            args.task_suite,
-            seed=args.seed,
-            enable_depth=(args.depth_source == "gt"),
-            target_hw=(
-                None if args.depth_source == "gt" else robodojo_env.ROBODOJO_TARGET_HW
-            ),
-            rendering_mode="performance",
-        ) as session:
-            agent = RoPE3DClosedLoopAgent(args)
-            episodes = _run_robodojo(agent, session)
-    else:
-        agent = RoPE3DClosedLoopAgent(args)
-        if args.env == "mujoco_dp":
-            episodes = [_run_mujoco_dp(agent, i) for i in range(args.limit)]
-        elif args.env == "maniskill3" and args.task_suite == "stack_cube":
-            cases = [
-                {"case_id": f"ms3_stack_cube_{i:03d}", "seed": int(args.seed) + i}
-                for i in range(args.limit)
-            ]
-            episodes = [_run_ms3_or_libero(agent, c) for c in cases]
-        else:
-            pp = args.panel_path or (
-                g3d.DEFAULT_LIBERO_PANEL
-                if args.env == "libero"
-                else g3d.DEFAULT_MS3_PANEL
-            )
-            panel = json.loads(pp.read_text(encoding="utf-8"))
-            cases = [
-                c
-                for c in panel["cases"]
-                if args.task_suite == "all" or c["suite"] == args.task_suite
-            ][: args.limit]
-            episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+def _write_eval_report(
+    args: argparse.Namespace, episodes: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Assemble and atomically write the closed-loop evaluation report JSON."""
     n_ok = sum(1 for e in episodes if e["success"])
     all_lat = {
         k: [
@@ -1971,6 +1911,75 @@ def main(argv: list[str] | None = None) -> None:
     }
     e3m.save_strict_json(args.out_json, report)
     print(json.dumps({k: v for k, v in report.items() if k != "episodes"}, indent=2))
+    return report
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Run closed-loop evaluation and write strict JSON summary."""
+    args = parse_args(argv)
+    if args.env == "maniskill":
+        args.env = "maniskill3"
+    # Resolve all CLI paths before Isaac Sim sessions (RoboLab chdirs into third_party/robolab).
+    for attr in (
+        "ckpt",
+        "out_json",
+        "panel_path",
+        "depth_ckpt",
+        "dinov2_model_path",
+        "vlm_model_path",
+        "text_embed_vlm_path",
+        "vlm_head_profile",
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            setattr(args, attr, Path(val).expanduser().resolve())
+    episodes: list[dict[str, Any]] = []
+    if args.env == "robolab":
+        with robolab_env.RoboLabSession(
+            args.task_suite,
+            seed=args.seed,
+            enable_depth=(args.depth_source == "gt"),
+            rendering_mode="performance",
+        ) as session:
+            agent = RoPE3DClosedLoopAgent(args)
+            episodes = _run_robolab(agent, session)
+            _write_eval_report(args, episodes)
+        return
+    if args.env == "robodojo":
+        with robodojo_env.RoboDojoFR3Session(
+            args.task_suite,
+            seed=args.seed,
+            enable_depth=(args.depth_source == "gt"),
+            target_hw=(
+                None if args.depth_source == "gt" else robodojo_env.ROBODOJO_TARGET_HW
+            ),
+            rendering_mode="performance",
+        ) as session:
+            agent = RoPE3DClosedLoopAgent(args)
+            episodes = _run_robodojo(agent, session)
+            _write_eval_report(args, episodes)
+        return
+    agent = RoPE3DClosedLoopAgent(args)
+    if args.env == "mujoco_dp":
+        episodes = [_run_mujoco_dp(agent, i) for i in range(args.limit)]
+    elif args.env == "maniskill3" and args.task_suite == "stack_cube":
+        cases = [
+            {"case_id": f"ms3_stack_cube_{i:03d}", "seed": int(args.seed) + i}
+            for i in range(args.limit)
+        ]
+        episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+    else:
+        pp = args.panel_path or (
+            g3d.DEFAULT_LIBERO_PANEL if args.env == "libero" else g3d.DEFAULT_MS3_PANEL
+        )
+        panel = json.loads(pp.read_text(encoding="utf-8"))
+        cases = [
+            c
+            for c in panel["cases"]
+            if args.task_suite == "all" or c["suite"] == args.task_suite
+        ][: args.limit]
+        episodes = [_run_ms3_or_libero(agent, c) for c in cases]
+    _write_eval_report(args, episodes)
 
 
 if __name__ == "__main__":
