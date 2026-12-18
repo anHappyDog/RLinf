@@ -168,8 +168,6 @@ def _compute_libero_t0_points(
             bddl_abs, robot_uid=robot_uid, camera_heights=64, camera_widths=64
         )
         try:
-            sim = env.env.sim
-            base_bid = sim.model.body_name2id("robot0_base")
             for case in group:
                 suite = str(case["suite"])
                 if suite not in bench_cache:
@@ -186,6 +184,8 @@ def _compute_libero_t0_points(
                     settle_steps=10,
                     skip_intermediate_renders=True,
                 )
+                sim = env.env.sim
+                base_bid = sim.model.body_name2id("robot0_base")
                 base_pos = sim.data.body_xpos[base_bid].astype(np.float64)
                 base_rot = sim.data.body_xmat[base_bid].reshape(3, 3).astype(np.float64)
                 cam_entry = _get_libero_camera_info(
