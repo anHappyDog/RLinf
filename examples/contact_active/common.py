@@ -267,7 +267,7 @@ def evaluate_policy(
     *,
     seeds: list[int],
     use_q_guided: bool = False,
-    n_random: int = 24,
+    n_random: int = 0,
     noise_std: float = 0.25,
     hidden_offset_range_mm: tuple[float, float] = (4.0, 4.0),
     dz_offset_range_mm: tuple[float, float] = (0.0, 0.0),

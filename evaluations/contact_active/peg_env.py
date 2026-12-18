@@ -563,7 +563,7 @@ class PegInsertionContactEnv:
         self._prev_pts_valid = np.asarray(fov["pts_valid"], dtype=bool).copy()
 
         metrics = self._privileged_metrics()
-        self._prev_progress_m = float(metrics.pop("_progress_m"))
+        self._prev_progress_m = max(0.0, float(metrics.pop("_progress_m")))
         metrics.pop("_peg_len_m")
         metrics["physics_dr"] = {
             "enabled": use_dr,
@@ -671,9 +671,9 @@ class PegInsertionContactEnv:
         metrics = self._privileged_metrics()
         progress_m = float(metrics.pop("_progress_m"))
         peg_len_m = float(metrics.pop("_peg_len_m"))
-        clipped_prog = float(np.clip(progress_m, -0.03, peg_len_m + 0.02))
-        delta_prog = float(np.clip(clipped_prog - self._prev_progress_m, -0.02, 0.02))
-        self._prev_progress_m = clipped_prog
+        clipped_prog = float(np.clip(progress_m, 0.0, peg_len_m + 0.02))
+        delta_prog = float(np.clip(clipped_prog - self._prev_progress_m, 0.0, 0.02))
+        self._prev_progress_m = max(self._prev_progress_m, clipped_prog)
 
         success = bool(metrics["success"])
         is_grasping = bool(metrics["is_grasping"])
@@ -808,8 +808,8 @@ class PegInsertionContactEnv:
             2: probe_-lat+fwd (-5 mm -Y_ee, then +8 mm axial)
             3: probe_+vert+fwd (+3 mm +Z_ee, then +8 mm axial)
             4: probe_-vert+fwd (-3 mm -Z_ee, then +8 mm axial)
-            5: retract_+lat  (-5 mm axial, then +5 mm +Y_ee)
-            6: retract_-lat  (-5 mm axial, then -5 mm -Y_ee)
+            5: retract_+lat  (-3 mm axial, then +10 mm +Y_ee)
+            6: retract_-lat  (-3 mm axial, then -10 mm -Y_ee)
         """
         return np.array(
             [
@@ -818,8 +818,8 @@ class PegInsertionContactEnv:
                 [0.8, -0.5, 0.0],
                 [0.8, 0.0, 0.3],
                 [0.8, 0.0, -0.3],
-                [-0.5, 0.5, 0.0],
-                [-0.5, -0.5, 0.0],
+                [-0.3, 1.0, 0.0],
+                [-0.3, -1.0, 0.0],
             ],
             dtype=np.float32,
         )

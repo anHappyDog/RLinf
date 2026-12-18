@@ -57,8 +57,16 @@ def _obs_residual_mm(obs: dict[str, np.ndarray]) -> float:
     return float(np.linalg.norm(obs["hist_feat"][last_idx, 6:9]) * 1000.0)
 
 
+def _obs_last_rho(obs: dict[str, np.ndarray]) -> float:
+    hv = obs["hist_valid"]
+    if not np.any(hv):
+        return 1.0
+    last_idx = int(np.nonzero(hv)[0][-1])
+    return float(obs["hist_feat"][last_idx, 12])
+
+
 def _is_blocked(obs: dict[str, np.ndarray]) -> bool:
-    return _obs_residual_mm(obs) > 2.0
+    return _obs_residual_mm(obs) > 2.0 and _obs_last_rho(obs) < 0.45
 
 
 def _boltzmann_sample(scores: np.ndarray, temp: float, rng: np.random.Generator) -> int:
@@ -95,9 +103,6 @@ class CFTrainer:
             for n, p in self.policy.named_parameters()
             if n.startswith(("actor_head.", "actor_log_std"))
         ]
-        self.q_params = list(self.policy.q1_head.parameters()) + list(
-            self.policy.q2_head.parameters()
-        )
         self.critic_opt = torch.optim.Adam(self.critic_params, lr=args.lr)
         self.actor_opt = torch.optim.Adam(self.actor_params, lr=args.lr)
 
@@ -135,7 +140,7 @@ class CFTrainer:
         batch = common.obs_to_batch(obs, self.device)
         if round_idx >= 1 and self.rng.random() < 0.5:
             a0 = self.policy.select_action_q_guided(
-                batch, candidate_actions=self.base_cands_t, n_random=16, noise_std=0.20
+                batch, candidate_actions=self.base_cands_t, n_random=0
             )[0]
         else:
             a0 = self.policy.actor_mean(common.encode_obs(self.policy, batch))[0]
@@ -161,22 +166,22 @@ class CFTrainer:
     ) -> int:
         k_n = len(rewards)
         if round_idx == 0:
-            if self.args.task == "peg" and ep_step == 0:
+            if ep_step == 0:
                 blocked = [
                     k
                     for k in range(k_n)
-                    if (not ep_ends[k]) and _obs_residual_mm(next_obs[k]) > 2.0
+                    if (not ep_ends[k]) and _is_blocked(next_obs[k])
                 ]
-                if blocked and self.rng.random() < 0.5:
+                if blocked and self.rng.random() < 0.40:
                     return int(self.rng.choice(blocked))
-            if self.rng.random() < 0.15:
+            if ep_step <= 1 and self.rng.random() < 0.15:
                 return int(self.rng.integers(0, k_n))
-            return _boltzmann_sample(rewards, 0.5, self.rng)
-        if self.rng.random() < 0.20:
+            return _boltzmann_sample(rewards, 0.20, self.rng)
+        if ep_step <= 1 and self.rng.random() < 0.10:
             return int(self.rng.integers(0, k_n))
         v_n = self._estimate_next_v(self.policy, next_obs).cpu().numpy()
         scores = rewards + self.args.gamma * (1.0 - terminated.astype(np.float32)) * v_n
-        return _boltzmann_sample(scores, 0.5, self.rng)
+        return _boltzmann_sample(scores, 0.15, self.rng)
 
     def _update_step(self) -> dict[str, float]:
         n = len(self.groups)
@@ -236,10 +241,13 @@ class CFTrainer:
         with torch.no_grad():
             z_det = common.encode_obs(self.policy, obs_b)
         vf = valid_k.float()
-        y_mean = (targets_k * vf).sum(-1, keepdim=True) / vf.sum(
-            -1, keepdim=True
-        ).clamp_min(1.0)
-        adv = ((targets_k - y_mean) / self.args.awr_temp).masked_fill(~valid_k, -1e9)
+        v_cnt = vf.sum(-1, keepdim=True).clamp_min(1.0)
+        y_mean = (targets_k * vf).sum(-1, keepdim=True) / v_cnt
+        y_var = (((targets_k - y_mean).pow(2)) * vf).sum(-1, keepdim=True) / v_cnt
+        y_std = y_var.sqrt().clamp_min(0.05)
+        adv = ((targets_k - y_mean) / (y_std * self.args.awr_temp)).masked_fill(
+            ~valid_k, -1e9
+        )
         w = torch.softmax(adv, dim=-1) * vf
         w = w / w.sum(-1, keepdim=True).clamp_min(1e-8)
 
@@ -248,18 +256,10 @@ class CFTrainer:
         multi = (valid_k.sum(dim=-1) >= 2).float()
         awr_loss = ((w * mse_k).sum(dim=-1) * multi).sum() / multi.sum().clamp_min(1.0)
 
-        for p in self.q_params:
-            p.requires_grad_(False)
-        try:
-            q1_a, q2_a = self.policy.q_values(z_det, act_mean)
-            q_max_loss = -torch.minimum(q1_a, q2_a).mean()
-            self.actor_opt.zero_grad(set_to_none=True)
-            (awr_loss + 0.15 * q_max_loss).backward()
-            torch.nn.utils.clip_grad_norm_(self.actor_params, 1.0)
-            self.actor_opt.step()
-        finally:
-            for p in self.q_params:
-                p.requires_grad_(True)
+        self.actor_opt.zero_grad(set_to_none=True)
+        awr_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.actor_params, 1.0)
+        self.actor_opt.step()
 
         with torch.no_grad():
             for p, tp in zip(
@@ -271,7 +271,7 @@ class CFTrainer:
             "td_loss": float(cf_loss["td_loss"].item()),
             "contrast_loss": float(cf_loss["contrast_loss"].item()),
             "awr_loss": float(awr_loss.item()),
-            "q_max_loss": float(q_max_loss.item()),
+            "q_max_loss": 0.0,
             "q_mean": float(cf_loss["q_mean"].item()),
         }
 
@@ -302,7 +302,7 @@ class CFTrainer:
                 self.base_cands, dtype=torch.float32, device=self.device
             )
             env_steps, round_idx, ms_idx, ep_idx, ep_fin = 0, 0, 0, 0, 0
-            ep_done, ep_step = True, 0
+            ep_done, ep_step, ep_branches = True, 0, 0
             obs: dict[str, np.ndarray] = {}
 
             while env_steps < args.budget_steps:
@@ -320,11 +320,20 @@ class CFTrainer:
                             30000 + args.seed * 100000 + ep_idx,
                             randomize_physics=True,
                         )
-                        ep_idx, ep_step, ep_done = ep_idx + 1, 0, False
+                        ep_idx, ep_step, ep_branches, ep_done = (
+                            ep_idx + 1,
+                            0,
+                            0,
+                            False,
+                        )
 
                     rem = round_tgt - env_steps
-                    want_branch = (
-                        ep_step in (0, 1)
+                    under_cap = (
+                        args.max_branches_per_ep <= 0
+                        or ep_branches < args.max_branches_per_ep
+                    )
+                    want_branch = under_cap and (
+                        ep_step == 0
                         or _is_blocked(obs)
                         or self.rng.random() < args.branch_prob
                     )
@@ -353,6 +362,7 @@ class CFTrainer:
                             CFGroup(obs, acts_k, rews_k, n_obs_k, term_k)
                         )
                         self.num_branched += 1
+                        ep_branches += 1
                         ks = self._pick_branch(
                             round_idx, ep_step, rews_k, term_k, ep_ends_k, n_obs_k
                         )
@@ -363,20 +373,25 @@ class CFTrainer:
                             obs = env.restore_state(post_snaps[ks])
                             ep_step += 1
                     else:
-                        noise = 0.15 - 0.10 * (
+                        noise = 0.12 - 0.08 * (
                             env_steps / float(max(1, args.budget_steps))
                         )
                         with torch.no_grad():
-                            a_m = (
-                                self.policy.actor_mean(
-                                    common.encode_obs(
-                                        self.policy,
-                                        common.obs_to_batch(obs, self.device),
-                                    )
-                                )[0]
-                                .cpu()
-                                .numpy()
-                            )
+                            batch = common.obs_to_batch(obs, self.device)
+                            if round_idx >= 1:
+                                a_m = (
+                                    self.policy.select_action_q_guided(
+                                        batch,
+                                        candidate_actions=self.base_cands_t,
+                                        n_random=0,
+                                    )[0]
+                                    .cpu()
+                                    .numpy()
+                                )
+                            else:
+                                a_m = self.base_cands[
+                                    int(self.rng.integers(0, len(self.base_cands)))
+                                ]
                         act = np.clip(
                             a_m + self.rng.normal(0.0, noise, size=self.act_dim),
                             -1.0,
@@ -518,6 +533,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--tau", type=float, default=0.01)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--branch-prob", type=float, default=0.5)
+    p.add_argument("--max-branches-per-ep", type=int, default=0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eval-episodes", type=int, default=20)
     p.add_argument("--init-ckpt", type=Path, default=None)
