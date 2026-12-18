@@ -97,6 +97,7 @@ class FSDPModelManager:
             )
 
         self.optimizer_steps = 0
+        self._last_optimizer_step_skipped = False
         self.critic_warmup_steps = 0
         if self._cfg.get("optim", {}).get(
             "critic_warmup_steps", None
@@ -466,17 +467,19 @@ class FSDPModelManager:
         Returns:
             A tuple of (grad_norm, lr_list), lr_list contains learning rates for all param groups.
         """
-        self.optimizer_steps += 1
         self.grad_scaler.unscale_(self.optimizer)
         grad_norm = self._strategy.clip_grad_norm_(
             model=self.model,
         )
+        is_finite = bool(torch.isfinite(torch.as_tensor(grad_norm)))
+        self._last_optimizer_step_skipped = not is_finite
 
-        if not torch.isfinite(torch.as_tensor(grad_norm)):
+        if not is_finite:
             self._logger.warning(
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
         else:
+            self.optimizer_steps += 1
             self.grad_scaler.step(optimizer=self.optimizer)
 
         self.grad_scaler.update()

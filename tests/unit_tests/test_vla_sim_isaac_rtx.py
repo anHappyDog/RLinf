@@ -30,13 +30,18 @@ _BASE_DIR = Path(os.environ.get("VLA_SIM_BASE_DIR", "/mnt/public/daibo"))
 _FR3_XML = Path(
     os.environ.get(
         "VLA_SIM_FR3_MODEL_XML",
-        str(_BASE_DIR / "results/pickup_standard_eval_smoke_20261123T172922/franka_assets/model.xml"),
+        str(
+            _BASE_DIR
+            / "results/pickup_standard_eval_smoke_20261123T172922/franka_assets/model.xml"
+        ),
     )
 )
 _GRIPPER_LUT = Path(
     os.environ.get(
         "VLA_SIM_GRIPPER_LUT_NPZ",
-        str(_BASE_DIR / "pickup/data-generation/fixed-scene/molmo_gripper_geometry.npz"),
+        str(
+            _BASE_DIR / "pickup/data-generation/fixed-scene/molmo_gripper_geometry.npz"
+        ),
     )
 )
 _ASSETS_JSON = Path(
@@ -160,7 +165,9 @@ def test_protocol_abstract_uds_framing_and_rgb_batch_roundtrip():
                 hdr, body = recv_message(conn)
                 received["hdr"] = hdr
                 received["body"] = body
-                send_message(conn, {"status": "ok", "items_meta": hdr["items_meta"]}, body)
+                send_message(
+                    conn, {"status": "ok", "items_meta": hdr["items_meta"]}, body
+                )
         finally:
             srv.close()
 
@@ -199,8 +206,12 @@ def test_protocol_abstract_uds_framing_and_rgb_batch_roundtrip():
         s1.close()
 
 
-@pytest.mark.skipif(not _REAL_ASSETS_AVAILABLE, reason="Real MuJoCo D13/FR3 assets not present")
-def test_protocol_extract_scene_manifest_and_frame_pose_on_real_mujoco_scene(tmp_path: Path):
+@pytest.mark.skipif(
+    not _REAL_ASSETS_AVAILABLE, reason="Real MuJoCo D13/FR3 assets not present"
+)
+def test_protocol_extract_scene_manifest_and_frame_pose_on_real_mujoco_scene(
+    tmp_path: Path,
+):
     from evaluations.vla_sim.panel import generate_panel, reconstruct_case_world
     from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
         extract_frame_pose_state,
@@ -232,7 +243,9 @@ def test_protocol_extract_scene_manifest_and_frame_pose_on_real_mujoco_scene(tmp
             )
             gids = [g["gid"] for g in manifest["geoms"]]
             assert len(gids) > 0
-            assert len(gids) == len(set(gids)), "Every visual geom must have a unique gid"
+            assert len(gids) == len(set(gids)), (
+                "Every visual geom must have a unique gid"
+            )
             assert isinstance(manifest["desk_dz"], float)
             for g in manifest["geoms"]:
                 if g["mesh_npz_path"] is not None:
@@ -248,11 +261,16 @@ def test_protocol_extract_scene_manifest_and_frame_pose_on_real_mujoco_scene(tmp
                 render_size=(624, 352),
                 cams=2,
             )
-            assert set(frame_state["cameras"].keys()) == {"base_0_rgb", "left_wrist_0_rgb"}
+            assert set(frame_state["cameras"].keys()) == {
+                "base_0_rgb",
+                "left_wrist_0_rgb",
+            }
             assert len(frame_state["arm_qpos"]) == ctx["scene"].embodiment.arm_dof
             assert len(frame_state["geom_poses"]) == len(gids)
             encoded_len = len(json.dumps(frame_state).encode("utf-8"))
-            assert encoded_len < 16_384, f"FramePoseState unexpectedly large: {encoded_len} bytes"
+            assert encoded_len < 16_384, (
+                f"FramePoseState unexpectedly large: {encoded_len} bytes"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -274,8 +292,12 @@ def test_episode_session_render_observations_false_and_manifest_once(
     manifest_calls: list[dict[str, Any]] = []
     frame_calls: list[dict[str, Any]] = []
 
-    def _fake_manifest(w: Any, *, scene_id: str, asset_cache_dir: str | Path) -> dict[str, Any]:
-        manifest_calls.append({"scene_id": scene_id, "asset_cache_dir": str(asset_cache_dir)})
+    def _fake_manifest(
+        w: Any, *, scene_id: str, asset_cache_dir: str | Path
+    ) -> dict[str, Any]:
+        manifest_calls.append(
+            {"scene_id": scene_id, "asset_cache_dir": str(asset_cache_dir)}
+        )
         return {"scene_id": scene_id, "desk_dz": 0.01, "geoms": []}
 
     def _fake_frame(
@@ -572,7 +594,9 @@ def test_rtx_blackout_and_save_video_slot_isolation(
 
     written_videos: dict[str, list[dict[str, np.ndarray]]] = {}
 
-    def _fake_write_video(frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4) -> None:
+    def _fake_write_video(
+        frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4
+    ) -> None:
         written_videos[out_path.name] = [
             {k: v.copy() for k, v in f.items()} for f in frames
         ]
@@ -661,7 +685,10 @@ def test_rtx_blackout_and_save_video_slot_isolation(
     assert len(written_videos["case_C.mp4"]) == 1
     assert int(written_videos["case_C.mp4"][0]["base_0_rgb"][0, 0, 0]) == 55
     assert len(written_videos["case_B.mp4"]) == 2
-    assert [int(f["base_0_rgb"][0, 0, 0]) for f in written_videos["case_B.mp4"]] == [33, 77]
+    assert [int(f["base_0_rgb"][0, 0, 0]) for f in written_videos["case_B.mp4"]] == [
+        33,
+        77,
+    ]
 
     # When save_video=False & blackout_external=True, skipped base_0_rgb is zero-filled cleanly
     obs_no_vid: dict[str, Any] = {}
@@ -924,7 +951,9 @@ if __name__ == "__main__":
 """
 
 
-def test_isaac_rtx_renderer_pool_parallel_fanout_order_error_and_shutdown(tmp_path: Path):
+def test_isaac_rtx_renderer_pool_parallel_fanout_order_error_and_shutdown(
+    tmp_path: Path,
+):
     from evaluations.vla_sim.renderers.isaac_rtx_client import IsaacRtxRendererPool
 
     mock_script = tmp_path / "mock_rtx_server.py"
@@ -966,7 +995,11 @@ def test_isaac_rtx_renderer_pool_parallel_fanout_order_error_and_shutdown(tmp_pa
                 "gripper_driver_rad": 0.0,
                 "geom_poses": [],
                 "cameras": cam_spec,
-                "scene_manifest": {"scene_id": f"case_{s}__0", "desk_dz": 0.0, "geoms": []}
+                "scene_manifest": {
+                    "scene_id": f"case_{s}__0",
+                    "desk_dz": 0.0,
+                    "geoms": [],
+                }
                 if s in (0, 3)
                 else None,
             }
@@ -1018,6 +1051,7 @@ def test_isaac_rtx_renderer_pool_parallel_fanout_order_error_and_shutdown(tmp_pa
 def test_export_mujoco_texture_atomic_tints_by_mat_rgba(tmp_path: Path):
     """Gate-1 Guardrail #2: exported receptacle textures multiply RGB by mat_rgba[:3] and hash it."""
     from PIL import Image
+
     from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
         _export_mujoco_texture_atomic,
     )
@@ -1041,8 +1075,12 @@ def test_export_mujoco_texture_atomic_tints_by_mat_rgba(tmp_path: Path):
     assert blue_path != red_path
     blue_rgb = np.asarray(Image.open(blue_path), dtype=np.uint8)
     red_rgb = np.asarray(Image.open(red_path), dtype=np.uint8)
-    np.testing.assert_array_equal(blue_rgb[0, 0], np.array([20, 40, 180], dtype=np.uint8))
-    np.testing.assert_array_equal(red_rgb[0, 0], np.array([180, 20, 20], dtype=np.uint8))
+    np.testing.assert_array_equal(
+        blue_rgb[0, 0], np.array([20, 40, 180], dtype=np.uint8)
+    )
+    np.testing.assert_array_equal(
+        red_rgb[0, 0], np.array([180, 20, 20], dtype=np.uint8)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1058,7 +1096,9 @@ def test_isaac_rtx_cameras_split_base_and_wrist_policy_and_video(
     from evaluations.vla_sim.renderers import isaac_rtx_protocol as proto
     from evaluations.vla_sim.rollout import EpisodeSession
 
-    def _fake_manifest(w: Any, *, scene_id: str, asset_cache_dir: str | Path) -> dict[str, Any]:
+    def _fake_manifest(
+        w: Any, *, scene_id: str, asset_cache_dir: str | Path
+    ) -> dict[str, Any]:
         return {"scene_id": scene_id, "desk_dz": 0.0, "geoms": []}
 
     def _fake_frame(
@@ -1104,7 +1144,9 @@ def test_isaac_rtx_cameras_split_base_and_wrist_policy_and_video(
                 "left_wrist_0_rgb": 61,
             }
 
-        def render_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, np.ndarray]]:
+        def render_batch(
+            self, requests: list[dict[str, Any]]
+        ) -> list[dict[str, np.ndarray]]:
             out: list[dict[str, np.ndarray]] = []
             for req in requests:
                 cams_dict = req.get("cameras") or {}
@@ -1113,14 +1155,22 @@ def test_isaac_rtx_cameras_split_base_and_wrist_policy_and_video(
                 for slot, ccfg in cams_dict.items():
                     w = int(ccfg["width"])
                     h = int(ccfg["height"])
-                    frames[slot] = np.full((h, w, 3), self._rtx_values[slot], dtype=np.uint8)
+                    frames[slot] = np.full(
+                        (h, w, 3), self._rtx_values[slot], dtype=np.uint8
+                    )
                 out.append(frames)
             return out
 
     # _DummySimWorld.render_rgb returns: primary=200, wrist=123, auxiliary=77.
     # _MockRtxPool returns: base_0_rgb=51, base_1_rgb=52, left_wrist_0_rgb=61.
     cases = [
-        ("base", 2, ["robot_0/calibrated_wrist"], {"base_0_rgb"}, {"base_0_rgb": 51, "left_wrist_0_rgb": 123}),
+        (
+            "base",
+            2,
+            ["robot_0/calibrated_wrist"],
+            {"base_0_rgb"},
+            {"base_0_rgb": 51, "left_wrist_0_rgb": 123},
+        ),
         (
             "base",
             3,
@@ -1128,7 +1178,13 @@ def test_isaac_rtx_cameras_split_base_and_wrist_policy_and_video(
             {"base_0_rgb", "base_1_rgb"},
             {"base_0_rgb": 51, "left_wrist_0_rgb": 123, "base_1_rgb": 52},
         ),
-        ("wrist", 2, ["calibrated_external"], {"left_wrist_0_rgb"}, {"base_0_rgb": 200, "left_wrist_0_rgb": 61}),
+        (
+            "wrist",
+            2,
+            ["calibrated_external"],
+            {"left_wrist_0_rgb"},
+            {"base_0_rgb": 200, "left_wrist_0_rgb": 61},
+        ),
         (
             "wrist",
             3,
@@ -1227,7 +1283,9 @@ def test_isaac_rtx_cameras_split_base_and_wrist_policy_and_video(
 
     pool_bo = _MockRtxPool()
     rs_bo = obs_bo.pop("render_state")
-    rendered_bo = pool_bo.render_batch([dict(rs_bo["frame_state"], slot_idx=0, slot_id=0)])
+    rendered_bo = pool_bo.render_batch(
+        [dict(rs_bo["frame_state"], slot_idx=0, slot_id=0)]
+    )
     assert pool_bo.requested_camera_sets == [{"base_0_rgb"}]
 
     svf_bo: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
@@ -1490,7 +1548,9 @@ def test_rtx_render_size_propagation_and_cli_validation(
 
     seen_render_sizes: list[tuple[int, int]] = []
 
-    def _fake_manifest(w: Any, *, scene_id: str, asset_cache_dir: str | Path) -> dict[str, Any]:
+    def _fake_manifest(
+        w: Any, *, scene_id: str, asset_cache_dir: str | Path
+    ) -> dict[str, Any]:
         return {"scene_id": scene_id, "desk_dz": 0.0, "geoms": []}
 
     def _fake_frame(
@@ -1564,7 +1624,15 @@ def test_rtx_render_size_propagation_and_cli_validation(
     # CLI flags defaults & overrides
     parser = eval_mod.build_parser()
     defaults = parser.parse_args(
-        ["run", "--model", "/tmp/m", "--panel", "/tmp/p.json", "--output", "/tmp/o.json"]
+        [
+            "run",
+            "--model",
+            "/tmp/m",
+            "--panel",
+            "/tmp/p.json",
+            "--output",
+            "/tmp/o.json",
+        ]
     )
     assert defaults.isaac_render_width == 0
     assert defaults.isaac_render_height == 0
@@ -1697,7 +1765,9 @@ def test_partition_remote_gpus_disjoint_and_eval_wiring(
     assert len(flat) == len(set(flat)) == 5
 
     assert eval_mod.partition_remote_gpus(["0"], ["0", "1"]) == [("0", "1")]
-    assert eval_mod.partition_remote_gpus(["0", "1", "2"], ["0", "2", "3", "6", "7"]) == [
+    assert eval_mod.partition_remote_gpus(
+        ["0", "1", "2"], ["0", "2", "3", "6", "7"]
+    ) == [
         ("0",),
         ("2", "3"),
         ("6", "7"),
@@ -1962,7 +2032,10 @@ def test_remote_tcp_server_ping_probe_stdin_eof_and_pool_roundtrip(
     import time
 
     from evaluations.vla_sim.renderers.isaac_rtx_client import IsaacRtxRendererPool
-    from evaluations.vla_sim.renderers.isaac_rtx_protocol import recv_message, send_message
+    from evaluations.vla_sim.renderers.isaac_rtx_protocol import (
+        recv_message,
+        send_message,
+    )
 
     mock_tcp_script = tmp_path / "mock_tcp_server.py"
     mock_tcp_script.write_text(_MOCK_TCP_SERVER_CODE, encoding="utf-8")
@@ -2047,10 +2120,7 @@ def test_remote_tcp_server_ping_probe_stdin_eof_and_pool_roundtrip(
     fake_bin.mkdir(parents=True, exist_ok=True)
     fake_ssh = fake_bin / "ssh"
     fake_ssh.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        'cmd="${!#}"\n'
-        'exec bash -c "$cmd"\n',
+        '#!/usr/bin/env bash\nset -euo pipefail\ncmd="${!#}"\nexec bash -c "$cmd"\n',
         encoding="utf-8",
     )
     fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -2137,7 +2207,9 @@ def test_remote_tcp_server_ping_probe_stdin_eof_and_pool_roundtrip(
         pool.render_batch([{"slot_idx": 0, "scene_id": "x", "cameras": {}}])
 
     # Remote launch script must align cache env vars with seeded $WDIR/cache/{omni,cuda,warp}
-    from evaluations.vla_sim.renderers.isaac_rtx_client import _build_remote_launch_script
+    from evaluations.vla_sim.renderers.isaac_rtx_client import (
+        _build_remote_launch_script,
+    )
 
     script = _build_remote_launch_script(
         cache_dir=cache_dir,
@@ -2165,7 +2237,9 @@ def test_remote_tcp_server_ping_probe_stdin_eof_and_pool_roundtrip(
         self._asset_probe_path.unlink(missing_ok=True)
         orig_wait_ready(self)
 
-    monkeypatch.setattr(IsaacRtxRendererPool, "_wait_for_workers_ready", _unlink_probe_then_wait)
+    monkeypatch.setattr(
+        IsaacRtxRendererPool, "_wait_for_workers_ready", _unlink_probe_then_wait
+    )
     with pytest.raises(RuntimeError, match="failed shared-storage probe"):
         IsaacRtxRendererPool(
             phys_gpu_id="0",
@@ -2192,7 +2266,6 @@ def test_remote_tcp_server_ping_probe_stdin_eof_and_pool_roundtrip(
 
 def test_two_wave_pipeline_bit_exact_parity_empty_wave_and_exception_teardown():
     """Upgrade 3: 2-wave vs 1-wave bit-exact parity, empty obs_slots wave, and exception teardown order."""
-    import threading
     import time
 
     from evaluations.vla_sim import eval as eval_mod
@@ -2256,7 +2329,9 @@ def test_two_wave_pipeline_bit_exact_parity_empty_wave_and_exception_teardown():
                             "render_size": [32, 24],
                             "pixel_val": val,
                         },
-                        "scene_manifest": {"scene_id": f"{cid}__0"} if self._gen == 0 else None,
+                        "scene_manifest": {"scene_id": f"{cid}__0"}
+                        if self._gen == 0
+                        else None,
                     },
                 },
             }
@@ -2271,12 +2346,16 @@ def test_two_wave_pipeline_bit_exact_parity_empty_wave_and_exception_teardown():
             self.closed = True
 
     class _MockRtxPool:
-        def __init__(self, *, slow_s: float = 0.0, events: list[str] | None = None) -> None:
+        def __init__(
+            self, *, slow_s: float = 0.0, events: list[str] | None = None
+        ) -> None:
             self.batches_seen: list[list[int]] = []
             self._slow_s = slow_s
             self._events = events
 
-        def render_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, np.ndarray]]:
+        def render_batch(
+            self, requests: list[dict[str, Any]]
+        ) -> list[dict[str, np.ndarray]]:
             self.batches_seen.append([int(r["slot_idx"]) for r in requests])
             if self._slow_s > 0:
                 time.sleep(self._slow_s)
@@ -2288,7 +2367,9 @@ def test_two_wave_pipeline_bit_exact_parity_empty_wave_and_exception_teardown():
                 out.append(
                     {
                         "base_0_rgb": np.full((24, 32, 3), v, dtype=np.uint8),
-                        "left_wrist_0_rgb": np.full((24, 32, 3), (v + 7) % 256, dtype=np.uint8),
+                        "left_wrist_0_rgb": np.full(
+                            (24, 32, 3), (v + 7) % 256, dtype=np.uint8
+                        ),
                     }
                 )
             return out
@@ -2429,6 +2510,7 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
 ):
     """Upgrade 2: persistent worker boots IsaacRtxRendererPool ONCE across 2 ckpts with distinct session_cfg/video_dir."""
     import queue as pyqueue
+
     import torch
 
     from evaluations.vla_sim import eval as eval_mod
@@ -2446,7 +2528,9 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
         def __init__(self, **kwargs: Any) -> None:
             rtx_init_calls.append(dict(kwargs))
 
-        def render_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, np.ndarray]]:
+        def render_batch(
+            self, requests: list[dict[str, Any]]
+        ) -> list[dict[str, np.ndarray]]:
             return [
                 {
                     "base_0_rgb": np.full((24, 32, 3), 42, dtype=np.uint8),
@@ -2484,7 +2568,9 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
                                 "scene_id": f"{self._case['case_id']}__0",
                                 "render_size": [32, 24],
                             },
-                            "scene_manifest": {"scene_id": f"{self._case['case_id']}__0"},
+                            "scene_manifest": {
+                                "scene_id": f"{self._case['case_id']}__0"
+                            },
                         },
                     },
                 }
@@ -2531,11 +2617,17 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
             pass
 
     def _fake_spawn_env_children(
-        phys_gpu_id: str, n_envs: int, worker_cfg: dict[str, Any], *, needs_mujoco_egl: bool
+        phys_gpu_id: str,
+        n_envs: int,
+        worker_cfg: dict[str, Any],
+        *,
+        needs_mujoco_egl: bool,
     ) -> tuple[list[Any], list[Any]]:
         nonlocal spawn_env_calls
         spawn_env_calls += 1
-        return [_DummyChildProc() for _ in range(n_envs)], [_FakeEnvConn() for _ in range(n_envs)]
+        return [_DummyChildProc() for _ in range(n_envs)], [
+            _FakeEnvConn() for _ in range(n_envs)
+        ]
 
     class _FakePolicy:
         def __init__(self, model_path: str, **kwargs: Any) -> None:
@@ -2554,11 +2646,20 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
             }
 
         def predict_batch(
-            self, obs_list: list[Any], case_ids: list[str], gens: list[int], *, eval_seed: int = 0
+            self,
+            obs_list: list[Any],
+            case_ids: list[str],
+            gens: list[int],
+            *,
+            eval_seed: int = 0,
         ) -> np.ndarray:
-            return np.zeros((len(obs_list), self.action_horizon, self.action_dim), dtype=np.float32)
+            return np.zeros(
+                (len(obs_list), self.action_horizon, self.action_dim), dtype=np.float32
+            )
 
-    def _fake_write_video(frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4) -> None:
+    def _fake_write_video(
+        frames: list[dict[str, np.ndarray]], out_path: Path, fps: int = 4
+    ) -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(b"MP4")
         videos_written.append(out_path)
@@ -2620,14 +2721,22 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
     job_q.put(
         {
             "job_id": "ckpt1",
-            "model_cfg": {**base_cfg, "model_path": str(tmp_path / "ckpt1"), "video_dir": str(vid_dir_1)},
+            "model_cfg": {
+                **base_cfg,
+                "model_path": str(tmp_path / "ckpt1"),
+                "video_dir": str(vid_dir_1),
+            },
             "cases": cases,
         }
     )
     job_q.put(
         {
             "job_id": "ckpt2",
-            "model_cfg": {**base_cfg, "model_path": str(tmp_path / "ckpt2"), "video_dir": str(vid_dir_2)},
+            "model_cfg": {
+                **base_cfg,
+                "model_path": str(tmp_path / "ckpt2"),
+                "video_dir": str(vid_dir_2),
+            },
             "cases": cases,
         }
     )
@@ -2647,8 +2756,16 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
     assert rtx_init_calls[0]["render_size"] == (400, 224)
     assert spawn_env_calls == 1
     assert rtx_close_calls == 1
+    # ckpt1 -> ckpt2 has a different model signature (1 reset before ckpt2) + 1 reset on shutdown
     assert dynamo_resets == 2
-    assert cleanup_order[:4] == ["dynamo_reset", "empty_cache", "dynamo_reset", "empty_cache"]
+    assert cleanup_order == [
+        "empty_cache",
+        "dynamo_reset",
+        "empty_cache",
+        "empty_cache",
+        "dynamo_reset",
+        "empty_cache",
+    ]
     with pytest.raises(ValueError, match="Duplicate GPU IDs"):
         eval_mod.partition_remote_gpus(["1"], ["0", "00"])
     with pytest.raises(ValueError, match="Non-integer GPU ID"):
@@ -2657,10 +2774,16 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
     # Distinct session_cfg and distinct video directories per checkpoint
     ckpt1_cfgs = [cfg for _, cfg in received_session_cfgs[:2]]
     ckpt2_cfgs = [cfg for _, cfg in received_session_cfgs[2:]]
-    assert all(c["action_representation"] == "ee_local_delta_pose6d" for c in ckpt1_cfgs)
-    assert all(c["action_dim"] == 10 and c["video_dir"] == str(vid_dir_1) for c in ckpt1_cfgs)
+    assert all(
+        c["action_representation"] == "ee_local_delta_pose6d" for c in ckpt1_cfgs
+    )
+    assert all(
+        c["action_dim"] == 10 and c["video_dir"] == str(vid_dir_1) for c in ckpt1_cfgs
+    )
     assert all(c["action_representation"] == "absolute" for c in ckpt2_cfgs)
-    assert all(c["action_dim"] == 8 and c["video_dir"] == str(vid_dir_2) for c in ckpt2_cfgs)
+    assert all(
+        c["action_dim"] == 8 and c["video_dir"] == str(vid_dir_2) for c in ckpt2_cfgs
+    )
 
     assert sorted(p.parent for p in videos_written) == sorted(
         [vid_dir_1, vid_dir_1, vid_dir_2, vid_dir_2]
@@ -2690,7 +2813,9 @@ def test_persistent_gpu_worker_reuses_rtx_pool_across_ckpts_and_skip_existing(
     def _forbid_persistent(**kwargs: Any) -> Any:
         nonlocal booted
         booted = True
-        raise AssertionError("Persistent pool should not boot when all specs are skipped")
+        raise AssertionError(
+            "Persistent pool should not boot when all specs are skipped"
+        )
 
     monkeypatch.setattr(eval_mod, "evaluate_models_persistent", _forbid_persistent)
     parser = eval_mod.build_parser()
@@ -2825,3 +2950,385 @@ def test_remote_ssh_tunnel_flags_driver_lib_and_preserves_synced_mesh_probe(
 
     # Non-ephemeral synced mesh must NEVER be unlinked by close().
     assert synced_mesh.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 7. Infrastructure Correctness & Speedup Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_iter_visual_geom_ids_preserves_non_worldbody_receptacle_walls():
+    """_SKIP_NAME_TOKENS only filters worldbody (bid==0), never dynamic box/bowl walls."""
+    from evaluations.vla_sim.renderers.isaac_rtx_protocol import _iter_visual_geom_ids
+
+    class _FakeMj:
+        class mjtGeom:
+            mjGEOM_PLANE = 0
+            mjGEOM_SPHERE = 2
+            mjGEOM_CAPSULE = 3
+            mjGEOM_CYLINDER = 5
+            mjGEOM_BOX = 6
+            mjGEOM_MESH = 7
+
+    # (gid, group, bodyid, body_name, geom_name, gtype)
+    specs = [
+        (0, 0, 0, "world", "table", _FakeMj.mjtGeom.mjGEOM_BOX),
+        (1, 0, 0, "world", "workcell_wall_back", _FakeMj.mjtGeom.mjGEOM_BOX),
+        (2, 0, 0, "world", "room_floor", _FakeMj.mjtGeom.mjGEOM_BOX),
+        (3, 0, 0, "world", "support_pad", _FakeMj.mjtGeom.mjGEOM_BOX),
+        (4, 0, 1, "robot_0/link1", "arm_vis", _FakeMj.mjtGeom.mjGEOM_MESH),
+        (5, 0, 2, "receptacle_0", "tray_wall_px", _FakeMj.mjtGeom.mjGEOM_BOX),
+        (6, 0, 2, "receptacle_0", "tray_wall_nx", _FakeMj.mjtGeom.mjGEOM_BOX),
+        (7, 0, 3, "bowl_0", "bowl_wall_0", _FakeMj.mjtGeom.mjGEOM_CYLINDER),
+        (8, 0, 4, "item_0", "red_cube", _FakeMj.mjtGeom.mjGEOM_BOX),
+    ]
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.ngeom = len(specs)
+            self.geom_group = [s[1] for s in specs]
+            self.geom_bodyid = [s[2] for s in specs]
+            self.geom_type = [s[5] for s in specs]
+            self._bodies = {s[2]: SimpleNamespace(name=s[3]) for s in specs}
+            self._geoms = {s[0]: SimpleNamespace(name=s[4]) for s in specs}
+
+        def body(self, bid: int) -> Any:
+            return self._bodies[bid]
+
+        def geom(self, gid: int) -> Any:
+            return self._geoms[gid]
+
+    kept = _iter_visual_geom_ids(_FakeModel(), _FakeMj)
+    # Skips worldbody table(0), workcell_wall_back(1), room_floor(2), and robot(4).
+    # Keeps worldbody support_pad(3) and ALL non-worldbody receptacle/bowl walls(5,6,7) + item(8).
+    assert kept == [3, 5, 6, 7, 8]
+
+
+def test_local_watchdog_ssh_tunnel_bind_and_wave_aligned_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify local --exit-on-stdin-eof + PIPE, non-loopback tunnel 127.0.0.1 bind, and 2-wave mapping."""
+    import subprocess
+
+    from evaluations.vla_sim.renderers import isaac_rtx_client as client_mod
+
+    captured_local: list[tuple[list[str], dict[str, Any]]] = []
+
+    class _DummyProc:
+        def __init__(self) -> None:
+            self.stdin_closed = False
+            self.stdin = SimpleNamespace(close=self._close_stdin)
+
+        def _close_stdin(self) -> None:
+            self.stdin_closed = True
+
+        def poll(self) -> int | None:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    procs: list[_DummyProc] = []
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _DummyProc:
+        p = _DummyProc()
+        procs.append(p)
+        captured_local.append((list(cmd), dict(kwargs)))
+        return p
+
+    monkeypatch.setattr(client_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        client_mod.IsaacRtxRendererPool, "_wait_for_workers_ready", lambda self: None
+    )
+
+    # 1. Local pool spawns with --exit-on-stdin-eof and stdin=PIPE, and maps 2 waves onto disjoint worker halves.
+    pool = client_mod.IsaacRtxRendererPool(
+        phys_gpu_id="0",
+        isaac_python=tmp_path / "py",
+        cache_dir=tmp_path / "cache",
+        workcell_usd=tmp_path / "wc.usda",
+        robot_usd_dir=tmp_path / "robots",
+        render_workers=4,
+        envs_per_gpu=8,
+        pipeline_waves=2,
+    )
+    try:
+        assert len(captured_local) == 4
+        for cmd, kw in captured_local:
+            assert "--exit-on-stdin-eof" in cmd
+            assert kw["stdin"] is subprocess.PIPE
+        # Wave 0 slots [0..3] -> workers [0, 1]; Wave 1 slots [4..7] -> workers [2, 3]
+        assert [pool._map_slot(s) for s in range(4)] == [(0, 0), (1, 0), (0, 1), (1, 1)]
+        assert [pool._map_slot(s) for s in range(4, 8)] == [
+            (2, 0),
+            (3, 0),
+            (2, 1),
+            (3, 1),
+        ]
+    finally:
+        pool.close()
+    assert all(p.stdin_closed for p in procs)
+
+    # 2. SSH tunnel with non-loopback remote_host binds local 127.0.0.1 and connects to 127.0.0.1
+    captured_local.clear()
+    rpool = client_mod.IsaacRtxRendererPool(
+        phys_gpu_id="0",
+        isaac_python=tmp_path / "py",
+        cache_dir=tmp_path / "rcache",
+        workcell_usd=tmp_path / "wc.usda",
+        robot_usd_dir=tmp_path / "robots",
+        render_workers=1,
+        envs_per_gpu=4,
+        remote_ssh="u@host",
+        remote_host="10.20.30.40",
+        remote_gpus=("0",),
+        remote_port_base=29200,
+        remote_ssh_tunnel=True,
+    )
+    try:
+        cmd, _ = captured_local[0]
+        assert "127.0.0.1:29200:10.20.30.40:29200" in cmd
+        assert rpool._workers[0].tcp_host == "127.0.0.1"
+    finally:
+        rpool.close()
+
+    # 3. Remote 2-GPU pool with workers_per_gpu=1 does NOT idle 50% of GPUs in 2-wave mode.
+    rpool2 = client_mod.IsaacRtxRendererPool(
+        phys_gpu_id="0",
+        isaac_python=tmp_path / "py",
+        cache_dir=tmp_path / "rcache2",
+        workcell_usd=tmp_path / "wc.usda",
+        robot_usd_dir=tmp_path / "robots",
+        render_workers=1,
+        envs_per_gpu=8,
+        pipeline_waves=2,
+        remote_ssh="u@host",
+        remote_host="10.20.30.40",
+        remote_gpus=("0", "1"),
+        remote_port_base=29300,
+    )
+    try:
+        # Both Wave 0 [0..3] and Wave 1 [4..7] span workers 0 AND 1 (both remote GPUs).
+        assert {rpool2._map_slot(s)[0] for s in range(4)} == {0, 1}
+        assert {rpool2._map_slot(s)[0] for s in range(4, 8)} == {0, 1}
+    finally:
+        rpool2.close()
+
+
+def test_server_missing_mesh_and_texture_fail_loudly_and_empty_wave_short_circuits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Missing mesh/texture raises FileNotFoundError; empty-camera wave skips world.step/render."""
+    import types
+
+    from evaluations.vla_sim.renderers import isaac_rtx_server as srv
+
+    # 1. Missing texture raises FileNotFoundError inside _create_pbr_material
+    fake_pxr = types.ModuleType("pxr")
+
+    class _DummyAttr:
+        def Set(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def ConnectToSource(self, *a: Any, **kw: Any) -> None:
+            pass
+
+    class _DummyShader:
+        def CreateIdAttr(self, *a: Any) -> None:
+            pass
+
+        def CreateInput(self, *a: Any) -> _DummyAttr:
+            return _DummyAttr()
+
+        def CreateOutput(self, *a: Any) -> _DummyAttr:
+            return _DummyAttr()
+
+        def ConnectableAPI(self) -> Any:
+            return self
+
+    class _DummyMat:
+        def CreateSurfaceOutput(self) -> _DummyAttr:
+            return _DummyAttr()
+
+    fake_pxr.Gf = SimpleNamespace(Vec3f=lambda *a: a)
+    fake_pxr.Sdf = SimpleNamespace(
+        ValueTypeNames=SimpleNamespace(
+            Float="f", Token="t", Asset="a", Float2="f2", Float3="f3", Color3f="c3"
+        ),
+        AssetPath=lambda p: p,
+    )
+    fake_pxr.UsdShade = SimpleNamespace(
+        Material=SimpleNamespace(Define=lambda *a: _DummyMat()),
+        Shader=SimpleNamespace(Define=lambda *a: _DummyShader()),
+        MaterialBindingAPI=SimpleNamespace(
+            Apply=lambda p: SimpleNamespace(Bind=lambda *a, **kw: None)
+        ),
+        Tokens=SimpleNamespace(strongerThanDescendants="s"),
+    )
+    fake_pxr.UsdGeom = SimpleNamespace()
+    fake_pxr.Vt = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "pxr", fake_pxr)
+
+    with pytest.raises(FileNotFoundError, match="Texture file not found"):
+        srv._create_pbr_material(
+            stage=None,
+            mat_path="/World/M",
+            rgba=[1.0, 1.0, 1.0, 1.0],
+            texture_path=str(tmp_path / "does_not_exist.png"),
+        )
+
+    # 2. Missing mesh NPZ raises FileNotFoundError in _rebuild_slot_scene
+    renderer = srv.MultiSlotIsaacRtxRenderer.__new__(srv.MultiSlotIsaacRtxRenderer)
+    renderer.stage = SimpleNamespace(
+        GetPrimAtPath=lambda p: SimpleNamespace(IsValid=lambda: False),
+        DefinePrim=lambda p, t: SimpleNamespace(),
+        RemovePrim=lambda p: None,
+    )
+    renderer.slots_per_worker = 1
+    renderer.render_size = (32, 24)
+    renderer.aa_mode = "fxaa"
+    renderer._manifest_cache = srv.OrderedDict()
+    renderer._mesh_cache = srv.OrderedDict()
+
+    step_calls = 0
+    render_calls = 0
+
+    class _StubWorld:
+        def step(self, render: bool = False) -> None:
+            nonlocal step_calls
+            step_calls += 1
+
+        def render(self) -> None:
+            nonlocal render_calls
+            render_calls += 1
+
+    renderer.world = _StubWorld()
+    slot = srv._WorkcellSlot(
+        slot_idx=0, slot_root="/World/Slot_0", x_offset=0.0, robot=None
+    )
+    renderer.slots = [slot]
+    assert slot.cameras == {}  # Lazy camera creation: starts empty
+
+    with pytest.raises(FileNotFoundError, match="Mesh asset NPZ not found"):
+        renderer._rebuild_slot_scene(
+            slot,
+            {
+                "scene_id": "s0",
+                "desk_dz": 0.0,
+                "geoms": [
+                    {
+                        "gid": 1,
+                        "geom_type": "mesh",
+                        "size": [1.0, 1.0, 1.0],
+                        "rgba": [1.0, 1.0, 1.0, 1.0],
+                        "mesh_npz_path": str(tmp_path / "missing.npz"),
+                    }
+                ],
+            },
+        )
+
+    # 3. Empty-camera wave applies manifest (sets slot.scene_id) and skips world.step & world.render
+    out = renderer.render_batch(
+        [
+            {
+                "local_slot": 0,
+                "scene_id": "empty_cam_scene",
+                "scene_manifest": {
+                    "scene_id": "empty_cam_scene",
+                    "desk_dz": 0.0,
+                    "geoms": [],
+                },
+                "arm_qpos": [0.0] * 7,
+                "gripper_driver_rad": 0.0,
+                "geom_poses": [],
+                "cameras": {},
+            }
+        ]
+    )
+    assert out == [{}]
+    assert slot.scene_id == "empty_cam_scene"
+    assert step_calls == 0
+    assert render_calls == 0
+
+
+def test_collect_worker_outputs_fails_fast_on_worker_error():
+    """_collect_worker_outputs raises immediately on error without waiting for sibling GPUs."""
+    import queue as pyqueue
+
+    from evaluations.vla_sim import eval as eval_mod
+
+    q: pyqueue.Queue[Any] = pyqueue.Queue()
+    q.put({"gpu_id": "0", "error": "RuntimeError: boom"})
+
+    class _AliveProc:
+        exitcode = None
+
+        def is_alive(self) -> bool:
+            return True
+
+    with pytest.raises(RuntimeError, match="GPU 0 worker error: RuntimeError: boom"):
+        eval_mod._collect_worker_outputs(q, [("0", _AliveProc()), ("1", _AliveProc())])
+
+
+def test_persistent_worker_skips_dynamo_reset_for_identical_consecutive_ckpts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Consecutive checkpoints with identical signature skip torch._dynamo.reset() between jobs."""
+    import queue as pyqueue
+
+    import torch
+
+    from evaluations.vla_sim import eval as eval_mod
+    from evaluations.vla_sim import policy as policy_mod
+
+    dynamo_resets = 0
+
+    def _fake_reset() -> None:
+        nonlocal dynamo_resets
+        dynamo_resets += 1
+
+    class _SamePolicy:
+        def __init__(self, model_path: str, **kwargs: Any) -> None:
+            self.action_representation = "ee_local_delta_pose6d"
+            self.action_horizon = 8
+            self.action_dim = 10
+            self.metadata = {"path": str(model_path)}
+
+    monkeypatch.setattr(policy_mod, "VlaSimPolicy", _SamePolicy)
+    monkeypatch.setattr(eval_mod, "_spawn_env_children", lambda *a, **kw: ([], []))
+    monkeypatch.setattr(torch._dynamo, "reset", _fake_reset)
+
+    job_q: pyqueue.Queue[Any] = pyqueue.Queue()
+    result_q: pyqueue.Queue[Any] = pyqueue.Queue()
+    base_cfg = {
+        "renderer": "mujoco",
+        "envs_per_gpu": 1,
+        "exec_chunk": 4,
+        "num_steps": 4,
+        "attention_backend": "eager",
+        "controller": "ik",
+        "max_joint_delta_rad": 0.25,
+        "cams": 2,
+        "blackout_external": False,
+        "blackout_wrist": False,
+        "eval_seed": 0,
+        "save_video": False,
+        "merge_mode": None,
+        "base_ckpt": None,
+        "ref_assets_path": None,
+        "torch_compile": True,
+    }
+    for name in ("ckpt_a", "ckpt_b", "ckpt_c"):
+        job_q.put(
+            {
+                "job_id": name,
+                "model_cfg": {**base_cfg, "model_path": str(tmp_path / name)},
+                "cases": [],
+            }
+        )
+    job_q.put(None)
+    eval_mod._persistent_gpu_worker_main(job_q, result_q, "0", base_cfg)
+    outs = [result_q.get_nowait() for _ in range(3)]
+    assert [o["job_id"] for o in outs] == ["ckpt_a", "ckpt_b", "ckpt_c"]
+    # 0 resets between ckpt_a -> ckpt_b -> ckpt_c; only 1 reset on final worker shutdown
+    assert dynamo_resets == 1

@@ -61,9 +61,9 @@ def decode_cli_socket_address(cli_addr: str) -> str:
     return cli_addr
 
 
-def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
+def _recv_exact(sock: socket.socket, nbytes: int) -> bytearray:
     if nbytes == 0:
-        return b""
+        return bytearray()
     buf = bytearray(nbytes)
     view = memoryview(buf)
     received = 0
@@ -74,13 +74,13 @@ def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
                 f"Socket closed early while reading {nbytes} bytes (got {received})"
             )
         received += chunk_len
-    return bytes(buf)
+    return buf
 
 
 def send_message(
     sock: socket.socket,
     header: dict[str, Any],
-    payload: bytes = b"",
+    payload: bytes | bytearray | memoryview = b"",
 ) -> None:
     """Send a framed binary RPC message: [4B header_len][JSON header][payload bytes]."""
     wire_header = dict(header)
@@ -92,7 +92,7 @@ def send_message(
         sock.sendall(payload)
 
 
-def recv_message(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
+def recv_message(sock: socket.socket) -> tuple[dict[str, Any], bytes | bytearray]:
     """Receive a framed binary RPC message; raises ConnectionError on EOF/short read."""
     prefix = _recv_exact(sock, _HEADER_STRUCT.size)
     (header_len,) = _HEADER_STRUCT.unpack(prefix)
@@ -103,16 +103,16 @@ def recv_message(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
     payload_len = int(header.get("payload_len", 0))
     if payload_len < 0:
         raise ValueError(f"Negative payload_len: {payload_len}")
-    payload = _recv_exact(sock, payload_len)
+    payload: bytes | bytearray = _recv_exact(sock, payload_len) if payload_len else b""
     return header, payload
 
 
 def pack_rgb_batch(
     batch_frames: list[dict[str, np.ndarray]],
-) -> tuple[list[list[dict[str, Any]]], bytes]:
+) -> tuple[list[list[dict[str, Any]]], bytearray]:
     """Pack a batch of per-slot uint8 RGB dicts into metadata + one contiguous payload."""
     items_meta: list[list[dict[str, Any]]] = []
-    chunks: list[bytes] = []
+    arrays: list[np.ndarray] = []
     offset = 0
     for item_frames in batch_frames:
         slot_metas: list[dict[str, Any]] = []
@@ -123,8 +123,7 @@ def pack_rgb_batch(
                     f"Expected (H, W, 3) RGB array for slot {slot_name!r}, got {rgb.shape}"
                 )
             h, w, c = int(rgb.shape[0]), int(rgb.shape[1]), int(rgb.shape[2])
-            raw = rgb.tobytes()
-            nbytes = len(raw)
+            nbytes = int(rgb.nbytes)
             slot_metas.append(
                 {
                     "slot": str(slot_name),
@@ -135,15 +134,23 @@ def pack_rgb_batch(
                     "nbytes": nbytes,
                 }
             )
-            chunks.append(raw)
+            arrays.append(rgb)
             offset += nbytes
         items_meta.append(slot_metas)
-    return items_meta, b"".join(chunks)
+    payload = bytearray(offset)
+    if offset:
+        out_view = memoryview(payload)
+        pos = 0
+        for rgb in arrays:
+            nbytes = int(rgb.nbytes)
+            out_view[pos : pos + nbytes] = memoryview(rgb).cast("B")
+            pos += nbytes
+    return items_meta, payload
 
 
 def unpack_rgb_batch(
     items_meta: list[list[dict[str, Any]]],
-    payload: bytes,
+    payload: bytes | bytearray | memoryview,
 ) -> list[dict[str, np.ndarray]]:
     """Unpack framed RGB batch metadata + payload into owned uint8 (H, W, 3) arrays."""
     view = memoryview(payload)
@@ -186,19 +193,25 @@ def rot_matrix_to_quat_wxyz(rot: np.ndarray) -> list[float]:
         y = (float(r[0, 2]) - float(r[2, 0])) / s
         z = (float(r[1, 0]) - float(r[0, 1])) / s
     elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
-        s = 2.0 * math.sqrt(max(1.0 + float(r[0, 0]) - float(r[1, 1]) - float(r[2, 2]), 1e-16))
+        s = 2.0 * math.sqrt(
+            max(1.0 + float(r[0, 0]) - float(r[1, 1]) - float(r[2, 2]), 1e-16)
+        )
         w = (float(r[2, 1]) - float(r[1, 2])) / s
         x = 0.25 * s
         y = (float(r[0, 1]) + float(r[1, 0])) / s
         z = (float(r[0, 2]) + float(r[2, 0])) / s
     elif r[1, 1] > r[2, 2]:
-        s = 2.0 * math.sqrt(max(1.0 + float(r[1, 1]) - float(r[0, 0]) - float(r[2, 2]), 1e-16))
+        s = 2.0 * math.sqrt(
+            max(1.0 + float(r[1, 1]) - float(r[0, 0]) - float(r[2, 2]), 1e-16)
+        )
         w = (float(r[0, 2]) - float(r[2, 0])) / s
         x = (float(r[0, 1]) + float(r[1, 0])) / s
         y = 0.25 * s
         z = (float(r[1, 2]) + float(r[2, 1])) / s
     else:
-        s = 2.0 * math.sqrt(max(1.0 + float(r[2, 2]) - float(r[0, 0]) - float(r[1, 1]), 1e-16))
+        s = 2.0 * math.sqrt(
+            max(1.0 + float(r[2, 2]) - float(r[0, 0]) - float(r[1, 1]), 1e-16)
+        )
         w = (float(r[1, 0]) - float(r[0, 1])) / s
         x = (float(r[0, 2]) + float(r[2, 0])) / s
         y = (float(r[1, 2]) + float(r[2, 1])) / s
@@ -230,15 +243,16 @@ def _iter_visual_geom_ids(model: Any, mj: Any) -> list[int]:
         bname = model.body(bid).name or ""
         if bname == "robot_0" or bname.startswith("robot_0/"):
             continue
-        gname = model.geom(gid).name or f"geom_{gid}"
-        gname_lo = gname.lower()
-        bname_lo = bname.lower()
-        if (
-            gname_lo in _SKIP_GEOM_NAMES
-            or any(tok in gname_lo for tok in _SKIP_NAME_TOKENS)
-            or any(tok in bname_lo for tok in _SKIP_NAME_TOKENS)
-        ):
-            continue
+        if bid == 0:
+            gname = model.geom(gid).name or f"geom_{gid}"
+            gname_lo = gname.lower()
+            bname_lo = bname.lower()
+            if (
+                gname_lo in _SKIP_GEOM_NAMES
+                or any(tok in gname_lo for tok in _SKIP_NAME_TOKENS)
+                or any(tok in bname_lo for tok in _SKIP_NAME_TOKENS)
+            ):
+                continue
         gtype = int(model.geom_type[gid])
         if gtype == plane_type or gtype not in supported_types:
             continue
@@ -259,7 +273,9 @@ def _export_mujoco_texture_atomic(
     w = int(model.tex_width[tex_id])
     c = int(model.tex_nchannel[tex_id])
     adr = int(model.tex_adr[tex_id])
-    raw = np.asarray(model.tex_data[adr : adr + h * w * c], dtype=np.uint8).reshape(h, w, c)
+    raw = np.asarray(model.tex_data[adr : adr + h * w * c], dtype=np.uint8).reshape(
+        h, w, c
+    )
     if c == 1:
         rgb = np.repeat(raw, 3, axis=-1)
     elif c >= 3:
@@ -304,14 +320,20 @@ def _export_mujoco_mesh_atomic(
     f_adr = int(model.mesh_faceadr[mesh_id])
     f_num = int(model.mesh_facenum[mesh_id])
 
-    verts = np.ascontiguousarray(model.mesh_vert[v_adr : v_adr + v_num], dtype=np.float32)
+    verts = np.ascontiguousarray(
+        model.mesh_vert[v_adr : v_adr + v_num], dtype=np.float32
+    )
     faces = np.ascontiguousarray(model.mesh_face[f_adr : f_adr + f_num], dtype=np.int32)
 
     uv_num = int(model.mesh_texcoordnum[mesh_id])
     if uv_num > 0:
         uv_adr = int(model.mesh_texcoordadr[mesh_id])
-        uvs = np.asarray(model.mesh_texcoord[uv_adr : uv_adr + uv_num], dtype=np.float32)
-        face_uv = np.asarray(model.mesh_facetexcoord[f_adr : f_adr + f_num], dtype=np.int32)
+        uvs = np.asarray(
+            model.mesh_texcoord[uv_adr : uv_adr + uv_num], dtype=np.float32
+        )
+        face_uv = np.asarray(
+            model.mesh_facetexcoord[f_adr : f_adr + f_num], dtype=np.int32
+        )
         valid_uv = np.clip(face_uv.reshape(-1), 0, uv_num - 1)
         fv_uv = np.ascontiguousarray(uvs[valid_uv].copy(), dtype=np.float32)
         # Flip V: MuJoCo PNG textures are top-down while USD UsdUVTexture V=0 is bottom.
@@ -356,7 +378,9 @@ def extract_scene_manifest(
     desk_dz = 0.0
     try:
         table_gid = int(model.geom("table").id)
-        table_rot = np.asarray(data.geom_xmat[table_gid], dtype=np.float64).reshape(3, 3)
+        table_rot = np.asarray(data.geom_xmat[table_gid], dtype=np.float64).reshape(
+            3, 3
+        )
         table_half_z = float(model.geom_size[table_gid, 2])
         table_top_center = (
             np.asarray(data.geom_xpos[table_gid], dtype=np.float64)
@@ -403,7 +427,9 @@ def extract_scene_manifest(
             else:
                 tex_id = int(mat_texid[mat_id])
             if tex_id >= 0:
-                tex_path = _export_mujoco_texture_atomic(model, tex_id, mat_rgba, cache_dir)
+                tex_path = _export_mujoco_texture_atomic(
+                    model, tex_id, mat_rgba, cache_dir
+                )
 
         mesh_npz_path: str | None = None
         if geom_type_str == "mesh":
@@ -462,7 +488,10 @@ def extract_frame_pose_state(
         [
             int(gid),
             [float(v) for v in data.geom_xpos[gid]],
-            [float(v) for v in np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(9)],
+            [
+                float(v)
+                for v in np.asarray(data.geom_xmat[gid], dtype=np.float64).reshape(9)
+            ],
         ]
         for gid in gids
     ]

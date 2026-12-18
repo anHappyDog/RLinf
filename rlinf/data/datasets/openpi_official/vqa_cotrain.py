@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -181,12 +182,16 @@ class VlmCeDataset(Dataset):
         max_token_len: int = 128,
         image_size: int = 224,
         tokenizer: Any | None = None,
+        max_open_blobs: int = 32,
     ) -> None:
         self.manifest_path = resolve_vlm_ce_manifest(data_path)
         self.root = self.manifest_path.parent
         self.max_token_len, self.image_size = int(max_token_len), int(image_size)
+        if int(max_open_blobs) < 1:
+            raise ValueError(f"Expected max_open_blobs >= 1, got {max_open_blobs}.")
+        self.max_open_blobs = int(max_open_blobs)
         self._tokenizer = tokenizer
-        self._blob_fds: dict[str, int] = {}
+        self._blob_fds: OrderedDict[str, int] = OrderedDict()
 
         with self.manifest_path.open("r", encoding="utf-8") as handle:
             rows = [json.loads(line) for raw in handle if (line := raw.strip())]
@@ -210,16 +215,23 @@ class VlmCeDataset(Dataset):
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
-        state["_blob_fds"] = {}
+        state["_blob_fds"] = OrderedDict()
         state["_tokenizer"] = None
         return state
 
-    def __del__(self) -> None:
-        for fd in getattr(self, "_blob_fds", {}).values():
+    def close(self) -> None:
+        fds = getattr(self, "_blob_fds", None)
+        if not fds:
+            return
+        for fd in list(fds.values()):
             try:
                 os.close(fd)
             except OSError:
                 pass
+        fds.clear()
+
+    def __del__(self) -> None:
+        self.close()
 
     def _resolve_path(self, raw_path: str) -> Path:
         p = Path(raw_path)
@@ -235,9 +247,18 @@ class VlmCeDataset(Dataset):
     def _load_image(self, row: dict[str, Any]) -> np.ndarray:
         if "blob" in row:
             key = str(row["blob"])
-            if key not in self._blob_fds:
-                self._blob_fds[key] = os.open(str(self._resolve_path(key)), os.O_RDONLY)
-            fd = self._blob_fds[key]
+            fd = self._blob_fds.get(key)
+            if fd is None:
+                fd = os.open(str(self._resolve_path(key)), os.O_RDONLY)
+                self._blob_fds[key] = fd
+                while len(self._blob_fds) > self.max_open_blobs:
+                    _, evicted_fd = self._blob_fds.popitem(last=False)
+                    try:
+                        os.close(evicted_fd)
+                    except OSError:
+                        pass
+            else:
+                self._blob_fds.move_to_end(key)
             length, offset = int(row["length"]), int(row["offset"])
             chunks: list[bytes] = []
             read = 0
@@ -305,5 +326,6 @@ def build_vlm_ce_dataloader(
         num_workers=workers,
         pin_memory=True,
         persistent_workers=workers > 0,
+        multiprocessing_context="spawn" if workers > 0 else None,
         **extra,
     )

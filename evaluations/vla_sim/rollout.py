@@ -66,6 +66,75 @@ class EvalTelemetryRecorder(TrajectoryRecorder):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.wrong_object_contact_ever: bool = False
+        self._pad_body_set: frozenset[str] = frozenset(self._pad_body_names)
+        self._distractor_names: tuple[str, ...] = tuple(
+            ename
+            for ename in self.initial_obj_z
+            if ename != self.layout.target_name and ename != self.layout.base_name
+        )
+
+    def _body_matches_entity(self, actual_body: str, logical_name: str) -> bool:
+        world_matcher = getattr(self.world, "_matches_entity", None)
+        if callable(world_matcher):
+            return bool(world_matcher(actual_body, logical_name))
+        return actual_body == logical_name or actual_body.startswith(logical_name + "/")
+
+    def _check_contacts_and_lifts(self) -> tuple[bool, bool, float]:
+        """Single-pass contact and lift check avoiding duplicate ``world.get_contacts()`` calls."""
+        target_name = self.layout.target_name
+        contacts = self.world.get_contacts()
+        target_contact = False
+        robot_target_contact = self.any_robot_target_contact_ever
+        wrong_contact = self.wrong_object_contact_ever
+        pad_bodies = self._pad_body_set
+        robot_bodies = self._robot_body_names
+        distractor_names = self._distractor_names
+
+        for con in contacts:
+            if con.distance_m > 0.002:
+                continue
+            ba, bb = con.body_a, con.body_b
+            in_pad_a = ba in pad_bodies
+            in_pad_b = bb in pad_bodies
+            if in_pad_a != in_pad_b:
+                other = bb if in_pad_a else ba
+                if not target_contact and self._body_matches_entity(other, target_name):
+                    target_contact = True
+                    robot_target_contact = True
+                if not wrong_contact and distractor_names:
+                    for ename in distractor_names:
+                        if self._body_matches_entity(other, ename):
+                            wrong_contact = True
+                            break
+            if not robot_target_contact:
+                in_rob_a = ba in robot_bodies
+                in_rob_b = bb in robot_bodies
+                if in_rob_a != in_rob_b:
+                    other = bb if in_rob_a else ba
+                    if self._body_matches_entity(other, target_name):
+                        robot_target_contact = True
+
+        if target_contact:
+            self.correct_target_contact_ever = True
+            self.any_robot_target_contact_ever = True
+        elif robot_target_contact:
+            self.any_robot_target_contact_ever = True
+        if wrong_contact:
+            self.wrong_object_contact_ever = True
+
+        target_pos, _ = self.world.get_body_pose(target_name)
+        lift = float(target_pos[2] - self.initial_obj_z[target_name])
+        self.max_lift_m = max(self.max_lift_m, lift)
+
+        wrong_lift = False
+        for ename in distractor_names:
+            pos, _ = self.world.get_body_pose(ename)
+            dz = float(pos[2] - self.initial_obj_z[ename])
+            if dz > 0.03 or dz < -0.04:
+                wrong_lift = True
+                self.wrong_grasp_objects.add(ename)
+
+        return target_contact, wrong_lift, lift
 
     def step_and_record(
         self,
@@ -109,27 +178,6 @@ class EvalTelemetryRecorder(TrajectoryRecorder):
         self.world.step(self.embodiment.substeps_per_control)
 
         t_contact, w_lift, lift_m = self._check_contacts_and_lifts()
-        if not self.wrong_object_contact_ever:
-            distractor_names = tuple(
-                ename
-                for ename in self.initial_obj_z
-                if ename != self.layout.target_name and ename != self.layout.base_name
-            )
-            if distractor_names:
-                pad_bodies = set(self.embodiment.gripper_pad_body_names())
-                for con in self.world.get_contacts():
-                    if con.distance_m > 0.002:
-                        continue
-                    other = None
-                    if con.body_a in pad_bodies:
-                        other = con.body_b
-                    elif con.body_b in pad_bodies:
-                        other = con.body_a
-                    if other is not None and any(
-                        self._matches_entity(other, ename) for ename in distractor_names
-                    ):
-                        self.wrong_object_contact_ever = True
-                        break
         self.post_correct_target_contact.append(t_contact)
         self.post_wrong_object_lift.append(w_lift)
         self.post_lift_m.append(lift_m)
@@ -817,6 +865,7 @@ class EpisodeSession:
         else:
             self.rtx_render_size = None
         self._sent_scene_manifest = False
+        self._tracked_gids: list[int] | None = None
 
         # Must be constructed AFTER apply_initial_state has already settled the world.
         self.rec = EvalTelemetryRecorder(
@@ -907,17 +956,24 @@ class EpisodeSession:
                     scene_id=self.scene_id,
                     asset_cache_dir=self.asset_cache_dir,
                 )
+                gids = [int(g["gid"]) for g in scene_manifest.get("geoms", ())]
+                self._tracked_gids = gids if gids else None
                 self._sent_scene_manifest = True
 
             effective_rtx_size = self.rtx_render_size or self.cfg.embodiment.render_size
+            frame_kwargs: dict[str, Any] = {
+                "scene_id": self.scene_id,
+                "render_size": effective_rtx_size,
+                "cams": self.cams,
+                "skip_camera_slots": tuple(skip_slots),
+            }
+            if self._tracked_gids is not None:
+                frame_kwargs["tracked_gids"] = self._tracked_gids
             frame_state = extract_frame_pose_state(
                 self.world,
                 self.scene,
                 self.emb,
-                scene_id=self.scene_id,
-                render_size=effective_rtx_size,
-                cams=self.cams,
-                skip_camera_slots=tuple(skip_slots),
+                **frame_kwargs,
             )
             slot_sizes = {
                 slot: (
@@ -1044,10 +1100,7 @@ class EpisodeSession:
             final_lift = (
                 float(self.rec.post_lift_m[-1]) if self.rec.post_lift_m else 0.0
             )
-            if (
-                final_lift >= self.cfg.task.min_lift_m
-                and self.consecutive_success_steps < PICK_EARLY_STOP_STEPS
-            ):
+            if final_lift >= self.cfg.task.min_lift_m:
                 for _ in range(TAIL_HOLD_STEPS):
                     if not self._step_physics_guarded(
                         last_cmd, "tail_hold", is_hold=True

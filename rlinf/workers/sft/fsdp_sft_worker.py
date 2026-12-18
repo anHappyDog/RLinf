@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 import os
 from abc import abstractmethod
 from typing import Any
@@ -187,12 +188,11 @@ class FSDPSftWorker(FSDPModelManager, Worker):
                     batch = next(self.data_iter)
                     self._data_iter_offset = 1
 
-                loss, step_metrics = self.get_train_model_output(batch)
-                append_to_dict(metrics, step_metrics)
-
-                loss = loss / self.gradient_accumulation
                 with backward_ctx:
+                    loss, step_metrics = self.get_train_model_output(batch)
+                    loss = loss / self.gradient_accumulation
                     self.grad_scaler.scale(loss).backward()
+                append_to_dict(metrics, step_metrics)
 
             extra_metrics = self.after_micro_batches()
             if extra_metrics:
@@ -202,10 +202,20 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             grad_norm, lr_list = self.optimizer_step()
             self.optimizer.zero_grad(set_to_none=True)
 
-            self.lr_scheduler.step()
-            lr_value = self.optimizer.param_groups[0]["lr"]
             grad_norm_value = (
-                float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm
+                float(grad_norm)
+                if isinstance(grad_norm, torch.Tensor)
+                else float(grad_norm)
+            )
+            step_skipped = getattr(self, "_last_optimizer_step_skipped", False) or (
+                not math.isfinite(grad_norm_value)
+            )
+            if not step_skipped:
+                self.lr_scheduler.step()
+            lr_value = (
+                float(lr_list[0])
+                if lr_list
+                else float(self.optimizer.param_groups[0]["lr"])
             )
             lr_metrics: dict[str, float] = {
                 "learning_rate": lr_value,
@@ -214,7 +224,12 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             if len(self.optimizer.param_groups) > 1:
                 for g_idx, group in enumerate(self.optimizer.param_groups):
                     tag = group.get("lr_schedule_tag", "default")
-                    lr_metrics[f"lr/group_{g_idx}_{tag}"] = float(group["lr"])
+                    g_lr = (
+                        float(lr_list[g_idx])
+                        if g_idx < len(lr_list)
+                        else float(group["lr"])
+                    )
+                    lr_metrics[f"lr/group_{g_idx}_{tag}"] = g_lr
             append_to_dict(metrics, lr_metrics)
 
             if self.global_step > 0 and self.global_step % 1000 == 0:

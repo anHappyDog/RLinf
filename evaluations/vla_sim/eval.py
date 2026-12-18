@@ -625,6 +625,11 @@ def _create_rtx_pool(
         if raw_slots <= 0
         else raw_slots
     )
+    effective_waves = _resolve_pipeline_waves(
+        int(cfg.get("pipeline_waves", 0)),
+        renderer="isaac_rtx",
+        n_envs=int(n_envs),
+    )
     return IsaacRtxRendererPool(
         phys_gpu_id=phys_gpu_id,
         isaac_python=str(cfg["isaac_python"]),
@@ -643,6 +648,7 @@ def _create_rtx_pool(
         remote_port_base=int(cfg.get("isaac_remote_port_base", 29200)),
         remote_ssh_tunnel=bool(cfg.get("isaac_remote_ssh_tunnel", False)),
         asset_cache_dir=isaac_asset_cache_dir,
+        pipeline_waves=effective_waves,
     )
 
 
@@ -813,7 +819,17 @@ def _run_worker_cases(
                 if manifest is not None:
                     req["scene_manifest"] = manifest
                 requests.append(req)
-            rendered_batch = rtx_pool.render_batch(requests)
+            needs_rtx_rpc = any(
+                req.get("scene_manifest") is not None
+                or req.get("cameras") is None
+                or len(req["cameras"]) > 0
+                for req in requests
+            )
+            rendered_batch = (
+                rtx_pool.render_batch(requests)
+                if needs_rtx_rpc
+                else [{} for _ in requests]
+            )
             _apply_rtx_rendered_batch(
                 obs_slots,
                 obs_list,
@@ -911,11 +927,38 @@ def _gpu_worker_main(
 
     policy: Any = None
     rtx_pool: Any = None
+    rtx_boot_executor: ThreadPoolExecutor | None = None
+    rtx_boot_future: Future[Any] | None = None
     video_executor: ThreadPoolExecutor | None = None
     video_futures: list[Any] = []
     procs: list[Any] = []
     conns: list[Any] = []
     try:
+        n_envs = max(1, min(int(model_cfg["envs_per_gpu"]), max(len(cases), 1)))
+        isaac_asset_cache_dir = (
+            str(Path(isaac_cache_dir) / "asset_cache")
+            if use_isaac_rtx and isaac_cache_dir
+            else None
+        )
+        raw_rtx_size = model_cfg.get("isaac_render_size")
+        default_render_size = (
+            (int(raw_rtx_size[0]), int(raw_rtx_size[1]))
+            if raw_rtx_size is not None
+            else (624, 352)
+        )
+        is_remote_rtx = use_isaac_rtx and bool(model_cfg.get("isaac_remote_gpus"))
+        if is_remote_rtx and cases:
+            # Overlap remote SSH Isaac RTX startup with local policy loading.
+            rtx_boot_executor = ThreadPoolExecutor(max_workers=1)
+            rtx_boot_future = rtx_boot_executor.submit(
+                _create_rtx_pool,
+                phys_gpu_id,
+                model_cfg,
+                n_envs=n_envs,
+                default_render_size=default_render_size,
+                isaac_asset_cache_dir=isaac_asset_cache_dir,
+            )
+
         # 1. Load model to GPU and perform CPU base load + in-place @merge BEFORE spawning env children.
         policy = _load_worker_policy(model_cfg)
         policy_meta = policy.metadata
@@ -931,18 +974,6 @@ def _gpu_worker_main(
             return
 
         # 2. Spawn parallel env child processes on the same physical GPU.
-        n_envs = max(1, min(int(model_cfg["envs_per_gpu"]), len(cases)))
-        isaac_asset_cache_dir = (
-            str(Path(isaac_cache_dir) / "asset_cache")
-            if use_isaac_rtx and isaac_cache_dir
-            else None
-        )
-        raw_rtx_size = model_cfg.get("isaac_render_size")
-        default_render_size = (
-            (int(raw_rtx_size[0]), int(raw_rtx_size[1]))
-            if raw_rtx_size is not None
-            else (624, 352)
-        )
         worker_cfg = {
             "renderer": renderer,
             "isaac_rtx_cameras": isaac_rtx_cameras,
@@ -971,13 +1002,17 @@ def _gpu_worker_main(
         )
         slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
         if use_isaac_rtx:
-            rtx_pool = _create_rtx_pool(
-                phys_gpu_id,
-                model_cfg,
-                n_envs=n_envs,
-                default_render_size=default_render_size,
-                isaac_asset_cache_dir=isaac_asset_cache_dir,
-            )
+            if rtx_boot_future is not None:
+                rtx_pool = rtx_boot_future.result()
+                rtx_boot_future = None
+            else:
+                rtx_pool = _create_rtx_pool(
+                    phys_gpu_id,
+                    model_cfg,
+                    n_envs=n_envs,
+                    default_render_size=default_render_size,
+                    isaac_asset_cache_dir=isaac_asset_cache_dir,
+                )
             if save_video and video_dir_path is not None:
                 video_executor = ThreadPoolExecutor(max_workers=1)
 
@@ -1014,6 +1049,13 @@ def _gpu_worker_main(
             }
         )
     finally:
+        if rtx_boot_future is not None and rtx_pool is None:
+            try:
+                rtx_pool = rtx_boot_future.result()
+            except Exception:
+                rtx_pool = None
+        if rtx_boot_executor is not None:
+            rtx_boot_executor.shutdown(wait=True)
         _teardown_worker_resources(
             conns=conns,
             procs=procs,
@@ -1026,6 +1068,26 @@ def _gpu_worker_main(
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def _policy_compile_signature(
+    policy: Any, job_model_cfg: dict[str, Any]
+) -> tuple[Any, ...]:
+    """Return a signature identifying whether torch.compile caches can be reused."""
+    return (
+        f"{type(policy).__module__}.{type(policy).__qualname__}",
+        getattr(policy, "action_representation", None),
+        int(getattr(policy, "action_horizon", 0)),
+        int(getattr(policy, "action_dim", 0)),
+        str(job_model_cfg.get("attention_backend", "")),
+        bool(job_model_cfg.get("torch_compile", False)),
+    )
+
+
+def _reset_dynamo_if_available(torch_mod: Any) -> None:
+    dynamo = getattr(torch_mod, "_dynamo", None)
+    if dynamo is not None and hasattr(dynamo, "reset"):
+        dynamo.reset()
 
 
 def _persistent_gpu_worker_main(
@@ -1048,11 +1110,15 @@ def _persistent_gpu_worker_main(
 
     policy: Any = None
     rtx_pool: Any = None
+    rtx_boot_executor: ThreadPoolExecutor | None = None
+    rtx_boot_future: Future[Any] | None = None
     video_executor: ThreadPoolExecutor | None = None
     video_futures: list[Any] = []
     procs: list[Any] = []
     conns: list[Any] = []
     current_job_id: Any = None
+    prev_compile_sig: tuple[Any, ...] | None = None
+    any_torch_compiled = False
     try:
         n_envs = max(1, int(base_cfg["envs_per_gpu"]))
         isaac_asset_cache_dir = (
@@ -1088,14 +1154,27 @@ def _persistent_gpu_worker_main(
             phys_gpu_id, n_envs, worker_cfg, needs_mujoco_egl=needs_mujoco_egl
         )
 
+        is_remote_rtx = use_isaac_rtx and bool(base_cfg.get("isaac_remote_gpus"))
         if use_isaac_rtx:
-            rtx_pool = _create_rtx_pool(
-                phys_gpu_id,
-                base_cfg,
-                n_envs=n_envs,
-                default_render_size=default_render_size,
-                isaac_asset_cache_dir=isaac_asset_cache_dir,
-            )
+            if is_remote_rtx:
+                # Overlap remote SSH RTX pool startup with first checkpoint policy load.
+                rtx_boot_executor = ThreadPoolExecutor(max_workers=1)
+                rtx_boot_future = rtx_boot_executor.submit(
+                    _create_rtx_pool,
+                    phys_gpu_id,
+                    base_cfg,
+                    n_envs=n_envs,
+                    default_render_size=default_render_size,
+                    isaac_asset_cache_dir=isaac_asset_cache_dir,
+                )
+            else:
+                rtx_pool = _create_rtx_pool(
+                    phys_gpu_id,
+                    base_cfg,
+                    n_envs=n_envs,
+                    default_render_size=default_render_size,
+                    isaac_asset_cache_dir=isaac_asset_cache_dir,
+                )
 
         slot_video_frames: dict[int, tuple[str, list[dict[str, np.ndarray]]]] = {}
 
@@ -1108,9 +1187,36 @@ def _persistent_gpu_worker_main(
             job_model_cfg.update(job["model_cfg"])
             job_cases = job["cases"]
             video_futures = []
+            per_instance_compile = False
             try:
                 policy = _load_worker_policy(job_model_cfg)
                 policy_meta = policy.metadata
+
+                job_compiled = bool(job_model_cfg.get("torch_compile", False))
+                compile_sig = _policy_compile_signature(policy, job_model_cfg)
+                per_instance_compile = bool(
+                    getattr(policy, "per_instance_compile", False)
+                    or type(policy).__name__ == "GeoDitVlaSimPolicy"
+                )
+                if (
+                    prev_compile_sig is not None
+                    and any_torch_compiled
+                    and compile_sig != prev_compile_sig
+                ):
+                    _reset_dynamo_if_available(torch)
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                prev_compile_sig = compile_sig
+                if job_compiled or per_instance_compile:
+                    any_torch_compiled = True
+
+                if rtx_boot_future is not None and rtx_pool is None:
+                    rtx_pool = rtx_boot_future.result()
+                    rtx_boot_future = None
+                    if rtx_boot_executor is not None:
+                        rtx_boot_executor.shutdown(wait=True)
+                        rtx_boot_executor = None
 
                 if not job_cases:
                     completed: list[dict[str, Any]] = []
@@ -1173,10 +1279,8 @@ def _persistent_gpu_worker_main(
                 if policy is not None:
                     del policy
                     policy = None
-                if bool(job_model_cfg.get("torch_compile", False)):
-                    dynamo = getattr(torch, "_dynamo", None)
-                    if dynamo is not None and hasattr(dynamo, "reset"):
-                        dynamo.reset()
+                if per_instance_compile:
+                    _reset_dynamo_if_available(torch)
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
@@ -1189,6 +1293,13 @@ def _persistent_gpu_worker_main(
             }
         )
     finally:
+        if rtx_boot_future is not None and rtx_pool is None:
+            try:
+                rtx_pool = rtx_boot_future.result()
+            except Exception:
+                rtx_pool = None
+        if rtx_boot_executor is not None:
+            rtx_boot_executor.shutdown(wait=True)
         _teardown_worker_resources(
             conns=conns,
             procs=procs,
@@ -1198,6 +1309,8 @@ def _persistent_gpu_worker_main(
         )
         if policy is not None:
             del policy
+        if any_torch_compiled:
+            _reset_dynamo_if_available(torch)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1703,7 +1816,7 @@ def _collect_worker_outputs(
     result_q: Any,
     gpu_procs: list[tuple[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Wait for one result message per worker process, failing fast on premature exit."""
+    """Wait for one result message per worker process, failing fast on error or premature exit."""
     worker_outputs: list[dict[str, Any]] = []
     reported_gpus: set[str] = set()
     expected = len(gpu_procs)
@@ -1718,6 +1831,10 @@ def _collect_worker_outputs(
                     wout = result_q.get_nowait()
                 except Empty:
                     break
+                if "error" in wout:
+                    raise RuntimeError(
+                        f"GPU {wout.get('gpu_id')} worker error: {wout['error']}"
+                    )
                 worker_outputs.append(wout)
                 reported_gpus.add(str(wout.get("gpu_id")))
                 drained = True
@@ -1730,6 +1847,10 @@ def _collect_worker_outputs(
                         "before reporting results"
                     )
             continue
+        if "error" in wout:
+            raise RuntimeError(
+                f"GPU {wout.get('gpu_id')} worker error: {wout['error']}"
+            )
         worker_outputs.append(wout)
         reported_gpus.add(str(wout.get("gpu_id")))
     return worker_outputs
@@ -2268,13 +2389,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 finally:
                     gpu_queue.put(gpu)
 
-            with ThreadPoolExecutor(
+            pool = ThreadPoolExecutor(
                 max_workers=max(1, min(len(gpus), len(pending_specs)))
-            ) as pool:
+            )
+            try:
                 futs = [pool.submit(_run_spec, spec) for spec in pending_specs]
                 for fut in futs:
                     name, rep = fut.result()
                     reports[name] = rep
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
     summary = {
         "schema_version": SCHEMA_VERSION,

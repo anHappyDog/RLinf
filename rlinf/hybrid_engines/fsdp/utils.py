@@ -1120,20 +1120,28 @@ def get_grad_norm_for_mixed_precision(
     The returned norm is in FP32 even if parameters/gradients are in a low precision. This is because the downstream
     use of this return value is a reduction across ranks.
     """
-    params_with_grad = [param for param in params if param.grad is not None]
-    if len(params_with_grad) == 0:
+    grads = [param.grad.detach() for param in params if param.grad is not None]
+    if not grads:
         # Reuse a tensor for zero to avoid a GPU sync
         return zero
-    grads = [param.grad.detach().to(torch.float32) for param in params_with_grad]
-    # Compute the gradient norm in FP32, where we treat the gradients as a
-    # single vector
-    grad_norm = torch.linalg.vector_norm(
-        torch.stack(
-            [
+    # Compute the gradient norm in FP32 without materializing FP32 copies of low-precision grads.
+    grouped: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    for grad in grads:
+        grouped.setdefault((grad.device, grad.dtype), []).append(grad)
+    use_foreach = norm_type in (1.0, 2.0, torch.inf)
+    norms: list[torch.Tensor] = []
+    for group_grads in grouped.values():
+        if use_foreach:
+            norms.extend(
+                torch._foreach_norm(group_grads, norm_type, dtype=torch.float32)
+            )
+        else:
+            norms.extend(
                 torch.linalg.vector_norm(grad, norm_type, dtype=torch.float32)
-                for grad in grads
-            ],
-        ),
+                for grad in group_grads
+            )
+    grad_norm = torch.linalg.vector_norm(
+        torch.stack([n.to(device=device) for n in norms]),
         norm_type,
         dtype=torch.float32,
     )

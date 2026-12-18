@@ -580,7 +580,7 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         images, camera_features, heatmap = self.read_images(
             row,
             frame,
-            rng=rng,
+            rng=sample_rng,
             include_auxiliary=include_aux,
             swap_external_slots=self._swap_external_slots(row["catalog_id"], epoch),
             aug_rng=sample_rng,
@@ -589,7 +589,13 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         observation = {
             "state": state,
             "image": {
-                slot: images.get(slot, np.zeros((224, 224, 3), dtype=np.uint8))
+                slot: images.get(
+                    slot,
+                    np.zeros(
+                        (self.image_target_size, self.image_target_size, 3),
+                        dtype=np.uint8,
+                    ),
+                )
                 for slot in SLOTS
             },
             "image_mask": {slot: slot in images for slot in SLOTS},

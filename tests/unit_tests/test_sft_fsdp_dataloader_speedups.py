@@ -17,6 +17,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -157,7 +158,9 @@ def test_create_device_mesh_uses_2d_mesh_for_hybrid_shard_zero2(monkeypatch):
         captured["mesh_dim_names"] = mesh_dim_names
         return "fake_2d_mesh"
 
-    monkeypatch.setattr(fsdp_utils.DeviceMesh, "from_group", staticmethod(fake_from_group))
+    monkeypatch.setattr(
+        fsdp_utils.DeviceMesh, "from_group", staticmethod(fake_from_group)
+    )
 
     fsdp_cfg = OmegaConf.create(
         {
@@ -472,3 +475,310 @@ def test_run_eval_native_mixture_minimal_cfg_without_actor_model(monkeypatch):
     metrics = worker.run_eval()
     assert seen_kwargs == [{"train": False}]
     assert metrics == {"loss": pytest.approx(0.75)}
+
+
+# ---------------------------------------------------------------------------
+# Infrastructure Correctness & Speedup Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_vlm_ce_dataset_spawn_and_lru_fd_eviction(tmp_path: Path):
+    """VlmCeDataset bounds open blob FDs with LRU eviction and DataLoader uses spawn."""
+    import io
+    import json
+
+    from PIL import Image
+
+    from rlinf.data.datasets.openpi_official.vqa_cotrain import (
+        VlmCeDataset,
+        build_vlm_ce_dataloader,
+    )
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (12, 34, 56)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    rows = []
+    for i in range(4):
+        blob = tmp_path / f"blob_{i}.bin"
+        blob.write_bytes(png_bytes)
+        rows.append(
+            {
+                "prompt": f"q{i}",
+                "answer": f"a{i}",
+                "blob": blob.name,
+                "offset": 0,
+                "length": len(png_bytes),
+            }
+        )
+    manifest = tmp_path / "train.jsonl"
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    class _DummyTok:
+        def encode(
+            self, text: str, add_bos: bool = False, add_eos: bool = False
+        ) -> list[int]:
+            out = [1] if add_bos else []
+            out.extend([ord(c) % 50 + 2 for c in text])
+            if add_eos:
+                out.append(2)
+            return out
+
+        def eos_id(self) -> int:
+            return 2
+
+    ds = VlmCeDataset(
+        manifest,
+        max_token_len=16,
+        image_size=32,
+        tokenizer=_DummyTok(),
+        max_open_blobs=2,
+    )
+    try:
+        for i in range(4):
+            sample = ds[i]
+            assert sample["image"]["base_0_rgb"].shape == (32, 32, 3)
+            assert len(ds._blob_fds) <= 2
+        assert list(ds._blob_fds.keys()) == ["blob_2.bin", "blob_3.bin"]
+    finally:
+        ds.close()
+    assert len(ds._blob_fds) == 0
+
+    loader = build_vlm_ce_dataloader(
+        manifest, batch_size=2, max_token_len=16, num_workers=1, tokenizer=_DummyTok()
+    )
+    assert loader.multiprocessing_context is not None
+    assert loader.multiprocessing_context._name == "spawn"
+
+
+def test_fsdp_sft_worker_forward_inside_no_sync_and_nonfinite_skip(monkeypatch):
+    """Forward+backward run inside no_sync(); non-finite grad_norm skips optimizer_steps & lr_scheduler."""
+    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+    events: list[str] = []
+
+    @contextlib.contextmanager
+    def _track_ctx(is_last: bool):
+        events.append(f"enter(last={is_last})")
+        try:
+            yield
+        finally:
+            events.append(f"exit(last={is_last})")
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(2))
+
+    class _DummyScaler:
+        def scale(self, loss: torch.Tensor) -> torch.Tensor:
+            return loss
+
+        def unscale_(self, opt: Any) -> None:
+            pass
+
+        def step(self, optimizer: Any) -> None:
+            events.append("opt.step")
+            optimizer.step()
+
+        def update(self) -> None:
+            pass
+
+    class _TestWorker(FSDPSftWorker):
+        def build_dataloader(self):
+            raise NotImplementedError
+
+        def get_eval_model_output(self, batch):
+            raise NotImplementedError
+
+        def get_train_model_output(self, batch):
+            events.append("forward")
+            return (self.model.w * batch["x"]).sum(), {"loss": torch.tensor(1.0)}
+
+    model = _DummyModel()
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda step: 0.5**step)
+
+    w = object.__new__(_TestWorker)
+    w.model = model
+    w.optimizer = opt
+    w.lr_scheduler = sched
+    w.grad_scaler = _DummyScaler()
+    w.gradient_accumulation = 2
+    w.global_step = 0
+    w.optimizer_steps = 0
+    w._last_optimizer_step_skipped = False
+    w.critic_warmup_steps = 0
+    w._logger = SimpleNamespace(warning=lambda *a, **kw: None)
+    w.device = torch.device("cpu")
+    w.worker_timer = contextlib.nullcontext
+    w._data_iter_offset = 0
+    w._data_epoch = 0
+    w.data_iter = iter(
+        [
+            {"x": torch.ones(2)},
+            {"x": torch.ones(2)},
+            {"x": torch.ones(2)},
+            {"x": torch.ones(2)},
+        ]
+    )
+    w.before_micro_batch = lambda m, is_last_micro_batch: _track_ctx(
+        is_last_micro_batch
+    )
+    monkeypatch.setattr(
+        "rlinf.workers.sft.fsdp_sft_worker.all_reduce_dict",
+        lambda d, op=None: d,
+    )
+
+    # Step 1: finite grad_norm -> logs applied lr=1.0 (before scheduler steps to 0.5), optimizer_steps=1
+    w._strategy = SimpleNamespace(clip_grad_norm_=lambda model: 1.5)
+    m1 = w.run_training()
+    assert events[:6] == [
+        "enter(last=False)",
+        "forward",
+        "exit(last=False)",
+        "enter(last=True)",
+        "forward",
+        "exit(last=True)",
+    ]
+    assert w.optimizer_steps == 1
+    assert m1["learning_rate"] == pytest.approx(1.0)
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.5)
+
+    # Step 2: non-finite grad_norm -> skips optimizer_steps & lr_scheduler.step()
+    w._strategy = SimpleNamespace(clip_grad_norm_=lambda model: float("nan"))
+    m2 = w.run_training()
+    assert w.optimizer_steps == 1
+    assert opt.param_groups[0]["lr"] == pytest.approx(0.5)
+    assert m2["learning_rate"] == pytest.approx(0.5)
+
+
+def test_video_frame_cache_ffmpeg_error_eviction_and_pts_none_guard(monkeypatch):
+    """Non-transient FFmpegError evicts reader; frame.pts is None is skipped; close() ignores errors."""
+    import av
+
+    closed_readers: list[str] = []
+
+    class _FakeFrame:
+        def __init__(self, pts, val: int = 7) -> None:
+            self.pts = pts
+            self.time_base = 0.1
+            self._val = val
+
+        def to_rgb(self):
+            return SimpleNamespace(
+                to_ndarray=lambda: np.full((8, 8, 3), self._val, dtype=np.uint8)
+            )
+
+    class _FakeReader:
+        def __init__(
+            self, tag: str, *, fail_ffmpeg: bool = False, fail_close: bool = False
+        ) -> None:
+            self.tag = tag
+            self.fail_ffmpeg = fail_ffmpeg
+            self.fail_close = fail_close
+            self.streams = SimpleNamespace(
+                video=[
+                    SimpleNamespace(
+                        time_base=0.1, codec_context=SimpleNamespace(thread_count=0)
+                    )
+                ]
+            )
+
+        def seek(self, *a, **kw) -> None:
+            if self.fail_ffmpeg:
+                raise av.FFmpegError(1, "corrupt packet")
+
+        def decode(self, video: int = 0):
+            return [_FakeFrame(None), _FakeFrame(1, val=42)]
+
+        def close(self) -> None:
+            closed_readers.append(self.tag)
+            if self.fail_close:
+                raise RuntimeError("close boom")
+
+    readers = iter(
+        [_FakeReader("r1", fail_ffmpeg=True), _FakeReader("r2", fail_close=True)]
+    )
+    monkeypatch.setattr(av, "open", lambda path, metadata_errors=None: next(readers))
+
+    cache = VideoFrameCache(max_files=2, max_io_retries=0)
+    with pytest.raises(av.FFmpegError):
+        cache.read("/fake/corrupt.mp4", timestamp=0.1, tolerance_s=0.2)
+    assert "/fake/corrupt.mp4" not in cache._readers
+    assert closed_readers == ["r1"]
+
+    # Second read skips pts=None frame cleanly and returns val=42 frame; close() tolerates close error.
+    arr = cache.read("/fake/corrupt.mp4", timestamp=0.1, tolerance_s=0.2)
+    assert int(arr[0, 0, 0]) == 42
+    cache.close()
+    assert closed_readers == ["r1", "r2"]
+    assert len(cache._readers) == 0
+
+
+def test_pi0_reduce_sft_loss_sample_weight_and_foreach_grad_norm():
+    """_reduce_sft_loss respects sample_loss_weight; _foreach_norm matches FP32 reference."""
+    from rlinf.hybrid_engines.fsdp.utils import get_grad_norm_for_mixed_precision
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+
+    policy = Pi0.__new__(Pi0)
+    policy._get_consft_tau = lambda: 0.0
+    policy._last_consft_metrics = None
+
+    per_elem = torch.tensor(
+        [
+            [[2.0, 2.0], [2.0, 2.0]],
+            [[10.0, 10.0], [10.0, 10.0]],
+        ],
+        dtype=torch.float32,
+    )
+    mask = torch.ones_like(per_elem, dtype=torch.bool)
+    sw = torch.tensor([1.0, 0.0], dtype=torch.float32)
+
+    loss_w = policy._reduce_sft_loss(
+        per_elem, False, mask, train=True, sample_loss_weight=sw
+    )
+    assert loss_w.item() == pytest.approx(1.0)  # mean([1*2.0, 0*10.0]) == 1.0
+
+    # All-False sample mask still raises ValueError on CPU path
+    bad_mask = mask.clone()
+    bad_mask[1] = False
+    with pytest.raises(ValueError, match="at least one supervised"):
+        policy._reduce_sft_loss(per_elem, False, bad_mask, train=True)
+
+    # Mixed-precision grad norm matches FP32 reference closely
+    p1 = torch.nn.Parameter(torch.randn(128, dtype=torch.float32))
+    p2 = torch.nn.Parameter(torch.randn(128, dtype=torch.bfloat16))
+    p1.grad = torch.randn_like(p1)
+    p2.grad = torch.randn_like(p2)
+    norm_fast = get_grad_norm_for_mixed_precision(
+        [p1, p2], 2.0, torch.tensor(0.0), torch.device("cpu")
+    )
+    norm_ref = torch.linalg.vector_norm(
+        torch.cat([p1.grad.float().reshape(-1), p2.grad.float().reshape(-1)]),
+        2.0,
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(norm_fast, norm_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_preprocess_molmo_image_pil_chain_parity():
+    """Chained PIL crop->pad produces bit-identical output to separate _resize_with_crop + _resize_with_pad."""
+    from rlinf.data.datasets.openpi_official.image import (
+        _resize_with_crop,
+        _resize_with_pad,
+        preprocess_molmo_image,
+    )
+
+    rng = np.random.default_rng(77)
+    img = rng.integers(0, 256, size=(352, 624, 3), dtype=np.uint8)
+    for slot, crop_mode, hw in (
+        ("base_0_rgb", "ext11_wrist43", (360, 360)),
+        ("left_wrist_0_rgb", "ext11_wrist43", (360, 480)),
+        ("base_0_rgb", "default", (360, 640)),
+    ):
+        fast = preprocess_molmo_image(
+            img, slot=slot, crop_mode=crop_mode, target_size=224
+        )
+        ref = _resize_with_pad(_resize_with_crop(img, hw[0], hw[1]), 224, 224)
+        assert np.array_equal(fast, ref)

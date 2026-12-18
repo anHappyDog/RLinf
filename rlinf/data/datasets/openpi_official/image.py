@@ -100,7 +100,7 @@ def augment_sim2real_image(
             arr = np.empty(out.shape, dtype=np.float32)
             for ch in range(3):
                 np.take(lut_f[:, ch], out[..., ch], out=arr[..., ch])
-            arr += rng.normal(0.0, sigma, size=out.shape).astype(np.float32)
+            arr += rng.standard_normal(out.shape, dtype=np.float32) * np.float32(sigma)
             out = np.clip(arr, 0.0, 255.0).astype(np.uint8)
         else:
             lut_u8 = np.clip(lut_f, 0.0, 255.0).astype(np.uint8)
@@ -187,10 +187,45 @@ def preprocess_molmo_image(
 ) -> np.ndarray:
     """Apply center crop (360x640 default or configured aspect) and square letterboxing."""
     crop_h, crop_w = crop_dimensions_for_slot(slot, crop_mode)
+    target = int(target_size)
+    if image.ndim == 3:
+        cropped_pil = _resize_with_crop_pil(
+            Image.fromarray(image), crop_h, crop_w, Image.BILINEAR
+        )
+        if post_crop_fn is None:
+            return np.asarray(
+                _resize_with_pad_pil(cropped_pil, target, target, Image.BILINEAR)
+            )
+        cropped_arr = post_crop_fn(np.asarray(cropped_pil))
+        if cropped_arr.shape[:2] == (target, target):
+            return cropped_arr
+        return np.asarray(
+            _resize_with_pad_pil(
+                Image.fromarray(cropped_arr), target, target, Image.BILINEAR
+            )
+        )
+    if post_crop_fn is None:
+        original_shape = image.shape
+        flat = image.reshape(-1, *original_shape[-3:])
+        resized = np.stack(
+            [
+                np.asarray(
+                    _resize_with_pad_pil(
+                        _resize_with_crop_pil(
+                            Image.fromarray(im), crop_h, crop_w, Image.BILINEAR
+                        ),
+                        target,
+                        target,
+                        Image.BILINEAR,
+                    )
+                )
+                for im in flat
+            ]
+        )
+        return resized.reshape(*original_shape[:-3], *resized.shape[-3:])
     cropped = _resize_with_crop(image, crop_h, crop_w)
-    if post_crop_fn is not None:
-        cropped = post_crop_fn(cropped)
-    return _resize_with_pad(cropped, int(target_size), int(target_size))
+    cropped = post_crop_fn(cropped)
+    return _resize_with_pad(cropped, target, target)
 
 
 def _resize_with_crop(images: np.ndarray, height: int, width: int) -> np.ndarray:

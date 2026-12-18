@@ -282,3 +282,53 @@ def test_qtarget_dataset_prompt_tracks_external_slot_swap_and_aux_drop(
     # Legacy row without task_by_camera stays on row["task"] even under swap.
     sample_legacy = ds_swap[2]
     assert sample_legacy["observation"]["prompt"] == "Pick up the yellow cylinder"
+
+
+def test_qtarget_passes_sample_rng_and_uses_image_target_size_placeholder(
+    tmp_path: Path,
+) -> None:
+    """CanonicalQtargetDataset forwards sample_rng to read_images and sizes missing placeholders to image_target_size."""
+    rows = [
+        {
+            "catalog_id": "ep:0",
+            "source_group_id": "g:0",
+            "schema_id": "demo",
+            "data_file": "/tmp/ep0.parquet",
+            "frames": 6,
+            "core_range": [0, 6],
+            "anchor_indices": [0],
+            "fps": 15.0,
+            "videos": _sample_videos(),
+            "task": "Pick up the red cube",
+        }
+    ]
+    _write_minimal_manifest(tmp_path, rows)
+
+    ds = CanonicalQtargetDataset(
+        tmp_path,
+        model_path=tmp_path,
+        split="train",
+        action_horizon=4,
+        auxiliary_view_keep_prob=0.0,
+        image_target_size=256,
+    )
+    ds._cache = _StubNumericCache()
+    ds._video_cache = _StubVideoCache()
+    ds._model_transform = lambda obs: dict(obs)
+    ds._model_action_dim = 8
+    ds._discrete_state_input = False
+
+    seen_rngs: list[Any] = []
+    orig_read_images = ds.read_images
+
+    def _spy_read_images(*args: Any, **kwargs: Any):
+        seen_rngs.append(kwargs.get("rng"))
+        return orig_read_images(*args, **kwargs)
+
+    ds.read_images = _spy_read_images  # type: ignore[method-assign]
+    sample = ds[(0, None, 0)]
+    assert len(seen_rngs) == 1
+    assert isinstance(seen_rngs[0], np.random.Generator)
+    assert sample["observation"]["image_mask"]["base_1_rgb"] is False
+    assert sample["observation"]["image"]["base_1_rgb"].shape == (256, 256, 3)
+    assert sample["observation"]["image"]["base_0_rgb"].shape == (256, 256, 3)

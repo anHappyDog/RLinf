@@ -44,6 +44,20 @@ def _is_transient_io_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_ffmpeg_error(exc: BaseException) -> bool:
+    try:
+        import av
+
+        ffmpeg_err = getattr(av, "FFmpegError", None)
+        if ffmpeg_err is not None and isinstance(exc, ffmpeg_err):
+            return True
+    except Exception:
+        pass
+    return (
+        type(exc).__module__.startswith("av.") and "error" in type(exc).__name__.lower()
+    )
+
+
 class VideoFrameCache:
     """Bounded process-local PyAV readers with LeRobot frame selection."""
 
@@ -81,12 +95,18 @@ class VideoFrameCache:
                 if reader.streams.video:
                     reader.streams.video[0].codec_context.thread_count = 1
             except Exception:
-                reader.close()
+                try:
+                    reader.close()
+                except Exception:
+                    pass
                 raise
             self._readers[path] = reader
             if len(self._readers) > self.max_files:
                 _, evicted = self._readers.popitem(last=False)
-                evicted.close()
+                try:
+                    evicted.close()
+                except Exception:
+                    pass
         self._readers.move_to_end(path)
         reader = self._readers[path]
         stream = reader.streams.video[0]
@@ -96,6 +116,8 @@ class VideoFrameCache:
         selected = None
         distance = np.float32(np.inf)
         for frame in reader.decode(video=0):
+            if frame.pts is None:
+                continue
             frame_time = float(frame.pts * frame.time_base)
             candidate = np.abs(target - np.float32(frame_time))
             # Float32 distances and strict updates preserve the first-nearest tie.
@@ -127,7 +149,7 @@ class VideoFrameCache:
             except Exception as exc:
                 is_transient = _is_transient_io_error(exc)
                 if not is_transient or attempt >= self.max_io_retries:
-                    if is_transient:
+                    if is_transient or _is_ffmpeg_error(exc):
                         self._drop_reader(path)
                     raise
                 self._drop_reader(path)
@@ -138,7 +160,10 @@ class VideoFrameCache:
     def close(self) -> None:
         """Close all cached video containers; the cache remains reusable."""
         for reader in self._readers.values():
-            reader.close()
+            try:
+                reader.close()
+            except Exception:
+                pass
         self._readers.clear()
 
     def __getstate__(self) -> dict[str, int | float]:

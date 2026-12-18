@@ -543,20 +543,22 @@ class Pi0(model.BaseModel):
         sm_cfg = getattr(self, "semantic_motor_cfg", None)
         return bool(sm_cfg is not None and sm_cfg.enabled)
 
-    def _is_prefix_frozen(self) -> bool:
-        """Return True when every parameter on the prefix path has requires_grad=False."""
-        if self._semantic_motor_enabled():
-            return False
+    def _collect_prefix_params(self) -> tuple[nn.Parameter, ...]:
+        """Collect all prefix-path parameters; returns ``()`` if any required group is empty."""
+        collected: list[nn.Parameter] = []
         img_params = list(self.img.parameters())
-        if not img_params or any(p.requires_grad for p in img_params):
-            return False
+        if not img_params:
+            return ()
+        collected.extend(img_params)
         if self.pcd and hasattr(self, "pointnet"):
             pcd_params = list(self.pointnet.parameters())
-            if not pcd_params or any(p.requires_grad for p in pcd_params):
-                return False
+            if not pcd_params:
+                return ()
+            collected.extend(pcd_params)
         emb_params = list(self.llm.embedder.parameters())
-        if not emb_params or any(p.requires_grad for p in emb_params):
-            return False
+        if not emb_params:
+            return ()
+        collected.extend(emb_params)
         for layer in self.llm.layers:
             blk = getattr(layer, "module", layer)
             for sub in (
@@ -565,16 +567,37 @@ class Pi0(model.BaseModel):
                 blk.mlps[0],
             ):
                 params = list(sub.parameters())
-                if not params or any(p.requires_grad for p in params):
-                    return False
+                if not params:
+                    return ()
+                collected.extend(params)
             attn = blk.attn
             for proj_list in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
                 proj = proj_list[0]
                 if proj is not None:
                     params = list(proj.parameters())
-                    if not params or any(p.requires_grad for p in params):
-                        return False
-        return True
+                    if not params:
+                        return ()
+                    collected.extend(params)
+        return tuple(collected)
+
+    def _is_prefix_frozen(self) -> bool:
+        """Return True when every parameter on the prefix path has requires_grad=False."""
+        if self._semantic_motor_enabled():
+            return False
+        struct_key = (
+            id(self.img),
+            id(self.llm.embedder),
+            len(self.llm.layers),
+            id(self.llm.layers[0]) if self.llm.layers else 0,
+            id(self.pointnet) if (self.pcd and hasattr(self, "pointnet")) else 0,
+        )
+        cached = getattr(self, "_prefix_params_cache", None)
+        if cached is None or cached[0] != struct_key:
+            params = self._collect_prefix_params()
+            self._prefix_params_cache = (struct_key, params)
+        else:
+            params = cached[1]
+        return bool(params) and not any(p.requires_grad for p in params)
 
     @staticmethod
     def _sample_flow_time(
@@ -1882,6 +1905,7 @@ class Pi0(model.BaseModel):
         *,
         train: bool = True,
         record_metrics: bool = True,
+        sample_loss_weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Reduce flow-matching MSE, giving masked samples equal weight.
 
@@ -1893,16 +1917,31 @@ class Pi0(model.BaseModel):
         reweighting ``mean_i(stop_grad(exp(-L_i / tau)) * L_i)``, optionally
         self-normalized to unit batch-mean weight when ``consft_self_norm=True``.
         """
+        device = per_element_loss.device
+        raw_mask_cpu: torch.Tensor | None = None
         if action_loss_mask is not None:
-            action_loss_mask = torch.as_tensor(
-                action_loss_mask, device=per_element_loss.device, dtype=torch.bool
-            )
-            if action_loss_mask.shape != per_element_loss.shape:
-                raise ValueError(
-                    "action_loss_mask must match per-element SFT loss shape "
-                    f"{tuple(per_element_loss.shape)}; "
-                    f"got {tuple(action_loss_mask.shape)}."
-                )
+            if isinstance(action_loss_mask, torch.Tensor):
+                if tuple(action_loss_mask.shape) != tuple(per_element_loss.shape):
+                    raise ValueError(
+                        "action_loss_mask must match per-element SFT loss shape "
+                        f"{tuple(per_element_loss.shape)}; "
+                        f"got {tuple(action_loss_mask.shape)}."
+                    )
+                if action_loss_mask.device.type == "cpu":
+                    raw_mask_cpu = action_loss_mask.to(dtype=torch.bool)
+                else:
+                    action_loss_mask = action_loss_mask.to(
+                        device=device, dtype=torch.bool
+                    )
+            else:
+                raw_mask_cpu = torch.as_tensor(action_loss_mask, dtype=torch.bool)
+                if tuple(raw_mask_cpu.shape) != tuple(per_element_loss.shape):
+                    raise ValueError(
+                        "action_loss_mask must match per-element SFT loss shape "
+                        f"{tuple(per_element_loss.shape)}; "
+                        f"got {tuple(raw_mask_cpu.shape)}."
+                    )
+
         if use_action_chunk_loss:
             horizon = (
                 self.action_chunk
@@ -1915,11 +1954,27 @@ class Pi0(model.BaseModel):
                 else per_element_loss.shape[-1]
             )
             per_element_loss = per_element_loss[:, :horizon, :env_dim]
-            if action_loss_mask is not None:
+            if raw_mask_cpu is not None:
+                raw_mask_cpu = raw_mask_cpu[:, :horizon, :env_dim]
+            elif action_loss_mask is not None:
                 action_loss_mask = action_loss_mask[:, :horizon, :env_dim]
 
         consft_tau = self._get_consft_tau() if train else 0.0
-        if action_loss_mask is not None:
+        if raw_mask_cpu is not None:
+            # Validate on CPU before H2D transfer to avoid a GPU->CPU stream sync.
+            valid_counts_cpu = raw_mask_cpu.sum(dim=(1, 2))
+            if bool((valid_counts_cpu == 0).any()):
+                raise ValueError(
+                    "action_loss_mask must retain at least one supervised "
+                    "element in every SFT sample."
+                )
+            mask_dev = raw_mask_cpu.to(device=device, non_blocking=True)
+            valid_counts = valid_counts_cpu.to(device=device, non_blocking=True)
+            sample_losses = (
+                per_element_loss.masked_fill(~mask_dev, 0.0).sum(dim=(1, 2))
+                / valid_counts
+            )
+        elif action_loss_mask is not None:
             valid_counts = action_loss_mask.sum(dim=(1, 2))
             if torch.any(valid_counts == 0):
                 raise ValueError(
@@ -1930,12 +1985,23 @@ class Pi0(model.BaseModel):
                 per_element_loss.masked_fill(~action_loss_mask, 0.0).sum(dim=(1, 2))
                 / valid_counts
             )
-        elif consft_tau > 0.0:
+        elif consft_tau > 0.0 or sample_loss_weight is not None:
             sample_losses = per_element_loss.mean(dim=(1, 2))
         else:
             if record_metrics:
                 self._last_consft_metrics = None
             return per_element_loss.mean()
+
+        sw: torch.Tensor | None = None
+        if sample_loss_weight is not None:
+            sw = torch.as_tensor(
+                sample_loss_weight, device=device, dtype=sample_losses.dtype
+            ).reshape(-1)
+            if sw.shape != (per_element_loss.shape[0],):
+                raise ValueError(
+                    "sample_loss_weight must match batch size "
+                    f"{per_element_loss.shape[0]}; got shape {tuple(sw.shape)}."
+                )
 
         if consft_tau > 0.0:
             raw_weights = torch.exp(-sample_losses.detach() / consft_tau)
@@ -1948,10 +2014,14 @@ class Pi0(model.BaseModel):
                     "consft_mean_weight": raw_weights.mean(),
                     "raw_fm_loss": sample_losses.detach().mean(),
                 }
+            if sw is not None:
+                weights = weights * sw
             return (weights * sample_losses).mean()
 
         if record_metrics:
             self._last_consft_metrics = None
+        if sw is not None:
+            return (sw * sample_losses).mean()
         return sample_losses.mean()
 
     def _get_vl_teacher(self, device: torch.device) -> Pi0:
@@ -2136,6 +2206,7 @@ class Pi0(model.BaseModel):
         noise: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
         drop_wrist: torch.Tensor | None = None,
+        sample_loss_weight: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute SFT loss with deep-layer V_pre consistency and/or base anchor.
 
@@ -2406,6 +2477,7 @@ class Pi0(model.BaseModel):
             action_loss_mask,
             train=train,
             record_metrics=True,
+            sample_loss_weight=sample_loss_weight,
         )
         vl_metrics: dict[str, torch.Tensor] = {
             "vl/clean_fm_loss": total_loss.detach(),
@@ -2595,12 +2667,20 @@ class Pi0(model.BaseModel):
                     vl_metrics["vl/act_aug_loss"] = act_aug_loss.detach()
                 if cfg.aug_fm_weight > 0.0:
                     per_elem_aug = torch.square(v_aug - u_t_sub)
+                    sample_weight_sub = (
+                        sample_loss_weight
+                        if (aug_indices is None or sample_loss_weight is None)
+                        else torch.as_tensor(sample_loss_weight, device=device)[
+                            aug_indices
+                        ]
+                    )
                     aug_fm_loss = self._reduce_sft_loss(
                         per_elem_aug,
                         use_action_chunk_loss,
                         action_loss_mask_sub,
                         train=train,
                         record_metrics=False,
+                        sample_loss_weight=sample_weight_sub,
                     )
                     total_loss = total_loss + float(cfg.aug_fm_weight) * aug_fm_loss
                     vl_metrics["vl/fm_aug_loss"] = aug_fm_loss.detach()
@@ -2692,6 +2772,9 @@ class Pi0(model.BaseModel):
         action_loss_mask = (
             data.get("action_loss_mask") if isinstance(data, dict) else None
         )
+        sample_loss_weight = (
+            data.get("sample_loss_weight") if isinstance(data, dict) else None
+        )
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
         vlm_ce_weight = self._get_vlm_ce_weight()
@@ -2714,6 +2797,7 @@ class Pi0(model.BaseModel):
                     use_action_chunk_loss=use_action_chunk_loss,
                     action_loss_mask=action_loss_mask,
                     train=train,
+                    sample_loss_weight=sample_loss_weight,
                     **sample_kwargs,
                 )
             else:
@@ -2726,6 +2810,7 @@ class Pi0(model.BaseModel):
                     use_action_chunk_loss,
                     action_loss_mask,
                     train=train,
+                    sample_loss_weight=sample_loss_weight,
                 )
             vlm_ce_metrics: dict[str, torch.Tensor] | None = None
             if train and vlm_ce_data is not None and vlm_ce_weight > 0.0:
@@ -2805,6 +2890,7 @@ class Pi0(model.BaseModel):
             use_action_chunk_loss,
             action_loss_mask,
             train=train,
+            sample_loss_weight=sample_loss_weight,
         )
         rlt_loss, _ = self._rlt_forward(prefix_output, prefix_mask)
         output = {
@@ -2876,6 +2962,7 @@ class Pi0(model.BaseModel):
                     if p.requires_grad:
                         p.requires_grad = False
                         frozen += 1
+        self._prefix_params_cache = None
         return frozen
 
     def freeze_vlm_layers(
@@ -2928,6 +3015,7 @@ class Pi0(model.BaseModel):
                 if p.requires_grad:
                     p.requires_grad = False
                     frozen += 1
+        self._prefix_params_cache = None
         return frozen
 
     def has_ae_lowrank_init(self) -> bool:

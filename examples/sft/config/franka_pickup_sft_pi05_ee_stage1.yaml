@@ -47,5 +47,7 @@ actor:
     sharding_strategy: hybrid_shard
     hybrid_shard_size: 8
     forward_prefetch: true
+    mixed_precision:
+      reduce_dtype: bf16
     gradient_checkpointing: false
     save_dcp_checkpoint: false

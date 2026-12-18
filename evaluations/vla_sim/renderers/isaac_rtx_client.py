@@ -130,7 +130,9 @@ def _prepare_worker_dir(cache_root: Path, worker_dir: Path) -> None:
             if seed_cache.is_dir():
                 _seed_cache_subtree(seed_cache, worker_dir / "cache")
             if seed_portable_cache.is_dir():
-                _seed_cache_subtree(seed_portable_cache, worker_dir / "kit-portable" / "cache")
+                _seed_cache_subtree(
+                    seed_portable_cache, worker_dir / "kit-portable" / "cache"
+                )
             break
 
     for subdir in (
@@ -355,6 +357,7 @@ class IsaacRtxRendererPool:
         remote_port_base: int = 29200,
         remote_ssh_tunnel: bool = False,
         asset_cache_dir: str | Path | None = None,
+        pipeline_waves: int = 1,
     ) -> None:
         self.phys_gpu_id = str(phys_gpu_id)
         self.isaac_python = Path(isaac_python)
@@ -362,11 +365,14 @@ class IsaacRtxRendererPool:
         self.workcell_usd = Path(workcell_usd)
         self.robot_usd_dir = Path(robot_usd_dir)
         self.envs_per_gpu = max(1, int(envs_per_gpu))
+        self.pipeline_waves = 2 if int(pipeline_waves) == 2 else 1
 
         remote_ssh_norm = str(remote_ssh).strip()
         remote_host_norm = str(remote_host).strip()
         raw_remote_gpus = [str(g).strip() for g in remote_gpus]
-        any_remote = bool(remote_ssh_norm) or bool(remote_host_norm) or bool(raw_remote_gpus)
+        any_remote = (
+            bool(remote_ssh_norm) or bool(remote_host_norm) or bool(raw_remote_gpus)
+        )
         if any_remote:
             if not (remote_ssh_norm and remote_host_norm and raw_remote_gpus):
                 raise ValueError(
@@ -379,7 +385,9 @@ class IsaacRtxRendererPool:
             seen_gpus: set[str] = set()
             for raw_g in raw_remote_gpus:
                 if not raw_g:
-                    raise ValueError(f"remote_gpus contains empty GPU ID: {remote_gpus!r}")
+                    raise ValueError(
+                        f"remote_gpus contains empty GPU ID: {remote_gpus!r}"
+                    )
                 try:
                     gpu_int = int(raw_g)
                 except ValueError as exc:
@@ -392,13 +400,17 @@ class IsaacRtxRendererPool:
                     )
                 canon = str(gpu_int)
                 if canon in seen_gpus:
-                    raise ValueError(f"Duplicate GPU ID {canon!r} in remote_gpus={remote_gpus!r}")
+                    raise ValueError(
+                        f"Duplicate GPU ID {canon!r} in remote_gpus={remote_gpus!r}"
+                    )
                 seen_gpus.add(canon)
                 norm_remote_gpus.append(canon)
 
             ssh_port_int = int(remote_ssh_port)
             if not (1 <= ssh_port_int <= 65535):
-                raise ValueError(f"remote_ssh_port must be in [1, 65535], got {remote_ssh_port}")
+                raise ValueError(
+                    f"remote_ssh_port must be in [1, 65535], got {remote_ssh_port}"
+                )
 
             workers_per_gpu = int(render_workers)
             if not (1 <= workers_per_gpu <= 16):
@@ -462,7 +474,9 @@ class IsaacRtxRendererPool:
             Path(server_script) if server_script is not None else _DEFAULT_SERVER_SCRIPT
         )
         self.asset_cache_dir = (
-            Path(asset_cache_dir) if asset_cache_dir is not None else (self.cache_dir / "asset_cache")
+            Path(asset_cache_dir)
+            if asset_cache_dir is not None
+            else (self.cache_dir / "asset_cache")
         )
         self.asset_cache_dir.mkdir(parents=True, exist_ok=True)
         self._asset_probe_path: Path | None = None
@@ -538,6 +552,7 @@ class IsaacRtxRendererPool:
                 self.aa_mode,
                 "--portable-root",
                 str(worker_dir / "kit-portable"),
+                "--exit-on-stdin-eof",
             ]
             log_path = worker_dir / "server.log"
             log_fh = open(log_path, "w", encoding="utf-8", buffering=1)
@@ -545,7 +560,7 @@ class IsaacRtxRendererPool:
                 proc = subprocess.Popen(
                     cmd,
                     env=env,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stdout=log_fh,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
@@ -606,7 +621,7 @@ class IsaacRtxRendererPool:
                             "-o",
                             "Compression=no",
                             "-L",
-                            f"{self.remote_host}:{port}:{self.remote_host}:{port}",
+                            f"127.0.0.1:{port}:{self.remote_host}:{port}",
                         ]
                         if self.remote_ssh_tunnel
                         else []
@@ -639,7 +654,9 @@ class IsaacRtxRendererPool:
                         proc=proc,
                         sock=None,
                         lock=threading.Lock(),
-                        tcp_host=self.remote_host,
+                        tcp_host="127.0.0.1"
+                        if self.remote_ssh_tunnel
+                        else self.remote_host,
                         tcp_port=port,
                         remote_gpu=rgpu,
                     )
@@ -696,7 +713,9 @@ class IsaacRtxRendererPool:
                     raise RuntimeError(
                         f"Protocol mismatch: client={PROTOCOL_VERSION}, server={proto_ver}"
                     )
-                if self._asset_probe_path is not None and not header.get("probe_ok", False):
+                if self._asset_probe_path is not None and not header.get(
+                    "probe_ok", False
+                ):
                     raise RuntimeError(
                         f"Remote Isaac RTX worker {worker.worker_idx} ({endpoint_desc}) "
                         f"failed shared-storage probe for {self._asset_probe_path}; "
@@ -705,7 +724,13 @@ class IsaacRtxRendererPool:
                 sock.settimeout(self.rpc_timeout_s)
                 worker.sock = sock
                 return
-            except (ConnectionRefusedError, FileNotFoundError, ConnectionError, TimeoutError, OSError) as exc:
+            except (
+                ConnectionRefusedError,
+                FileNotFoundError,
+                ConnectionError,
+                TimeoutError,
+                OSError,
+            ) as exc:
                 last_err = exc
                 sock.close()
                 time.sleep(0.15)
@@ -742,7 +767,9 @@ class IsaacRtxRendererPool:
     ) -> list[dict[str, np.ndarray]]:
         with worker.lock:
             if worker.sock is None:
-                raise RuntimeError(f"Worker {worker.worker_idx} socket is not connected")
+                raise RuntimeError(
+                    f"Worker {worker.worker_idx} socket is not connected"
+                )
             gpu_label = worker.remote_gpu or self.phys_gpu_id
             try:
                 worker.sock.settimeout(self.rpc_timeout_s)
@@ -774,7 +801,38 @@ class IsaacRtxRendererPool:
                 )
             return unpack_rgb_batch(header["items_meta"], payload)
 
-    def render_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, np.ndarray]]:
+    def _map_slot(self, slot_idx: int) -> tuple[int, int]:
+        """Map global ``slot_idx`` to ``(worker_idx, local_slot)``.
+
+        When 2-wave pipelining is active with an even ``workers_per_gpu >= 2``,
+        map Wave 0 slots ``[0, half)`` onto workers ``[0, W/2)`` and Wave 1
+        slots ``[half, envs_per_gpu)`` onto workers ``[W/2, W)`` so each worker
+        only renders slots belonging to the active wave while every wave spans
+        all remote GPUs.
+        """
+        if (
+            self.pipeline_waves == 2
+            and self.workers_per_gpu >= 2
+            and self.workers_per_gpu % 2 == 0
+            and self.envs_per_gpu >= 2
+        ):
+            half_envs = self.envs_per_gpu // 2
+            half_workers = self.render_workers // 2
+            if slot_idx < half_envs:
+                worker_w = slot_idx % half_workers
+                local_slot = (slot_idx // half_workers) % self.slots_per_worker
+            else:
+                rel = slot_idx - half_envs
+                worker_w = half_workers + (rel % half_workers)
+                local_slot = (rel // half_workers) % self.slots_per_worker
+            return worker_w, local_slot
+        worker_w = slot_idx % self.render_workers
+        local_slot = (slot_idx // self.render_workers) % self.slots_per_worker
+        return worker_w, local_slot
+
+    def render_batch(
+        self, requests: list[dict[str, Any]]
+    ) -> list[dict[str, np.ndarray]]:
         """Fan out FramePoseState requests across workers and reassemble in exact input order."""
         if self._closed:
             raise RuntimeError("IsaacRtxRendererPool is already closed")
@@ -784,8 +842,7 @@ class IsaacRtxRendererPool:
         buckets: dict[int, list[tuple[int, dict[str, Any]]]] = {}
         for orig_idx, req in enumerate(requests):
             slot_idx = int(req.get("slot_id", req.get("slot_idx", orig_idx)))
-            worker_w = slot_idx % self.render_workers
-            local_slot = (slot_idx // self.render_workers) % self.slots_per_worker
+            worker_w, local_slot = self._map_slot(slot_idx)
             wire_req = dict(req)
             wire_req["local_slot"] = local_slot
             buckets.setdefault(worker_w, []).append((orig_idx, wire_req))
@@ -795,7 +852,9 @@ class IsaacRtxRendererPool:
         if len(buckets) == 1:
             ((worker_w, indexed_items),) = buckets.items()
             wire_items = [it for _, it in indexed_items]
-            worker_frames = self._worker_render_batch(self._workers[worker_w], wire_items)
+            worker_frames = self._worker_render_batch(
+                self._workers[worker_w], wire_items
+            )
             for (orig_idx, _), frames in zip(indexed_items, worker_frames):
                 outputs[orig_idx] = frames
         else:
@@ -876,7 +935,7 @@ class IsaacRtxRendererPool:
                 if acquired:
                     worker.lock.release()
 
-        # 2. Close remote stdin pipes so --exit-on-stdin-eof triggers across all workers.
+        # 2. Close worker stdin pipes so --exit-on-stdin-eof triggers across all workers.
         for worker in self._workers:
             stdin = worker.proc.stdin
             if stdin is not None:
@@ -894,13 +953,21 @@ class IsaacRtxRendererPool:
                     remaining = max(0.1, wait_deadline - time.monotonic())
                     proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
-                if self.is_remote and worker.remote_pgid is not None and worker.remote_pgid > 0:
+                if (
+                    self.is_remote
+                    and worker.remote_pgid is not None
+                    and worker.remote_pgid > 0
+                ):
                     pgid = int(worker.remote_pgid)
-                    self._remote_kill_pgid(pgid, f"kill -TERM -- -{pgid} 2>/dev/null || true")
+                    self._remote_kill_pgid(
+                        pgid, f"kill -TERM -- -{pgid} 2>/dev/null || true"
+                    )
                     try:
                         proc.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
-                        self._remote_kill_pgid(pgid, f"kill -KILL -- -{pgid} 2>/dev/null || true")
+                        self._remote_kill_pgid(
+                            pgid, f"kill -KILL -- -{pgid} 2>/dev/null || true"
+                        )
                         try:
                             proc.wait(timeout=3.0)
                         except Exception:

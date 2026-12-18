@@ -558,10 +558,13 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                                 target_aux_totals = torch.zeros_like(stats)
                             target_aux_totals += stats
                             loss = output["action_loss"]
+                    eval_model_type = OmegaConf.select(
+                        self.cfg, "actor.model.model_type", default=None
+                    )
                     count = (
                         batch["inputs"]["action"].shape[0]
-                        if SupportedModel(self.cfg.actor.model.model_type)
-                        == SupportedModel.GR00T_N1D7
+                        if getattr(eval_model_type, "value", eval_model_type)
+                        == SupportedModel.GR00T_N1D7.value
                         else batch["actions"].shape[0]
                     )
                     totals[0] += loss.detach().double() * count
@@ -787,20 +790,36 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     )
                 else:
                     model_path = Path(self.cfg.actor.model.model_path)
-                    source_assets = next(
-                        model_path / directory
-                        for directory in (
-                            "assets",
-                            "upstream_assets",
-                            "actor/upstream_assets",
+                    search_roots = (
+                        (
+                            model_path.parent,
+                            model_path.parent.parent,
+                            model_path.parent.parent.parent,
                         )
-                        if (model_path / directory).is_dir()
+                        if model_path.is_file()
+                        else (model_path,)
                     )
-                    shutil.copytree(
-                        source_assets,
-                        root / "upstream_assets",
-                        dirs_exist_ok=True,
+                    source_assets = next(
+                        (
+                            base / directory
+                            for base in search_roots
+                            for directory in (
+                                "assets",
+                                "upstream_assets",
+                                "actor/upstream_assets",
+                            )
+                            if (base / directory).is_dir()
+                        ),
+                        None,
                     )
+                    if source_assets is not None:
+                        shutil.copytree(
+                            source_assets,
+                            root / "upstream_assets",
+                            dirs_exist_ok=True,
+                        )
+                    else:
+                        (root / "upstream_assets").mkdir(parents=True, exist_ok=True)
                     if self.cfg.data.official.get("recipe") == "canonical_qtarget":
                         from rlinf.data.datasets.openpi_official.qtarget import (
                             save_qtarget_assets,

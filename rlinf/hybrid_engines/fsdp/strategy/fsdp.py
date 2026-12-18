@@ -257,21 +257,21 @@ class FSDPStrategy(FSDPStrategyBase):
                     n_train / 1e6,
                 )
 
-        fsdp_kwargs = dict(
-            module=model,
-            param_init_fn=init_fn,
-            auto_wrap_policy=auto_wrap_policy,
-            device_id=int(os.environ["LOCAL_RANK"]),
-            sharding_strategy=sharding_strategy,
-            mixed_precision=mixed_precision,
-            sync_module_states=True,
-            device_mesh=device_mesh,
-            forward_prefetch=self.cfg.fsdp_config.forward_prefetch,
-            backward_prefetch=backward_prefetch,
-            limit_all_gathers=self.cfg.fsdp_config.limit_all_gathers,
-            use_orig_params=self.cfg.fsdp_config.use_orig_params,
-            cpu_offload=cpu_offload,
-        )
+        fsdp_kwargs = {
+            "module": model,
+            "param_init_fn": init_fn,
+            "auto_wrap_policy": auto_wrap_policy,
+            "device_id": int(os.environ["LOCAL_RANK"]),
+            "sharding_strategy": sharding_strategy,
+            "mixed_precision": mixed_precision,
+            "sync_module_states": True,
+            "device_mesh": device_mesh,
+            "forward_prefetch": self.cfg.fsdp_config.forward_prefetch,
+            "backward_prefetch": backward_prefetch,
+            "limit_all_gathers": self.cfg.fsdp_config.limit_all_gathers,
+            "use_orig_params": self.cfg.fsdp_config.use_orig_params,
+            "cpu_offload": cpu_offload,
+        }
         if ignored_modules:
             fsdp_kwargs["ignored_modules"] = ignored_modules
 
@@ -564,8 +564,13 @@ class FSDPStrategy(FSDPStrategyBase):
             return grad_norm
         clip_coef = max_norm / total_norm
         clip_coef = torch.clamp(clip_coef, max=1.0)
+        grouped_grads: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
         for g in grads:
-            g.mul_(clip_coef.to(device=g.device, dtype=g.dtype))
+            grouped_grads.setdefault((g.device, g.dtype), []).append(g)
+        for (g_device, g_dtype), group_grads in grouped_grads.items():
+            torch._foreach_mul_(
+                group_grads, clip_coef.to(device=g_device, dtype=g_dtype)
+            )
 
         return grad_norm
 

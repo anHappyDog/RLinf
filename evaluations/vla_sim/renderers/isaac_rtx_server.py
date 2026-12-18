@@ -43,29 +43,48 @@ _MANIFEST_CACHE_MAX = 128
 _MESH_CACHE_MAX = 256
 
 
-def _set_prim_local_pose(prim: Any, pos: np.ndarray, rot_3x3: np.ndarray) -> None:
-    """Write a pure rigid transform into a prim's local xformOp:transform."""
-    from pxr import Gf, UsdGeom
+def _get_or_create_transform_op(prim: Any) -> Any:
+    """Return a prim's local ``xformOp:transform``, creating it if absent."""
+    from pxr import UsdGeom
 
     xf = UsdGeom.Xformable(prim)
-    op = None
     for candidate in xf.GetOrderedXformOps():
         if candidate.GetOpType() == UsdGeom.XformOp.TypeTransform:
-            op = candidate
-            break
-    if op is None:
-        xf.ClearXformOpOrder()
-        op = xf.AddTransformOp()
+            return candidate
+    xf.ClearXformOpOrder()
+    return xf.AddTransformOp()
+
+
+def _set_transform_op_pose(op: Any, pos: np.ndarray, rot_3x3: np.ndarray) -> None:
+    """Write a pure rigid transform into a cached ``UsdGeom.XformOp``."""
+    from pxr import Gf
 
     # USD Gf.Matrix4d uses row-vector convention (p_parent = p_local * M):
     # rotation block is R^T and bottom row is translation.
     mat = Gf.Matrix4d(
-        float(rot_3x3[0, 0]), float(rot_3x3[1, 0]), float(rot_3x3[2, 0]), 0.0,
-        float(rot_3x3[0, 1]), float(rot_3x3[1, 1]), float(rot_3x3[2, 1]), 0.0,
-        float(rot_3x3[0, 2]), float(rot_3x3[1, 2]), float(rot_3x3[2, 2]), 0.0,
-        float(pos[0]), float(pos[1]), float(pos[2]), 1.0,
+        float(rot_3x3[0, 0]),
+        float(rot_3x3[1, 0]),
+        float(rot_3x3[2, 0]),
+        0.0,
+        float(rot_3x3[0, 1]),
+        float(rot_3x3[1, 1]),
+        float(rot_3x3[2, 1]),
+        0.0,
+        float(rot_3x3[0, 2]),
+        float(rot_3x3[1, 2]),
+        float(rot_3x3[2, 2]),
+        0.0,
+        float(pos[0]),
+        float(pos[1]),
+        float(pos[2]),
+        1.0,
     )
     op.Set(mat)
+
+
+def _set_prim_local_pose(prim: Any, pos: np.ndarray, rot_3x3: np.ndarray) -> None:
+    """Write a pure rigid transform into a prim's local xformOp:transform."""
+    _set_transform_op_pose(_get_or_create_transform_op(prim), pos, rot_3x3)
 
 
 def _create_pbr_material(
@@ -86,7 +105,9 @@ def _create_pbr_material(
     shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
     shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(metallic))
 
-    if texture_path is not None and os.path.isfile(texture_path):
+    if texture_path is not None:
+        if not os.path.isfile(str(texture_path)):
+            raise FileNotFoundError(f"Texture file not found: {texture_path}")
         uv_reader = UsdShade.Shader.Define(stage, f"{mat_path}/UV")
         uv_reader.CreateIdAttr("UsdPrimvarReader_float2")
         uv_reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
@@ -94,13 +115,17 @@ def _create_pbr_material(
 
         tex = UsdShade.Shader.Define(stage, f"{mat_path}/Texture")
         tex.CreateIdAttr("UsdUVTexture")
-        tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(str(texture_path)))
+        tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(
+            Sdf.AssetPath(str(texture_path))
+        )
         tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
         tex.CreateInput("wrapS", Sdf.ValueTypeNames.Token).Set("repeat")
         tex.CreateInput("wrapT", Sdf.ValueTypeNames.Token).Set("repeat")
         tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(uv_out)
         tex_rgb = tex.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
-        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(tex_rgb)
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+            tex_rgb
+        )
     else:
         shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(
             Gf.Vec3f(float(rgba[0]), float(rgba[1]), float(rgba[2]))
@@ -134,7 +159,9 @@ def mount_gripper(
     mount_path = f"{slot_root}/RobotiqMount"
 
     root = stage.DefinePrim(robotiq_path, "Xform")
-    root.GetReferences().AddReference(str(gripper_usd), Sdf.Path("/World/Robotiq_2F_85"))
+    root.GetReferences().AddReference(
+        str(gripper_usd), Sdf.Path("/World/Robotiq_2F_85")
+    )
     root.RemoveAPI(UsdPhysics.ArticulationRootAPI)
 
     flange = stage.GetPrimAtPath(flange_path)
@@ -173,10 +200,26 @@ class _WorkcellSlot:
     x_offset: float
     robot: Any
     cameras: dict[str, Any] = field(default_factory=dict)
+    cam_prims: dict[str, Any] = field(default_factory=dict)
+    cam_last_pose: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    cam_last_intrinsics: dict[str, tuple[float, ...]] = field(default_factory=dict)
     arm_indices: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
     gripper_dof_map: dict[str, int] = field(default_factory=dict)
+    joint_indices: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int32)
+    )
+    joint_zeros: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float64)
+    )
+    joint_values: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float64)
+    )
+    gripper_scales: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.float64)
+    )
     scene_id: str | None = None
     geom_prims: dict[int, Any] = field(default_factory=dict)
+    geom_xform_ops: dict[int, Any] = field(default_factory=dict)
 
 
 def _compute_render_ticks(
@@ -209,7 +252,6 @@ class MultiSlotIsaacRtxRenderer:
         from isaacsim.core.api import World
         from isaacsim.core.prims import SingleArticulation
         from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
-        from isaacsim.sensors.camera import Camera
         from pxr import Gf, UsdGeom, UsdLux, UsdPhysics
 
         self.render_size = (int(render_size[0]), int(render_size[1]))
@@ -219,7 +261,9 @@ class MultiSlotIsaacRtxRenderer:
             raise ValueError(f"Unsupported aa_mode={self.aa_mode!r}")
 
         arm_usd = Path(robot_usd_dir) / "Franka" / "FR3" / "fr3.usd"
-        gripper_usd = Path(robot_usd_dir) / "Robotiq" / "2F-85" / "Robotiq_2F_85_edit.usd"
+        gripper_usd = (
+            Path(robot_usd_dir) / "Robotiq" / "2F-85" / "Robotiq_2F_85_edit.usd"
+        )
         if not arm_usd.is_file():
             raise FileNotFoundError(f"FR3 USD not found: {arm_usd}")
         if not gripper_usd.is_file():
@@ -232,7 +276,9 @@ class MultiSlotIsaacRtxRenderer:
         gc.enable()
         settings = carb.settings.get_settings()
         settings.set("/app/viewport/grid/enabled", False)
-        settings.set("/rtx-transient/resourcemanager/texturestreaming/memoryBudget", 0.1)
+        settings.set(
+            "/rtx-transient/resourcemanager/texturestreaming/memoryBudget", 0.1
+        )
         if self.aa_mode == "dlaa":
             settings.set("/rtx/post/dlss/execMode", 3)
             settings.set("/rtx/post/aa/op", 2)
@@ -243,7 +289,9 @@ class MultiSlotIsaacRtxRenderer:
             settings.set("/rtx/post/dlss/execMode", 0)
             settings.set("/rtx/post/aa/op", 0)
 
-        self.world = World(physics_dt=1e-5, rendering_dt=0.066, stage_units_in_meters=1.0)
+        self.world = World(
+            physics_dt=1e-5, rendering_dt=0.066, stage_units_in_meters=1.0
+        )
         self.stage = get_current_stage()
 
         # Zero gravity so the 1e-5s kinematic flush never sags any arm or finger.
@@ -261,7 +309,6 @@ class MultiSlotIsaacRtxRenderer:
         UsdGeom.Xformable(sun).AddRotateXYZOp().Set(Gf.Vec3f(28.0, 22.0, 0.0))
 
         # Construct S spatially separated workcells at x_offset = s * 12.0 m.
-        w, h = self.render_size
         self.slots: list[_WorkcellSlot] = []
         for s in range(self.slots_per_worker):
             slot_root = f"/World/Slot_{s}"
@@ -313,23 +360,14 @@ class MultiSlotIsaacRtxRenderer:
 
             self.stage.DefinePrim(f"{slot_root}/SimObjects", "Xform")
 
-            cameras: dict[str, Any] = {}
-            for cam_slot in DEFAULT_CAMERA_SLOTS:
-                cam_path = f"{slot_root}/Cam_{cam_slot}"
-                cam = Camera(cam_path, name=f"cam_s{s}_{cam_slot}", resolution=(w, h))
-                cam_prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam_path))
-                cam_prim.CreateClippingRangeAttr(
-                    Gf.Vec2f(CAMERA_CLIP_RANGE[0], CAMERA_CLIP_RANGE[1])
-                )
-                cameras[cam_slot] = cam
-
+            # Cameras are lazily created in _ensure_camera() so unused slots (e.g.
+            # split base/wrist rendering or blackout) incur zero Hydra overhead.
             self.slots.append(
                 _WorkcellSlot(
                     slot_idx=s,
                     slot_root=slot_root,
                     x_offset=x_off,
                     robot=robot,
-                    cameras=cameras,
                 )
             )
 
@@ -341,16 +379,19 @@ class MultiSlotIsaacRtxRenderer:
                 [dof_names.index(n) for n in ARM_DOF_NAMES], dtype=np.int32
             )
             slot.gripper_dof_map = {
-                dname: idx for idx, dname in enumerate(dof_names) if dname not in ARM_DOF_NAMES
+                dname: idx
+                for idx, dname in enumerate(dof_names)
+                if dname not in ARM_DOF_NAMES
             }
-            for cam in slot.cameras.values():
-                cam.initialize()
+            self._init_slot_joint_buffers(slot)
 
         for _ in range(int(warmup_frames)):
             self.world.render()
 
         self._manifest_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._mesh_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = OrderedDict()
+        self._mesh_cache: OrderedDict[
+            str, tuple[np.ndarray, np.ndarray, np.ndarray]
+        ] = OrderedDict()
 
     def _cache_manifest(self, scene_id: str, manifest: dict[str, Any]) -> None:
         self._manifest_cache[scene_id] = manifest
@@ -358,7 +399,9 @@ class MultiSlotIsaacRtxRenderer:
         while len(self._manifest_cache) > _MANIFEST_CACHE_MAX:
             self._manifest_cache.popitem(last=False)
 
-    def _load_mesh_npz(self, mesh_npz_path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _load_mesh_npz(
+        self, mesh_npz_path: str
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         cached = self._mesh_cache.get(mesh_npz_path)
         if cached is not None:
             self._mesh_cache.move_to_end(mesh_npz_path)
@@ -384,14 +427,40 @@ class MultiSlotIsaacRtxRenderer:
 
         w, h = self.render_size
         cam_path = f"{slot.slot_root}/Cam_{cam_slot}"
-        cam = Camera(cam_path, name=f"cam_s{slot.slot_idx}_{cam_slot}", resolution=(w, h))
+        cam = Camera(
+            cam_path, name=f"cam_s{slot.slot_idx}_{cam_slot}", resolution=(w, h)
+        )
         cam_prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam_path))
-        cam_prim.CreateClippingRangeAttr(Gf.Vec2f(CAMERA_CLIP_RANGE[0], CAMERA_CLIP_RANGE[1]))
+        cam_prim.CreateClippingRangeAttr(
+            Gf.Vec2f(CAMERA_CLIP_RANGE[0], CAMERA_CLIP_RANGE[1])
+        )
         cam.initialize()
         slot.cameras[cam_slot] = cam
+        slot.cam_prims[cam_slot] = cam_prim
         return cam, True
 
-    def _rebuild_slot_scene(self, slot: _WorkcellSlot, manifest: dict[str, Any]) -> None:
+    @staticmethod
+    def _init_slot_joint_buffers(slot: _WorkcellSlot) -> None:
+        """Preallocate joint index/zero/value buffers for zero-alloc per-chunk updates."""
+        indices = list(slot.arm_indices.tolist())
+        scales: list[float] = []
+        for dname, idx in slot.gripper_dof_map.items():
+            if "inner_finger_joint" in dname or "inner_finger_knuckle" in dname:
+                scale = -1.0
+            elif "outer_finger" in dname:
+                scale = 0.0
+            else:
+                scale = 1.0
+            indices.append(idx)
+            scales.append(scale)
+        slot.joint_indices = np.asarray(indices, dtype=np.int32)
+        slot.joint_zeros = np.zeros(len(indices), dtype=np.float64)
+        slot.joint_values = np.zeros(len(indices), dtype=np.float64)
+        slot.gripper_scales = np.asarray(scales, dtype=np.float64)
+
+    def _rebuild_slot_scene(
+        self, slot: _WorkcellSlot, manifest: dict[str, Any]
+    ) -> None:
         """Replace all visual objects under ``/World/Slot_{s}/SimObjects`` with zero prim leaks."""
         from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
 
@@ -401,12 +470,15 @@ class MultiSlotIsaacRtxRenderer:
             for child in list(sim_root.GetChildren()):
                 self.stage.RemovePrim(child.GetPath())
         slot.geom_prims.clear()
+        slot.geom_xform_ops.clear()
         slot.scene_id = None
 
         # Gate-1 Guardrail #1: DeskSurface is a child of /World/Slot_{s}/RealAppearance,
         # so its local pose uses (0, 0, desk_dz) with NO +x_offset.
         desk_dz = float(manifest.get("desk_dz", 0.0))
-        desk_prim = self.stage.GetPrimAtPath(f"{slot.slot_root}/RealAppearance/DeskSurface")
+        desk_prim = self.stage.GetPrimAtPath(
+            f"{slot.slot_root}/RealAppearance/DeskSurface"
+        )
         if desk_prim.IsValid():
             _set_prim_local_pose(
                 desk_prim,
@@ -453,18 +525,23 @@ class MultiSlotIsaacRtxRenderer:
                 geom_prim = child.GetPrim()
             elif gtype == "mesh":
                 if not mesh_npz_path or not os.path.isfile(str(mesh_npz_path)):
-                    self.stage.RemovePrim(prim_path)
-                    continue
+                    raise FileNotFoundError(
+                        f"Mesh asset NPZ not found for geom gid={gid}: {mesh_npz_path!r}"
+                    )
                 verts, faces, fv_uv = self._load_mesh_npz(str(mesh_npz_path))
                 mesh = UsdGeom.Mesh.Define(self.stage, f"{prim_path}/Geom")
                 mesh.CreateDoubleSidedAttr(True)
                 mesh.CreateSubdivisionSchemeAttr("none")
                 mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(verts))
                 mesh.CreateFaceVertexCountsAttr(Vt.IntArray([3] * len(faces)))
-                mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces.reshape(-1)))
+                mesh.CreateFaceVertexIndicesAttr(
+                    Vt.IntArray.FromNumpy(faces.reshape(-1))
+                )
                 if fv_uv.size > 0 and tex_path is not None:
                     pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
-                        "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying
+                        "st",
+                        Sdf.ValueTypeNames.TexCoord2fArray,
+                        UsdGeom.Tokens.faceVarying,
                     )
                     pv.Set(Vt.Vec2fArray.FromNumpy(fv_uv))
                 geom_prim = mesh.GetPrim()
@@ -484,6 +561,7 @@ class MultiSlotIsaacRtxRenderer:
                 mat, bindingStrength=UsdShade.Tokens.strongerThanDescendants
             )
             slot.geom_prims[gid] = xf_prim
+            slot.geom_xform_ops[gid] = _get_or_create_transform_op(xf_prim)
 
         slot.scene_id = str(manifest["scene_id"])
 
@@ -493,26 +571,18 @@ class MultiSlotIsaacRtxRenderer:
         arm_qpos: list[float],
         gripper_driver_rad: float,
     ) -> tuple[np.ndarray, np.ndarray]:
+        if len(slot.joint_indices) == 0 and (
+            len(slot.arm_indices) > 0 or slot.gripper_dof_map
+        ):
+            self._init_slot_joint_buffers(slot)
+        n_arm = len(slot.arm_indices)
+        if len(arm_qpos) != n_arm:
+            raise ValueError(f"Expected {n_arm} arm joints, got {len(arm_qpos)}")
         drv_clamped = float(np.clip(float(gripper_driver_rad), 0.0, math.pi / 4.0))
-        indices = list(slot.arm_indices.tolist())
-        values = [float(v) for v in arm_qpos]
-        if len(values) != len(indices):
-            raise ValueError(
-                f"Expected {len(indices)} arm joints, got {len(values)}"
-            )
-        for dname, idx in slot.gripper_dof_map.items():
-            if "inner_finger_joint" in dname or "inner_finger_knuckle" in dname:
-                val = -drv_clamped
-            elif "outer_finger" in dname:
-                val = 0.0
-            else:
-                val = drv_clamped
-            indices.append(idx)
-            values.append(val)
-        return (
-            np.asarray(indices, dtype=np.int32),
-            np.asarray(values, dtype=np.float64),
-        )
+        slot.joint_values[:n_arm] = arm_qpos
+        if slot.gripper_scales.size:
+            slot.joint_values[n_arm:] = slot.gripper_scales * drv_clamped
+        return slot.joint_indices, slot.joint_values
 
     def _sync_slot_camera(
         self,
@@ -523,11 +593,26 @@ class MultiSlotIsaacRtxRenderer:
         from pxr import UsdGeom
 
         cam, created = self._ensure_camera(slot, cam_slot)
-        pos = np.asarray(cam_cfg["pos"], dtype=np.float64).copy()
-        # Gate-1 Guardrail #1: ONLY Camera.set_world_pose adds slot.x_offset!
-        pos[0] += slot.x_offset
-        quat_wxyz = np.asarray(cam_cfg["quat_wxyz"], dtype=np.float64)
-        cam.set_world_pose(position=pos, orientation=quat_wxyz, camera_axes="usd")
+        raw_pos = cam_cfg["pos"]
+        raw_quat = cam_cfg["quat_wxyz"]
+        pose_key = (
+            float(raw_pos[0]),
+            float(raw_pos[1]),
+            float(raw_pos[2]),
+            float(raw_quat[0]),
+            float(raw_quat[1]),
+            float(raw_quat[2]),
+            float(raw_quat[3]),
+        )
+        if created or slot.cam_last_pose.get(cam_slot) != pose_key:
+            pos = np.array(
+                [pose_key[0] + slot.x_offset, pose_key[1], pose_key[2]],
+                dtype=np.float64,
+            )
+            # Gate-1 Guardrail #1: ONLY Camera.set_world_pose adds slot.x_offset!
+            quat_wxyz = np.array(pose_key[3:], dtype=np.float64)
+            cam.set_world_pose(position=pos, orientation=quat_wxyz, camera_axes="usd")
+            slot.cam_last_pose[cam_slot] = pose_key
 
         w = float(cam_cfg["width"])
         h = float(cam_cfg["height"])
@@ -535,14 +620,19 @@ class MultiSlotIsaacRtxRenderer:
         fy = float(cam_cfg["fy"])
         cx = float(cam_cfg["cx"])
         cy = float(cam_cfg["cy"])
-
-        prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam.prim_path))
-        focal = CAMERA_FOCAL_LENGTH_MM
-        prim.GetFocalLengthAttr().Set(focal)
-        prim.GetHorizontalApertureAttr().Set(focal * w / fx)
-        prim.GetVerticalApertureAttr().Set(focal * h / fy)
-        prim.GetHorizontalApertureOffsetAttr().Set(focal * (0.5 * w - cx) / fx)
-        prim.GetVerticalApertureOffsetAttr().Set(focal * (cy - 0.5 * h) / fy)
+        intr_key = (w, h, fx, fy, cx, cy)
+        if created or slot.cam_last_intrinsics.get(cam_slot) != intr_key:
+            prim = slot.cam_prims.get(cam_slot)
+            if prim is None:
+                prim = UsdGeom.Camera(self.stage.GetPrimAtPath(cam.prim_path))
+                slot.cam_prims[cam_slot] = prim
+            focal = CAMERA_FOCAL_LENGTH_MM
+            prim.GetFocalLengthAttr().Set(focal)
+            prim.GetHorizontalApertureAttr().Set(focal * w / fx)
+            prim.GetVerticalApertureAttr().Set(focal * h / fy)
+            prim.GetHorizontalApertureOffsetAttr().Set(focal * (0.5 * w - cx) / fx)
+            prim.GetVerticalApertureOffsetAttr().Set(focal * (cy - 0.5 * h) / fy)
+            slot.cam_last_intrinsics[cam_slot] = intr_key
         return created
 
     def _capture_camera_rgb(
@@ -608,6 +698,7 @@ class MultiSlotIsaacRtxRenderer:
             any_scene_switched = False
             lazy_cam_created = False
             updated_joints: list[tuple[_WorkcellSlot, np.ndarray, np.ndarray]] = []
+            any_cameras = any(bool(item.get("cameras")) for _, _, item in wave)
 
             for _, local_slot, item in wave:
                 slot = self.slots[local_slot]
@@ -629,26 +720,32 @@ class MultiSlotIsaacRtxRenderer:
                     self._rebuild_slot_scene(slot, resolved_manifest)
                     any_scene_switched = True
 
+                if not any_cameras:
+                    continue
+
                 # Stage joint positions + zero velocities before the single wave physics flush.
                 indices, values = self._build_joint_targets(
                     slot,
                     item["arm_qpos"],
                     float(item["gripper_driver_rad"]),
                 )
-                zeros = np.zeros(len(indices), dtype=np.float64)
                 slot.robot.set_joint_positions(values, joint_indices=indices)
-                slot.robot.set_joint_velocities(zeros, joint_indices=indices)
+                slot.robot.set_joint_velocities(slot.joint_zeros, joint_indices=indices)
                 updated_joints.append((slot, indices, values))
 
                 # Update visual geom local poses directly from MuJoCo (NO +x_offset!).
                 for pose_entry in item.get("geom_poses", ()):
                     gid = int(pose_entry[0])
-                    prim = slot.geom_prims.get(gid)
-                    if prim is None:
-                        continue
+                    op = slot.geom_xform_ops.get(gid)
+                    if op is None:
+                        prim = slot.geom_prims.get(gid)
+                        if prim is None:
+                            continue
+                        op = _get_or_create_transform_op(prim)
+                        slot.geom_xform_ops[gid] = op
                     pos = np.asarray(pose_entry[1], dtype=np.float64)
                     rot = np.asarray(pose_entry[2], dtype=np.float64).reshape(3, 3)
-                    _set_prim_local_pose(prim, pos, rot)
+                    _set_transform_op_pose(op, pos, rot)
 
                 # Sync requested cameras for this slot.
                 for cam_slot, cam_cfg in item.get("cameras", {}).items():
@@ -656,14 +753,18 @@ class MultiSlotIsaacRtxRenderer:
                     if created:
                         lazy_cam_created = True
 
+            if not any_cameras:
+                for orig_idx, _, _ in wave:
+                    results[orig_idx] = {}
+                continue
+
             # Single kinematic PhysX flush for all updated slots in this wave.
             self.world.step(render=False)
 
             # Re-pin exact joint positions so PhysX drives cannot drift from MuJoCo.
             for slot, indices, values in updated_joints:
-                zeros = np.zeros(len(indices), dtype=np.float64)
                 slot.robot.set_joint_positions(values, joint_indices=indices)
-                slot.robot.set_joint_velocities(zeros, joint_indices=indices)
+                slot.robot.set_joint_velocities(slot.joint_zeros, joint_indices=indices)
 
             # Isaac Sim 4.5 Camera/Replicator rgb annotator has a 3-tick pipeline depth
             # (USD write -> Hydra sync -> RTX render -> annotator readback). With FXAA/none
@@ -852,36 +953,52 @@ def _serve_forever(
                             probe_path = header.get("asset_probe_path")
                             if probe_path is not None:
                                 reply["probe_ok"] = os.path.isfile(str(probe_path))
-                            send_message(conn, reply)
+                            try:
+                                send_message(conn, reply)
+                            except (BrokenPipeError, ConnectionError, OSError):
+                                break
                         elif op == "render_batch":
                             try:
                                 items = header.get("items", [])
                                 batch_frames = renderer.render_batch(items)
                                 items_meta, payload = pack_rgb_batch(batch_frames)
-                                send_message(
-                                    conn,
-                                    {"status": "ok", "items_meta": items_meta},
-                                    payload,
-                                )
                             except Exception as exc:
                                 tb = traceback.format_exc()
                                 print(tb, file=sys.stderr, flush=True)
-                                send_message(
-                                    conn,
-                                    {
-                                        "status": "error",
-                                        "error": f"{type(exc).__name__}: {exc}",
-                                        "traceback": tb,
-                                    },
-                                )
+                                try:
+                                    send_message(
+                                        conn,
+                                        {
+                                            "status": "error",
+                                            "error": f"{type(exc).__name__}: {exc}",
+                                            "traceback": tb,
+                                        },
+                                    )
+                                except (BrokenPipeError, ConnectionError, OSError):
+                                    break
+                            else:
+                                try:
+                                    send_message(
+                                        conn,
+                                        {"status": "ok", "items_meta": items_meta},
+                                        payload,
+                                    )
+                                except (BrokenPipeError, ConnectionError, OSError):
+                                    break
                         elif op == "shutdown":
-                            send_message(conn, {"status": "ok"})
+                            try:
+                                send_message(conn, {"status": "ok"})
+                            except (BrokenPipeError, ConnectionError, OSError):
+                                pass
                             shutdown_requested = True
                         else:
-                            send_message(
-                                conn,
-                                {"status": "error", "error": f"Unknown op: {op!r}"},
-                            )
+                            try:
+                                send_message(
+                                    conn,
+                                    {"status": "error", "error": f"Unknown op: {op!r}"},
+                                )
+                            except (BrokenPipeError, ConnectionError, OSError):
+                                break
             finally:
                 with conn_lock:
                     if active_conn[0] is conn:
@@ -896,7 +1013,12 @@ def _serve_forever(
             server_sock.close()
         except OSError:
             pass
-        if (not use_tcp) and (not is_abstract) and socket_addr and os.path.exists(socket_addr):
+        if (
+            (not use_tcp)
+            and (not is_abstract)
+            and socket_addr
+            and os.path.exists(socket_addr)
+        ):
             try:
                 os.unlink(socket_addr)
             except OSError:
@@ -904,7 +1026,9 @@ def _serve_forever(
 
 
 def _parse_args() -> tuple[argparse.Namespace, list[str]]:
-    parser = argparse.ArgumentParser(description="Multi-slot Isaac Sim 4.5 RTX renderer server.")
+    parser = argparse.ArgumentParser(
+        description="Multi-slot Isaac Sim 4.5 RTX renderer server."
+    )
     parser.add_argument("--socket-addr", default="", type=str)
     parser.add_argument("--tcp-host", default="", type=str)
     parser.add_argument("--tcp-port", type=int, default=0)
@@ -961,7 +1085,9 @@ def main() -> None:
             slots_per_worker=args.slots_per_worker,
             aa_mode=args.aa_mode,
         )
-        socket_addr = decode_cli_socket_address(args.socket_addr) if args.socket_addr else ""
+        socket_addr = (
+            decode_cli_socket_address(args.socket_addr) if args.socket_addr else ""
+        )
         _serve_forever(
             renderer,
             socket_addr,
