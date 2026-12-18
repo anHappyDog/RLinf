@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -121,7 +123,9 @@ def test_base_link_d18_tcp_abs_ik_action_roundtrip() -> None:
 
         p_tcp, r_d18 = robolab_env.robolab_base_link_to_d18_tcp(p_bl, r_bl)
         assert np.isclose(np.linalg.det(r_d18), 1.0)
-        assert np.allclose(p_tcp - p_bl, r_bl @ np.array([0.131, 0.0, 0.0]), atol=1e-12)
+        assert np.allclose(
+            p_tcp - p_bl, r_bl @ np.array([0.1445, 0.0, 0.0]), atol=1e-12
+        )
 
         act = robolab_env.d18_tcp_to_robolab_abs_ik_action(p_tcp, r_d18, grip_in)
         assert act.shape == (8,)
@@ -281,9 +285,125 @@ def test_gripper_width_resize_intent_and_gpu_helpers() -> None:
         == "drawer_close"
     )
 
-    with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "1"}, clear=False):
+    with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "1,2"}, clear=False):
         assert robolab_env.resolve_active_gpu_idx() == 1
+        assert robolab_env.resolve_active_gpu_idx(0) == 0
         assert robolab_env.resolve_active_gpu_idx(3) == 3
+    with mock.patch.dict("os.environ", {}, clear=True):
+        assert robolab_env.resolve_active_gpu_idx() == 0
+        assert robolab_env.RoboLabSession("GrabABagelTask").active_gpu == 0
+        assert (
+            robolab_env.RoboLabSession("GrabABagelTask", active_gpu=2).active_gpu == 2
+        )
+
+
+def test_robolab_session_keeps_lazy_sensor_update_with_depth(tmp_path: Path) -> None:
+    """RoboLabSession keeps lazy_sensor_update=True when enable_depth=True and passes activeGpu."""
+    captured: dict[str, Any] = {}
+
+    class _FakeApp:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeAppLauncher:
+        def __init__(self, **kwargs: Any) -> None:
+            captured["launcher_kwargs"] = kwargs
+            self.app = _FakeApp()
+
+    ext_cam = types.SimpleNamespace(height=720, width=1280, data_types=["rgb"])
+    wri_cam = types.SimpleNamespace(height=720, width=1280, data_types=["rgb"])
+    scene_cfg = types.SimpleNamespace(
+        lazy_sensor_update=True,
+        over_shoulder_left_camera=ext_cam,
+        wrist_cam=wri_cam,
+        egocentric_mirrored_camera=object(),
+    )
+    obs_cfg = types.SimpleNamespace(viewport_cam=object())
+    fake_env_cfg = types.SimpleNamespace(
+        scene=scene_cfg, observations=obs_cfg, instruction="Grab a bagel"
+    )
+
+    class _FakeEnv:
+        max_episode_length = 300
+
+        def __init__(self) -> None:
+            self.closed = False
+            self.scene = {
+                "robot": types.SimpleNamespace(
+                    data=types.SimpleNamespace(
+                        body_names=[
+                            "base_link",
+                            "left_inner_finger",
+                            "right_inner_finger",
+                        ]
+                    )
+                )
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_env = _FakeEnv()
+
+    def _fake_create_env(env_cfg: Any, **kwargs: Any) -> tuple[Any, Any]:
+        captured["env_cfg"] = env_cfg
+        captured["create_env_kwargs"] = kwargs
+        return fake_env, env_cfg
+
+    robolab_constants = types.SimpleNamespace(
+        ENABLE_SUBTASK_PROGRESS_CHECKING=False,
+        set_output_dir=lambda d: captured.setdefault("output_dir", d),
+    )
+    robolab_pkg = types.ModuleType("robolab")
+    robolab_pkg.constants = robolab_constants  # type: ignore[attr-defined]
+    fake_modules = {
+        "cv2": types.ModuleType("cv2"),
+        "isaaclab": types.ModuleType("isaaclab"),
+        "isaaclab.app": types.SimpleNamespace(AppLauncher=_FakeAppLauncher),
+        "robolab": robolab_pkg,
+        "robolab.constants": robolab_constants,
+        "robolab.core": types.ModuleType("robolab.core"),
+        "robolab.core.environments": types.ModuleType("robolab.core.environments"),
+        "robolab.core.environments.config": types.SimpleNamespace(
+            parse_env_cfg=lambda *_a, **_kw: fake_env_cfg
+        ),
+        "robolab.core.environments.runtime": types.SimpleNamespace(
+            create_env=_fake_create_env
+        ),
+        "robolab.core.task": types.ModuleType("robolab.core.task"),
+        "robolab.core.task.instruction": types.SimpleNamespace(
+            primary_instruction=lambda instr: (0, instr)
+        ),
+        "robolab.registrations": types.ModuleType("robolab.registrations"),
+        "robolab.registrations.droid": types.ModuleType("robolab.registrations.droid"),
+        "robolab.registrations.droid.auto_env_registrations_abs_ik": types.SimpleNamespace(
+            auto_register_droid_abs_ik_envs=lambda **_kw: None
+        ),
+    }
+
+    with mock.patch.dict(sys.modules, fake_modules):
+        with robolab_env.RoboLabSession(
+            "GrabABagelTask",
+            seed=7,
+            active_gpu=2,
+            robolab_root=tmp_path,
+            output_dir=tmp_path / "out",
+            target_hw=(360, 640),
+            enable_depth=True,
+        ) as sess:
+            assert sess.active_gpu == 2
+            assert "--/renderer/activeGpu=2 " in captured["launcher_kwargs"]["kit_args"]
+            assert captured["env_cfg"].scene.lazy_sensor_update is True
+            assert ext_cam.data_types == ["rgb", "distance_to_image_plane"]
+            assert wri_cam.data_types == ["rgb", "distance_to_image_plane"]
+            assert (ext_cam.height, ext_cam.width) == (360, 640)
+            assert (wri_cam.height, wri_cam.width) == (360, 640)
+            assert captured["env_cfg"].scene.egocentric_mirrored_camera is None
+            assert captured["env_cfg"].observations.viewport_cam is None
+    assert fake_env.closed is True
 
 
 class _FakeRoboLabSession:

@@ -17,7 +17,9 @@ from scipy.spatial.transform import Rotation
 # Maps Robotiq base_link directly to D18 EE convention (+X jaw opening, +Y palm normal, +Z down).
 ROBOLAB_EEF_OFFSET_QUAT_XYZW: tuple[float, float, float, float] = (-0.5, 0.5, -0.5, 0.5)
 ROBOLAB_EEF_OFFSET_ROT = Rotation.from_quat(ROBOLAB_EEF_OFFSET_QUAT_XYZW).as_matrix()
-ROBOLAB_TCP_OFFSET_BASE_LINK = np.array([0.131, 0.0, 0.0], dtype=np.float64)
+# Closed-jaw Robotiq 2F-85 pad center in franka_robotiq_2f_85_flattened.usd (+0.1445 m),
+# matching MuJoCo D18 (+0.1442 m) and RoboDojo (+0.1445 m).
+ROBOLAB_TCP_OFFSET_BASE_LINK = np.array([0.1445, 0.0, 0.0], dtype=np.float64)
 
 # Analytical wrist_cam offset relative to base_link (droid.py _WRIST_CAM, OpenGL -> OpenCV).
 ROBOLAB_WRIST_CAM_POS_BASE_LINK = np.array([0.011, -0.031, -0.074], dtype=np.float64)
@@ -253,8 +255,10 @@ class RoboLabSession:
                 cam_cfg.width = tw
                 if self.enable_depth:
                     cam_cfg.data_types = ["rgb", "distance_to_image_plane"]
-        if self.enable_depth:
-            env_cfg.scene.lazy_sensor_update = False
+        # Keep lazy_sensor_update=True even with depth enabled: TiledCamera._update_buffers_impl()
+        # refreshes both rgba and distance_to_image_plane on render, avoiding 7 wasted pre-render
+        # sensor updates per decimation=8 policy step.
+        env_cfg.scene.lazy_sensor_update = True
         if self.disable_viewport_cam:
             if hasattr(env_cfg.scene, "egocentric_mirrored_camera"):
                 env_cfg.scene.egocentric_mirrored_camera = None
