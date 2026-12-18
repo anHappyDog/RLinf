@@ -2040,6 +2040,7 @@ def test_v3_minimal_causal_interface_and_semantic_frontier(tmp_path: Path) -> No
         get_world_pose=lambda: (np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]))
     )
     rd_miss.env = _types.SimpleNamespace(
+        render=lambda: None,
         get_obs=lambda env_idx=0: {
             "vision": {
                 robodojo_env.ROBODOJO_EXT_CAM_NAME: {
@@ -2475,3 +2476,397 @@ def test_dual_center_spatial_decay_preserves_target_and_suppresses_far_field() -
         assert torch.isfinite(loss_c)
         loss_c.backward()
         assert torch.isfinite(mc.sample_actions(oc, num_steps=2)).all()
+
+
+def test_fp32_geometry_guard_under_bf16_autocast_and_fp16_bias() -> None:
+    """SE(2)+Z canonicalization, RoPE3D, and spatial bias stay FP32-accurate under BF16/FP16."""
+    from rlinf.models.embodiment.rope3d_vla.model import RoPE3D, canonicalize_se2z
+
+    # At 2.0m workspace offset, BF16 ULP is ~15.6mm; 1mm separation must survive canonicalization.
+    p_ee = torch.tensor([[[2.0, -1.5, 0.4]]], dtype=torch.float32)
+    r_ee = _rz(37.0).view(1, 1, 3, 3)
+    p_s = torch.tensor(
+        [[[2.050, -1.500, 0.400], [2.051, -1.500, 0.400]]], dtype=torch.float32
+    )
+    n_s = torch.tensor([[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]], dtype=torch.float32)
+    obs_ax = torch.tensor([[0.0, -1.0, 0.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+
+    ref = canonicalize_se2z(p_s, n_s, p_ee, r_ee, obs_ax)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        got = canonicalize_se2z(p_s, n_s, p_ee, r_ee, obs_ax)
+    for g_t, r_t in zip(got, ref, strict=True):
+        assert g_t.dtype == torch.float32
+        assert torch.allclose(g_t, r_t, atol=1e-6)
+    # 1mm difference preserved exactly in canonical frame
+    assert float((got[0][0, 1] - got[0][0, 0]).norm()) == pytest.approx(1e-3, abs=1e-6)
+
+    # RoPE3D.cos_sin under BF16 autocast matches FP32 reference cast to bf16 and resolves 1mm.
+    rope = RoPE3D(head_dim=32)
+    mask = torch.ones((1, 2), dtype=torch.bool)
+    c_ref, s_ref = rope.cos_sin(ref[0], mask, 32, out_dtype=torch.bfloat16)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        c_got, s_got = rope.cos_sin(got[0], mask, 32, out_dtype=torch.bfloat16)
+    assert c_got.dtype == torch.bfloat16 and s_got.dtype == torch.bfloat16
+    assert torch.equal(c_got, c_ref) and torch.equal(s_got, s_ref)
+    assert not torch.equal(c_got[0, 0, 0], c_got[0, 0, 1])
+
+    # Large distances with FP16 target bias dtype must not produce NaN (intermediate math in FP32).
+    cfg = RoPE3DVlaConfig(
+        dim=64,
+        depth=1,
+        heads=4,
+        text_dim=1,
+        conditioning_mode="anchor_point",
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        spatial_decay_mode="gaussian",
+        spatial_decay_scales_m=(0.01, 0.05, 0.1, 0.2),
+    )
+    model = RoPE3DActionDiT(cfg).eval()
+    pos_far = torch.tensor(
+        [[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]]], dtype=torch.float32
+    )
+    pm = torch.ones((1, 3), dtype=torch.bool)
+    sc = torch.tensor([[True, True, False]])
+    am_fp16 = model._build_attn_mask(pos_far, pm, pm, sc, torch.float16)
+    assert am_fp16 is not None and am_fp16.dtype == torch.float16
+    assert not torch.isnan(am_fp16).any()
+
+
+def test_stride8_aligned_amask_and_hoisted_decode_parity() -> None:
+    """Stride-8 aligned masks, hoisted static decode/sample_actions, and k>1 compute_loss parity."""
+    from rlinf.models.embodiment.rope3d_vla.model import _repeat_aligned_mask
+
+    for decay_mode, scales, n_reg in (
+        ("none", (), 0),
+        ("none", (), 3),
+        ("gaussian", (0.06, 0.12, 0.20, 0.30), 3),
+        ("plateau", (0.08, 0.16, 0.24, 0.32), 2),
+    ):
+        cfg = RoPE3DVlaConfig(
+            dim=64,
+            depth=2,
+            heads=4,
+            text_dim=1,
+            action_horizon=4,
+            num_t_samples=4,
+            conditioning_mode="anchor_point",
+            use_obs_axes=False,
+            use_prev_delta=False,
+            use_log_rho=False,
+            spatial_decay_mode=decay_mode,
+            spatial_decay_scales_m=scales,
+            bounded_geom=True,
+            num_registers=n_reg,
+        )
+        model = RoPE3DActionDiT(cfg).eval()
+        _activate_zero_init(model)
+        # Choose n=17 so total seq length S is intentionally NOT divisible by 8.
+        obs = _make_anchor_obs(b=2, n=17, seed=55)
+        obs["scene_valid"][0, -2:] = False
+        ctx = model._encode_ctx(obs)
+        amask, cos, sin = model._prepare_decode_static(ctx, 4, torch.float32)
+        s_tot = ctx[0].shape[1] + 4
+        assert amask is not None
+        assert amask.shape[-1] == s_tot
+        assert amask.stride(-2) % 8 == 0
+        amask_rep = _repeat_aligned_mask(amask, 4)
+        assert amask_rep.shape == (8, amask.shape[1], amask.shape[2], s_tot)
+        assert amask_rep.stride(-2) % 8 == 0
+        assert torch.equal(amask_rep, amask.repeat_interleave(4, dim=0))
+
+        # Exact parity between hoisted static _decode and unhoisted _decode(static=None).
+        x_t = torch.randn(2, 4, 10, generator=torch.Generator().manual_seed(12))
+        t = torch.tensor([0.2, 0.7])
+        with torch.inference_mode():
+            v_unhoisted = model._decode(ctx, x_t, t, static=None)
+            v_hoisted = model._decode(ctx, x_t, t, static=(amask, cos, sin))
+            assert torch.allclose(v_hoisted, v_unhoisted, atol=1e-6)
+
+            # Exact parity for sample_actions vs manual per-step unhoisted Euler loop.
+            noise = torch.randn(2, 4, 10, generator=torch.Generator().manual_seed(13))
+            got_act = model.sample_actions(obs, num_steps=4, noise=noise)
+            x_ref = noise.clone()
+            dt = 0.25
+            for i in range(4):
+                x_ref = (
+                    x_ref
+                    + dt
+                    * model._decode(
+                        ctx, x_ref, torch.full((2,), i * dt), static=None
+                    ).float()
+                )
+            ref_act = x_ref / model.action_scale
+            assert torch.allclose(got_act, ref_act, atol=1e-6)
+
+            # Exact parity for compute_loss with k=4 vs unhoisted B*k reference.
+            acts = torch.randn(2, 4, 10, generator=torch.Generator().manual_seed(14))
+            torch.manual_seed(777)
+            loss_got, m_got = model.compute_loss(obs, acts)
+            torch.manual_seed(777)
+            af = acts.float() * model.action_scale
+            k = cfg.num_t_samples
+            eps = torch.randn((2, k, 4, 10))
+            ti = ((torch.arange(k)[None] + torch.rand((2, k))) / k).reshape(2 * k)
+            ae, tv = af[:, None].expand(-1, k, -1, -1), ti.view(2, k, 1, 1)
+            xt_ref = ((1 - tv) * eps + tv * ae).reshape(2 * k, 4, 10)
+            vgt_ref = (ae - eps).reshape(2 * k, 4, 10)
+            ctx_rep = tuple(z.repeat_interleave(k, dim=0) for z in ctx)
+            sq_ref = (
+                model._decode(ctx_rep, xt_ref, ti, static=None).float() - vgt_ref
+            ).pow(2)
+            loss_ref = (
+                sq_ref[..., :3].mean()
+                + sq_ref[..., 3:9].mean()
+                + sq_ref[..., 9:10].mean()
+            ) / 3.0
+            assert torch.allclose(loss_got, loss_ref, atol=1e-6)
+            assert torch.allclose(m_got["pos3"], sq_ref[..., :3].mean(), atol=1e-6)
+
+
+def test_nan_sanitization_and_config_guards() -> None:
+    """Invalid scene NaNs must not leak into model or depth lifting; broken configs fail fast."""
+    # Config guards
+    for bad_kw in (
+        {"dim": 16, "heads": 4},  # head_dim=4 < 6
+        {"dim": 28, "heads": 4},  # head_dim=7 odd
+        {"dim": 64, "heads": 0},  # heads <= 0
+        {"dim": 64, "heads": 4, "action_dim": 7, "loss_balance": "subspace"},
+        {
+            "dim": 64,
+            "heads": 4,
+            "conditioning_mode": "anchor_point",
+            "use_dense_mask": True,
+            "local_radius_m": 0.3,
+        },
+        {
+            "dim": 64,
+            "heads": 4,
+            "conditioning_mode": "anchor_point",
+            "use_dense_mask": True,
+            "spatial_decay_mode": "linear",
+            "spatial_decay_scales_m": (0.1, 0.2, 0.3, 0.4),
+            "dual_center_decay": True,
+        },
+    ):
+        with pytest.raises(ValueError):
+            RoPE3DVlaConfig(**bad_kw)
+
+    # NaN sanitization in anchor_point and visual_firewall models
+    for mode in ("anchor_point", "visual_firewall"):
+        cfg = RoPE3DVlaConfig(
+            dim=64,
+            depth=2,
+            heads=4,
+            text_dim=16 if mode == "visual_firewall" else 1,
+            action_horizon=4,
+            conditioning_mode=mode,
+            use_obs_axes=False,
+        )
+        mdl = RoPE3DActionDiT(cfg).eval()
+        _activate_zero_init(mdl)
+        obs_zero = (
+            _make_anchor_obs(b=2, n=16, seed=61)
+            if mode == "anchor_point"
+            else _make_obs(b=2, n=16, m=6, ke=1, text_dim=16, seed=61)
+        )
+        obs_zero["scene_valid"] = obs_zero["scene_valid"].clone()
+        obs_zero["scene_valid"][0, 0:3] = False
+        obs_zero["p_scene"] = obs_zero["p_scene"].clone()
+        obs_zero["n_scene"] = obs_zero["n_scene"].clone()
+        obs_zero["log_rho"] = obs_zero["log_rho"].clone()
+        obs_zero["conf"] = obs_zero["conf"].clone()
+        obs_zero["p_scene"][0, 0:3] = 0.0
+        obs_zero["n_scene"][0, 0:3] = 0.0
+        obs_zero["log_rho"][0, 0:3] = 0.0
+        obs_zero["conf"][0, 0:3] = 0.0
+
+        obs_nan = {
+            **obs_zero,
+            "p_scene": obs_zero["p_scene"].clone(),
+            "n_scene": obs_zero["n_scene"].clone(),
+            "log_rho": obs_zero["log_rho"].clone(),
+            "conf": obs_zero["conf"].clone(),
+        }
+        obs_nan["p_scene"][0, 0:3] = float("nan")
+        obs_nan["n_scene"][0, 0:3] = float("nan")
+        obs_nan["log_rho"][0, 0:3] = float("nan")
+        obs_nan["conf"][0, 0:3] = float("nan")
+
+        x_t, t = torch.randn(2, 4, 10), torch.full((2,), 0.5)
+        with torch.inference_mode():
+            v0 = mdl(obs_zero, x_t, t)
+            vn = mdl(obs_nan, x_t, t)
+        assert torch.isfinite(vn).all()
+        assert torch.allclose(v0, vn, atol=1e-6)
+
+    # NaN sanitization in lift_multiview_depth_to_tokens for normals_base & confidences
+    d0 = torch.full((16, 16), 0.6, dtype=torch.float32)
+    d0[:4, :4] = 0.0  # invalid depth
+    nrm = torch.zeros((16, 16, 3), dtype=torch.float32)
+    nrm[..., 2] = 1.0
+    nrm[:6, :6] = float("nan")
+    cnf = torch.ones((16, 16), dtype=torch.float32)
+    cnf[:6, :6] = float("nan")
+    tk = lift_multiview_depth_to_tokens(
+        [d0],
+        [torch.eye(4)],
+        [torch.tensor([16.0, 16.0, 8.0, 8.0])],
+        grid_sizes=((4, 4),),
+        normals_base=[nrm],
+        confidences=[cnf],
+    )
+    for k in ("p_scene", "n_scene", "log_rho", "conf"):
+        assert torch.isfinite(tk[k]).all(), f"Non-finite {k} from NaN inputs"
+
+
+def test_sampler_empty_guard_ema_foreach_and_dataset_preload_depth_pool(
+    tmp_path: Path,
+) -> None:
+    """Verify empty sampler guard, WeightEma _foreach_lerp_ parity, shard preload, and depth pool."""
+    import examples.sft.train_rope3d_vla as tr
+
+    # 1. TaskBalancedSampler empty guard
+    with pytest.raises(ValueError, match="non-empty"):
+        TaskBalancedSampler({})
+    with pytest.raises(ValueError, match="non-empty"):
+        TaskBalancedSampler({0: []})
+
+    # 2. WeightEma vectorized _foreach_lerp_ exact parity (including non-float buffer)
+    class _ToyMod(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 4)
+            self.register_buffer("step_cnt", torch.tensor(0, dtype=torch.int64))
+
+    torch.manual_seed(9)
+    m = _ToyMod()
+    ema = tr.WeightEma(m, decay=0.95)
+    ref_shadow = {k: v.detach().clone() for k, v in m.state_dict().items()}
+    for st in (1, 2, 5, 20):
+        with torch.no_grad():
+            m.lin.weight.add_(torch.randn_like(m.lin.weight) * 0.1)
+            m.lin.bias.add_(torch.randn_like(m.lin.bias) * 0.1)
+            m.step_cnt.fill_(st)
+        ema.update(m, st)
+        d = min(0.95, float(1 + st) / float(10 + st))
+        for k, v in m.state_dict().items():
+            if ref_shadow[k].is_floating_point():
+                ref_shadow[k].lerp_(v.detach(), 1.0 - d)
+            else:
+                ref_shadow[k].copy_(v.detach())
+    for k in ref_shadow:
+        assert torch.allclose(ema.shadow[k], ref_shadow[k], atol=1e-7)
+    assert int(ema.shadow["step_cnt"].item()) == 20
+
+    # CLI --torch-compile flag defaults False and parses True
+    assert tr.parse_args(["--shard-dir", "/tmp/s"]).torch_compile is False
+    assert (
+        tr.parse_args(["--shard-dir", "/tmp/s", "--torch-compile"]).torch_compile
+        is True
+    )
+
+    # 3. RoPE3DShardDataset preload_shards parity + depth-cache anchor pool alignment
+    n_tok = 20
+    p_gt = torch.zeros((2, n_tok, 3), dtype=torch.float16)
+    p_gt[:, 17] = torch.tensor([0.50, 0.10, 0.05], dtype=torch.float16)
+    p_pred = torch.zeros((2, n_tok, 3), dtype=torch.float16)
+    p_pred[0, 17] = torch.tensor([0.62, -0.05, 0.12], dtype=torch.float16)
+    p_pred[1, 17] = torch.tensor([0.62, -0.05, 0.30], dtype=torch.float16)
+    seg_ids = torch.zeros((2, n_tok), dtype=torch.uint8)
+    seg_ids[:, 17] = SEG_TARGET
+    sh = {
+        "p_scene": p_gt,
+        "n_scene": torch.zeros((2, n_tok, 3), dtype=torch.float16),
+        "log_rho": torch.zeros((2, n_tok, 1), dtype=torch.float16),
+        "conf": torch.ones((2, n_tok, 1), dtype=torch.float16),
+        "scene_valid": torch.ones((2, n_tok), dtype=torch.bool),
+        "seg_ids": seg_ids,
+        "p_ee": torch.zeros((2, 1, 3), dtype=torch.float32),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3).repeat(2, 1, 1, 1),
+        "grip": torch.ones((2, 1, 1), dtype=torch.float32),
+        "prev_delta": torch.zeros((2, 1, 9), dtype=torch.float32),
+        "obs_axes": torch.zeros((2, 1, 6), dtype=torch.float32),
+        "actions": torch.zeros((2, 8, 10), dtype=torch.float32),
+        "action_mask": torch.ones((2, 8), dtype=torch.float32),
+        "prompt_id": torch.tensor([0, 1], dtype=torch.long),
+        "task_group_id": torch.tensor([0, 0], dtype=torch.long),
+        "episode_dir": ["/ep/d", "/ep/d"],
+        "step_idx": [0, 10],
+        "ext_cam": ["ext", "ext"],
+    }
+    torch.save(sh, tmp_path / "shard_0000.pt")
+    torch.save(
+        {"parsed": [{"prompt": "Open the drawer."}, {"prompt": "Close the drawer."}]},
+        tmp_path / "text_cache.pt",
+    )
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "num_samples": 2,
+                "num_shards": 1,
+                "task_groups": ["drawer"],
+                "group_counts": {"drawer": 2},
+                "action_horizon": 8,
+                "wrist_grid": [4, 4],
+                "ext_grid": [2, 2],
+                "shards": [{"file": "shard_0000.pt", "group_ids": [0, 0]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dc_dir = tmp_path / "pred_depth"
+    dc_dir.mkdir()
+    torch.save(
+        {
+            "p_scene": p_pred,
+            "n_scene": sh["n_scene"],
+            "log_rho": sh["log_rho"],
+            "conf": sh["conf"],
+            "scene_valid": sh["scene_valid"],
+        },
+        dc_dir / "depth_shard_0000.pt",
+    )
+
+    ds_pre = RoPE3DShardDataset(
+        tmp_path,
+        grounding_mode="anchor_point",
+        anchor_mode="t0_static",
+        anchor_noise_std_m=0.0,
+        depth_cache_subdir="pred_depth",
+        preload_shards=True,
+    )
+    ds_lru = RoPE3DShardDataset(
+        tmp_path,
+        grounding_mode="anchor_point",
+        anchor_mode="t0_static",
+        anchor_noise_std_m=0.0,
+        depth_cache_subdir="pred_depth",
+        preload_shards=False,
+    )
+    assert (dc_dir / "t0_anchor_pool.pt").is_file()
+    assert not (tmp_path / "t0_anchor_pool.pt").is_file()
+    assert ds_pre._preloaded is not None and len(ds_pre._preloaded) == 1
+    assert ds_lru._preloaded is None
+    for idx in (0, 1):
+        a, b_it = ds_pre[idx], ds_lru[idx]
+        for k in a:
+            assert torch.equal(a[k], b_it[k]), f"Mismatch on key {k} at idx={idx}"
+    # t0_static anchor must match predicted depth t=0 point, NOT GT point
+    assert torch.allclose(
+        ds_pre[1]["anchor_pos"][0], torch.tensor([0.62, -0.05, 0.12]), atol=1e-3
+    )
+    assert int(ds_pre[0]["primitive_id"]) == 3 and int(ds_pre[1]["primitive_id"]) == 5
+
+    # per_step anchor must also sample from predicted depth geom_src (not GT sh)
+    ds_dyn = RoPE3DShardDataset(
+        tmp_path,
+        grounding_mode="anchor_point",
+        anchor_mode="per_step",
+        anchor_noise_std_m=0.0,
+        depth_cache_subdir="pred_depth",
+    )
+    assert torch.allclose(
+        ds_dyn[1]["anchor_pos"][0], torch.tensor([0.62, -0.05, 0.30]), atol=1e-3
+    )

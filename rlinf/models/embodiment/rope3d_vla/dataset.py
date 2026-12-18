@@ -1303,6 +1303,9 @@ def build_frustum_depth_cache(
         )
 
 
+_AUTO_PRELOAD_MAX_BYTES = 4 * 1024**3
+
+
 class TaskBalancedSampler(Sampler[int]):
     """Deterministic DDP-safe sampler balancing each epoch evenly across task groups."""
 
@@ -1319,6 +1322,12 @@ class TaskBalancedSampler(Sampler[int]):
             for k, v in sorted(group_indices.items())
             if v
         ]
+        if not self.groups:
+            raise ValueError(
+                "TaskBalancedSampler requires at least one non-empty group"
+            )
+        if num_replicas <= 0 or not (0 <= rank < num_replicas):
+            raise ValueError(f"Invalid num_replicas={num_replicas}, rank={rank}")
         self.num_replicas, self.rank, self.seed, self.epoch = (
             num_replicas,
             rank,
@@ -1359,10 +1368,12 @@ def build_t0_anchor_pool(
     *,
     max_pts_per_role: int = 32,
     cache_file: str = "t0_anchor_pool.pt",
+    depth_cache_subdir: str | None = None,
 ) -> Path:
     """Build or load per-episode earliest-visible 3D target/dest surface point pools."""
     root = Path(shard_dir).expanduser().resolve()
-    out_p = root / cache_file
+    depth_root = root / depth_cache_subdir if depth_cache_subdir else None
+    out_p = (depth_root if depth_root is not None else root) / cache_file
     if out_p.is_file():
         return out_p
     mf = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -1378,11 +1389,20 @@ def build_t0_anchor_pool(
         idx = torch.linspace(0, n - 1, max_pts_per_role).round().long()
         return pts[idx].half().contiguous()
 
-    for sm in mf["shards"]:
+    for sid, sm in enumerate(mf["shards"]):
         sh = torch.load(root / sm["file"], map_location="cpu", weights_only=False)
-        p_all = sh["p_scene"]
+        if depth_root is not None:
+            d_sh = torch.load(
+                depth_root / f"depth_shard_{sid:04d}.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            p_all = d_sh["p_scene"]
+            v_all = d_sh["scene_valid"]
+        else:
+            p_all = sh["p_scene"]
+            v_all = sh["scene_valid"]
         s_all = sh["seg_ids"]
-        v_all = sh["scene_valid"]
         eps = sh["episode_dir"]
         steps = sh["step_idx"]
         for i in range(len(eps)):
@@ -1441,7 +1461,8 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         s_rel_subdir: str | None = None,
         depth_cache_subdir: str | None = None,
         text_cache_file: str = "text_cache.pt",
-        cache_shards: int = 8,
+        cache_shards: int = 32,
+        preload_shards: bool | None = None,
     ) -> None:
         if grounding_mode not in ("oracle_role", "live_vlm_s", "anchor_point"):
             raise ValueError(f"Unsupported grounding_mode={grounding_mode!r}")
@@ -1497,10 +1518,13 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             0
         ]
         self._prompts: list[str] = []
+        self._prim_lookup: dict[tuple[int, int], int] = {}
         self.tgt_pool: dict[str, torch.Tensor] = {}
         self.dst_pool: dict[str, torch.Tensor] = {}
         if self.grounding_mode == "anchor_point":
-            pool_p = build_t0_anchor_pool(self.root)
+            pool_p = build_t0_anchor_pool(
+                self.root, depth_cache_subdir=depth_cache_subdir
+            )
             pool_d = torch.load(pool_p, map_location="cpu", weights_only=False)
             self.tgt_pool = pool_d["tgt_pool"]
             self.dst_pool = pool_d["dst_pool"]
@@ -1512,6 +1536,11 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
                     for p in tc_meta.get("parsed", [])
                 ]
                 del tc_meta
+            self._prim_lookup = {
+                (gid, pid): resolve_primitive_id(gname, prompt=prompt)
+                for gid, gname in enumerate(self._task_groups)
+                for pid, prompt in enumerate(self._prompts)
+            }
             self.text_embeds = torch.zeros((1, 1, 1), dtype=torch.float32)
             self.text_valid = torch.ones((1, 1), dtype=torch.bool)
             self.parsed: list[dict[str, Any]] = []
@@ -1539,13 +1568,32 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
         self._cache: OrderedDict[
             int, tuple[dict[str, Any], torch.Tensor | None, dict[str, Any] | None]
         ] = OrderedDict()
+        self._preloaded: (
+            list[tuple[dict[str, Any], torch.Tensor | None, dict[str, Any] | None]]
+            | None
+        ) = None
+        should_preload = preload_shards
+        if should_preload is None:
+            files: list[Path] = []
+            for sid, sm in enumerate(self.manifest["shards"]):
+                files.append(self.root / sm["file"])
+                if self.grounding_mode == "live_vlm_s":
+                    files.append(self.s_rel_root / f"s_rel_shard_{sid:04d}.pt")
+                if self.depth_root is not None:
+                    files.append(self.depth_root / f"depth_shard_{sid:04d}.pt")
+            should_preload = (
+                bool(files)
+                and all(p.is_file() for p in files)
+                and sum(p.stat().st_size for p in files) <= _AUTO_PRELOAD_MAX_BYTES
+            )
+        if should_preload:
+            self._preloaded = [
+                self._load_shard(sid) for sid in range(len(self.manifest["shards"]))
+            ]
 
-    def _get(
+    def _load_shard(
         self, sid: int
     ) -> tuple[dict[str, Any], torch.Tensor | None, dict[str, Any] | None]:
-        if sid in self._cache:
-            self._cache.move_to_end(sid)
-            return self._cache[sid]
         sh = torch.load(
             self.root / self.manifest["shards"][sid]["file"],
             map_location="cpu",
@@ -1569,10 +1617,21 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
             if self.depth_root is not None
             else None
         )
-        self._cache[sid] = (sh, sr, dp)
+        return sh, sr, dp
+
+    def _get(
+        self, sid: int
+    ) -> tuple[dict[str, Any], torch.Tensor | None, dict[str, Any] | None]:
+        if self._preloaded is not None:
+            return self._preloaded[sid]
+        if sid in self._cache:
+            self._cache.move_to_end(sid)
+            return self._cache[sid]
+        item = self._load_shard(sid)
+        self._cache[sid] = item
         while len(self._cache) > self.cache_shards:
             self._cache.popitem(last=False)
-        return sh, sr, dp
+        return item
 
     def __len__(self) -> int:
         return len(self.index)
@@ -1681,9 +1740,9 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
 
         if self.grounding_mode == "anchor_point":
             ep = str(sh["episode_dir"][loc])
-            p_raw = sh["p_scene"][loc]
+            p_raw = geom_src["p_scene"][loc]
             seg = sh["seg_ids"][loc]
-            sv_raw = sh["scene_valid"][loc]
+            sv_raw = geom_src["scene_valid"][loc]
             kpr = self.points_per_role
             if self.anchor_mode in ("none", "t0_static_mask", "per_step_mask"):
                 anc_pos = torch.zeros((2 * kpr, 3), dtype=torch.float32)
@@ -1699,14 +1758,10 @@ class RoPE3DShardDataset(Dataset[dict[str, torch.Tensor]]):
                 anc_val = torch.cat((ok_src, ok_dst), dim=0)
             gid = int(sh["task_group_id"][loc])
             pid = int(sh["prompt_id"][loc])
-            if 0 <= gid < len(self._task_groups) and 0 <= pid < len(self._prompts):
-                prim_id = resolve_primitive_id(
-                    self._task_groups[gid], prompt=self._prompts[pid]
-                )
-            elif 0 <= gid < len(self._group_to_prim):
-                prim_id = self._group_to_prim[gid]
-            else:
-                prim_id = 0
+            prim_id = self._prim_lookup.get(
+                (gid, pid),
+                self._group_to_prim[gid] if 0 <= gid < len(self._group_to_prim) else 0,
+            )
             out: dict[str, torch.Tensor] = {
                 "p_scene": p_scene,
                 "n_scene": n_scene,

@@ -98,18 +98,28 @@ class WeightEma:
         self.decay = float(decay)
         raw = _unwrap(model)
         self.shadow = {k: v.detach().clone() for k, v in raw.state_dict().items()}
+        self._float_keys = [k for k, v in self.shadow.items() if v.is_floating_point()]
+        self._other_keys = [
+            k for k, v in self.shadow.items() if not v.is_floating_point()
+        ]
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module, step: int) -> None:
         """Update shadow weights at ``step``."""
         d = min(self.decay, float(1 + step) / float(10 + step))
-        for k, v in _unwrap(model).state_dict().items():
+        sd = _unwrap(model).state_dict()
+        if self._float_keys:
+            dsts = [self.shadow[k] for k in self._float_keys]
+            srcs = [
+                sd[k].detach()
+                if sd[k].device == dst.device and sd[k].dtype == dst.dtype
+                else sd[k].detach().to(device=dst.device, dtype=dst.dtype)
+                for k, dst in zip(self._float_keys, dsts, strict=True)
+            ]
+            torch._foreach_lerp_(dsts, srcs, 1.0 - d)
+        for k in self._other_keys:
             dst = self.shadow[k]
-            src = v.detach().to(device=dst.device, dtype=dst.dtype)
-            if dst.is_floating_point():
-                dst.lerp_(src, 1.0 - d)
-            else:
-                dst.copy_(src)
+            dst.copy_(sd[k].detach().to(device=dst.device, dtype=dst.dtype))
 
     def cpu_state_dict(self) -> dict[str, torch.Tensor]:
         """Return CPU copy of EMA state dict."""
@@ -138,8 +148,12 @@ def save_checkpoint(
         )
     w_path = w_dir / "full_weights.pt"
     tmp_w = w_path.with_name(f".full_weights.tmp.{os.getpid()}.pt")
-    raw_sd = {k: v.detach().cpu() for k, v in _unwrap(model).state_dict().items()}
-    torch.save(ema.cpu_state_dict() if ema is not None else raw_sd, tmp_w)
+    sd_to_save = (
+        ema.cpu_state_dict()
+        if ema is not None
+        else {k: v.detach().cpu() for k, v in _unwrap(model).state_dict().items()}
+    )
+    torch.save(sd_to_save, tmp_w)
     os.replace(tmp_w, w_path)
     marker = {
         "global_step": int(step),
@@ -164,10 +178,11 @@ def _init_ddp() -> tuple[int, int, torch.device]:
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
         local = int(os.environ.get("LOCAL_RANK", "0"))
-        dist.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
         if torch.cuda.is_available():
             torch.cuda.set_device(local)
+            dist.init_process_group(backend="nccl")
             return rank, world, torch.device(f"cuda:{local}")
+        dist.init_process_group(backend="gloo")
         return rank, world, torch.device("cpu")
     return 0, 1, torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -217,10 +232,13 @@ def resolve_train_echo_prefill(
 def train(args: argparse.Namespace) -> None:
     """Run DDP BF16 training with step-50 and step-500 health logging."""
     rank, world, dev = _init_ddp()
+    torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.seed + rank)
     if args.grounding_mode == "anchor_point":
         if rank == 0:
-            build_t0_anchor_pool(args.shard_dir)
+            build_t0_anchor_pool(
+                args.shard_dir, depth_cache_subdir=args.depth_cache_subdir
+            )
         if world > 1:
             dist.barrier()
     ds = RoPE3DShardDataset(
@@ -304,12 +322,23 @@ def train(args: argparse.Namespace) -> None:
     if args.resume_ckpt:
         sd = torch.load(args.resume_ckpt, map_location="cpu", weights_only=True)
         model.load_state_dict(sd, strict=True)
+    if args.torch_compile:
+        model = torch.compile(model)
     if world > 1:
-        model = DDP(model, device_ids=[dev.index] if dev.type == "cuda" else None)
+        model = DDP(
+            model,
+            device_ids=[dev.index] if dev.type == "cuda" else None,
+            static_graph=True,
+            gradient_as_bucket_view=True,
+        )
 
     sampler = TaskBalancedSampler(
         ds.group_indices, num_replicas=world, rank=rank, seed=args.seed
     )
+    dl_kwargs: dict[str, Any] = {}
+    if args.num_workers > 0:
+        dl_kwargs["persistent_workers"] = True
+        dl_kwargs["prefetch_factor"] = 4
     loader = DataLoader(
         ds,
         batch_size=args.batch_size,
@@ -317,14 +346,21 @@ def train(args: argparse.Namespace) -> None:
         num_workers=args.num_workers,
         pin_memory=(dev.type == "cuda"),
         drop_last=True,
+        **dl_kwargs,
     )
+    if len(loader) == 0:
+        raise ValueError(
+            f"DataLoader is empty (sampler_len={len(sampler)}, "
+            f"batch_size={args.batch_size}, drop_last=True)"
+        )
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
         weight_decay=args.weight_decay,
         betas=(0.9, 0.95),
+        fused=(dev.type == "cuda"),
     )
-    ema = WeightEma(model, args.ema_decay) if args.ema_decay > 0 else None
+    ema = WeightEma(model, args.ema_decay) if rank == 0 and args.ema_decay > 0 else None
     out_dir = Path(args.output_dir).expanduser().resolve()
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -360,9 +396,7 @@ def train(args: argparse.Namespace) -> None:
             with torch.amp.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
                 loss, m = model(obs, actions=acts, action_mask=amask)
             loss.backward()
-            gn = float(
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            )
+            gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             opt.step()
             step += 1
             win_steps += 1
@@ -389,7 +423,7 @@ def train(args: argparse.Namespace) -> None:
                     "pos3": round(float(m["pos3"]), 5),
                     "rot6": round(float(m["rot6"]), 5),
                     "grip1": round(float(m["grip1"]), 5),
-                    "grad_norm": round(gn, 4),
+                    "grad_norm": round(float(gn_t), 4),
                     "s/it": round(s_it, 4),
                     "peak_hbm_gb": round(hbm, 2),
                 }
@@ -510,6 +544,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--resume-ckpt", type=Path, default=None)
+    ap.add_argument("--torch-compile", action="store_true")
     return ap.parse_args(argv)
 
 
