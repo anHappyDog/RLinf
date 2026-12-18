@@ -268,6 +268,7 @@ def train(args: argparse.Namespace) -> None:
         local_radius_m=float(args.local_radius_m),
         spatial_decay_mode=str(args.spatial_decay_mode),
         spatial_decay_scales_m=scales,
+        dual_center_decay=bool(args.dual_center_decay),
         bounded_geom=bool(args.bounded_geom),
         num_registers=int(args.num_registers),
         use_text_pos=bool(args.use_text_pos),
@@ -448,6 +449,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="none",
     )
     ap.add_argument("--spatial-decay-scales-m", type=str, default="")
+    ap.add_argument("--dual-center-decay", action="store_true")
     ap.add_argument("--bounded-geom", action="store_true")
     ap.add_argument("--num-registers", type=int, default=0)
     ap.add_argument("--no-prev-delta", action="store_true")

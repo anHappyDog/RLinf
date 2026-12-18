@@ -91,6 +91,7 @@ class RoPE3DVlaConfig:
     local_radius_m: float = 0.0
     spatial_decay_mode: str = "none"
     spatial_decay_scales_m: tuple[float, ...] = ()
+    dual_center_decay: bool = False
     bounded_geom: bool = False
     num_registers: int = 0
 
@@ -147,6 +148,10 @@ class RoPE3DVlaConfig:
                 raise ValueError(
                     "spatial_decay_scales_m must be empty when spatial_decay_mode='none'"
                 )
+            if self.dual_center_decay:
+                raise ValueError(
+                    "dual_center_decay=True requires spatial_decay_mode != 'none'"
+                )
         else:
             if len(self.spatial_decay_scales_m) != self.heads or any(
                 (not math.isfinite(s)) or s <= 0.0 for s in self.spatial_decay_scales_m
@@ -163,6 +168,7 @@ class RoPE3DVlaConfig:
             or self.points_per_role != 1
             or self.local_radius_m > 0.0
             or self.spatial_decay_mode != "none"
+            or self.dual_center_decay
             or self.bounded_geom
             or self.num_registers > 0
         ):
@@ -757,6 +763,8 @@ class RoPE3DActionDiT(nn.Module):
         rc[:, n + ke + ka :] = False
         sc_mask = torch.zeros((b, s_ctx), device=dev, dtype=torch.bool)
         sc_mask[:, :n] = True
+        anc_mask = torch.zeros((b, s_ctx), device=dev, dtype=torch.bool)
+        anc_mask[:, n + ke : n + ke + ka] = anc_val
         vc = torch.cat(
             (
                 sv,
@@ -773,6 +781,7 @@ class RoPE3DActionDiT(nn.Module):
             vc,
             pe,
             sc_mask,
+            anc_mask,
         )
 
     def _encode_ctx(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, ...]:
@@ -829,6 +838,7 @@ class RoPE3DActionDiT(nn.Module):
         )
         sc_mask = torch.zeros((b, n + ke + m), device=dev, dtype=torch.bool)
         sc_mask[:, :n] = True
+        anc_mask = torch.zeros((b, n + ke + m), device=dev, dtype=torch.bool)
         return (
             torch.cat((ts, te, tt), 1),
             torch.cat((ps, pe, z_m), 1),
@@ -836,6 +846,7 @@ class RoPE3DActionDiT(nn.Module):
             vc,
             pe,
             sc_mask,
+            anc_mask,
         )
 
     def _build_attn_mask(
@@ -845,6 +856,7 @@ class RoPE3DActionDiT(nn.Module):
         vm: torch.Tensor,
         sc_all: torch.Tensor,
         dtype: torch.dtype,
+        anc_all: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if self.config.spatial_decay_mode == "none":
             if self.config.num_registers == 0:
@@ -858,7 +870,18 @@ class RoPE3DActionDiT(nn.Module):
             pos_all.float(),
             pos_all.float(),
             compute_mode="donot_use_mm_for_euclid_dist",
-        ).to(dtype)
+        )
+        if self.config.dual_center_decay and anc_all is not None:
+            # Core/action queries measure distance to the nearest of {query pos, valid anchors};
+            # scene-to-scene attention stays strictly pairwise to block multi-hop far-field leaks.
+            d_anc = dist.masked_fill(~anc_all[:, :, None], float("inf")).amin(dim=1)
+            core_to_scene = (pos_mask & ~sc_all)[:, :, None] & sc_all[:, None, :]
+            dist = torch.where(
+                core_to_scene,
+                torch.minimum(dist, d_anc[:, None, :]),
+                dist,
+            )
+        dist = dist.to(dtype)
         scaled = dist.unsqueeze(1) * self.spatial_decay_inv_scales.to(dtype)
         if self.config.spatial_decay_mode == "gaussian":
             bias = -0.5 * (scaled * scaled)
@@ -879,7 +902,7 @@ class RoPE3DActionDiT(nn.Module):
     def _decode(
         self, ctx: tuple[torch.Tensor, ...], x_t: torch.Tensor, t: torch.Tensor
     ) -> torch.Tensor:
-        c_tok, pos_c, rc, vc, pe, sc_mask = ctx
+        c_tok, pos_c, rc, vc, pe, sc_mask, anc_mask = ctx
         b, h, dev, ke = x_t.shape[0], x_t.shape[1], x_t.device, pe.shape[1]
         ta = self.act_proj(x_t.to(c_tok.dtype)) + self.act_pos[:, :h]
         x = torch.cat((c_tok, ta), 1)
@@ -899,13 +922,18 @@ class RoPE3DActionDiT(nn.Module):
         sc_all = torch.cat(
             (sc_mask, torch.zeros((b, h), device=dev, dtype=torch.bool)), 1
         )
+        anc_all = torch.cat(
+            (anc_mask, torch.zeros((b, h), device=dev, dtype=torch.bool)), 1
+        )
         pos_all = torch.cat((pos_c, pa), 1)
         attn_dtype = (
             torch.get_autocast_dtype(dev.type)
             if torch.is_autocast_enabled(dev.type)
             else c_tok.dtype
         )
-        amask = self._build_attn_mask(pos_all, pos_mask, vm, sc_all, attn_dtype)
+        amask = self._build_attn_mask(
+            pos_all, pos_mask, vm, sc_all, attn_dtype, anc_all=anc_all
+        )
         hdim = self.config.dim // self.config.heads
         cos, sin = self.rope.cos_sin(pos_all, rm, hdim)
         fr = torch.exp(-math.log(1e4) * torch.arange(128, device=dev) / 128.0)

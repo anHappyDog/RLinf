@@ -2373,3 +2373,105 @@ def test_spatial_decay_bounded_geom_registers_invariance_and_grads() -> None:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out_c = m_c.sample_actions(obs_c, num_steps=2)
         assert out_c.shape == (2, 8, 10) and torch.isfinite(out_c).all()
+
+
+def test_dual_center_spatial_decay_preserves_target_and_suppresses_far_field() -> None:
+    """Dual-center decay keeps target-near scene geometry crisp from afar while suppressing background."""
+    scales = (0.05, 0.10, 0.20, 0.40)
+    with pytest.raises(ValueError, match="dual_center_decay"):
+        RoPE3DVlaConfig(
+            dim=64,
+            depth=2,
+            heads=4,
+            text_dim=1,
+            conditioning_mode="anchor_point",
+            spatial_decay_mode="none",
+            dual_center_decay=True,
+        )
+    with pytest.raises(ValueError, match="anchor_point"):
+        RoPE3DVlaConfig(
+            dim=64,
+            depth=2,
+            heads=4,
+            text_dim=8,
+            conditioning_mode="visual_firewall",
+            spatial_decay_mode="linear",
+            spatial_decay_scales_m=scales,
+            dual_center_decay=True,
+        )
+
+    cfg = RoPE3DVlaConfig(
+        dim=64,
+        depth=2,
+        heads=4,
+        text_dim=1,
+        action_horizon=4,
+        conditioning_mode="anchor_point",
+        use_obs_axes=False,
+        use_prev_delta=False,
+        use_log_rho=False,
+        spatial_decay_mode="linear",
+        spatial_decay_scales_m=scales,
+        dual_center_decay=True,
+        bounded_geom=True,
+        num_registers=4,
+    )
+    model = RoPE3DActionDiT(cfg).eval()
+    # EE at origin; anchor 0.50m away on +x; 3 scene tokens:
+    #   tok 0: near EE (0.02m from EE, 0.48m from anchor)
+    #   tok 1: near target anchor (0.52m from EE, 0.02m from anchor)
+    #   tok 2: far floor (0.90m below EE, >1.0m from anchor)
+    p_sc = torch.tensor(
+        [[[0.02, 0.0, 0.0], [0.52, 0.0, 0.0], [0.0, 0.0, -0.90]]],
+        dtype=torch.float32,
+    )
+    obs = {
+        "p_scene": p_sc,
+        "n_scene": torch.tensor([[[0.0, 0.0, 1.0]]] * 3).transpose(0, 1),
+        "conf": torch.ones((1, 3, 1)),
+        "scene_valid": torch.ones((1, 3), dtype=torch.bool),
+        "anchor_pos": torch.tensor([[[0.50, 0.0, 0.0], [0.0, 0.0, 0.0]]]),
+        "anchor_valid": torch.tensor([[True, False]]),
+        "primitive_id": torch.zeros((1,), dtype=torch.long),
+        "p_ee": torch.zeros((1, 1, 3)),
+        "r_ee": torch.eye(3).view(1, 1, 3, 3),
+        "grip": torch.zeros((1, 1, 1)),
+    }
+    ctx = model._encode_ctx(obs)
+    c_tok, pos_c, rc, vc, pe, sc_mask, anc_mask = ctx
+    h = cfg.action_horizon
+    oh = torch.ones((1, h), dtype=torch.bool)
+    pos_all = torch.cat((pos_c, pe[:, :1].expand(1, h, 3)), dim=1)
+    pos_mask = torch.cat((rc, oh), dim=1)
+    vm = torch.cat((vc, oh), dim=1)
+    sc_all = torch.cat((sc_mask, torch.zeros((1, h), dtype=torch.bool)), dim=1)
+    anc_all = torch.cat((anc_mask, torch.zeros((1, h), dtype=torch.bool)), dim=1)
+    am = model._build_attn_mask(
+        pos_all, pos_mask, vm, sc_all, torch.float32, anc_all=anc_all
+    )
+    assert am is not None
+    # Action query (last token) -> tok 0 (near EE) AND tok 1 (near anchor, 0.52m from EE) both use d=0.02m!
+    act_q = pos_all.shape[1] - 1
+    assert torch.allclose(am[0, 0, act_q, 0], torch.tensor(-0.02 / 0.05), atol=1e-4)
+    assert torch.allclose(am[0, 0, act_q, 1], torch.tensor(-0.02 / 0.05), atol=1e-4)
+    # Action query -> far floor tok 2 stays strongly suppressed (d=0.90m, bias=-18.0 on head 0)
+    assert float(am[0, 0, act_q, 2]) < -17.5
+    # Scene-to-scene (tok 1 -> tok 2) stays strictly pairwise (>1.0m, zero multi-hop leak!)
+    assert float(am[0, 0, 1, 2]) < -20.0
+    # Registers -> scene stays -inf
+    reg_q = 3 + 1 + 2 + 1
+    assert torch.isneginf(am[0, :, reg_q, :3]).all()
+    # Edge case: all anchors invalid -> clean finite fallback to pairwise distance
+    obs_no_anc = {**obs, "anchor_valid": torch.tensor([[False, False]])}
+    out_no_anc = model.sample_actions(obs_no_anc, num_steps=2)
+    assert torch.isfinite(out_no_anc).all()
+    # CUDA bf16 autocast parity
+    if torch.cuda.is_available():
+        dev_c = torch.device("cuda:0")
+        mc = RoPE3DActionDiT(cfg).to(dev_c)
+        oc = {k: v.to(dev_c) for k, v in obs.items()}
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            loss_c, _ = mc.compute_loss(oc, torch.randn(1, h, 10, device=dev_c))
+        assert torch.isfinite(loss_c)
+        loss_c.backward()
+        assert torch.isfinite(mc.sample_actions(oc, num_steps=2)).all()
