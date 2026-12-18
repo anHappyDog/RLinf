@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import os
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -337,7 +338,7 @@ def build_fr3_robotiq_urdf() -> Path:
         Path(tempfile.gettempdir()) / f"rlinf_ms3_{FR3_ROBOTIQ_UID}_{digest}.urdf"
     )
     if not out_path.is_file():
-        tmp_path = out_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp_path = out_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp_path.write_bytes(urdf_bytes)
         os.replace(tmp_path, out_path)
     return out_path
@@ -348,8 +349,15 @@ class FR3Robotiq2F85WristCam(BaseAgent):
     """Franka 7-DoF arm + Robotiq 2F-85 4-bar gripper + D18-aligned wrist camera."""
 
     uid = FR3_ROBOTIQ_UID
-    urdf_path = str(build_fr3_robotiq_urdf())
+    _cached_urdf_path: str | None = None
     wrist_camera_rotate_180 = False
+
+    @property
+    def urdf_path(self) -> str:
+        """Lazily build/cache URDF on first agent instantiation (no import-time I/O)."""
+        if self._cached_urdf_path is None:
+            type(self)._cached_urdf_path = str(build_fr3_robotiq_urdf())
+        return self._cached_urdf_path
 
     urdf_config = {
         "_materials": {

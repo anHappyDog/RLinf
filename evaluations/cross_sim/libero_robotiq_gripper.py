@@ -27,8 +27,11 @@ LIBERO_SUPPORTED_ROBOT_UIDS: tuple[LiberoRobotUid, ...] = (
 )
 ROBOTIQ_GRIPPER_NAME = "Robotiq2F85AlignedGripper"
 
-# 7-DoF arm reset pose matching ManiSkill3 ALIGNED_FR3_ROBOTIQ_RESET_QPOS, with j7=+pi/4
-# compensating for robosuite panda/robot.xml right_hand's fixed -pi/4 flange rotation.
+# 7-DoF arm reset pose for LIBERO Robotiq 2F-85, frozen for benchmark comparability
+# with historical EXP-016 panels. Matches ManiSkill3 ALIGNED_FR3_ROBOTIQ_RESET_QPOS on
+# joints 1..6; j7=+pi/4 compensates robosuite panda/robot.xml right_hand's fixed -pi/4
+# flange rotation (yielding a 90 deg Z-yaw relative to the URDF flange frame while
+# keeping all 7 arm joints inside D18 [q01, q99]). Do not change silently.
 ALIGNED_LIBERO_ARM_QPOS = np.array(
     [0.0, -0.30, 0.0, -2.20, 0.0, 1.90, np.pi / 4.0],
     dtype=np.float64,
@@ -340,7 +343,27 @@ def apply_libero_init_state(
 ) -> dict[str, Any]:
     """Apply frozen LIBERO ``init_state`` for either Panda (2-DoF) or Robotiq 2F-85 (6-DoF)."""
     if robot_uid == LIBERO_PANDA_UID:
-        return env.set_init_state(init_state)
+        obs = env.set_init_state(init_state)
+        robots = getattr(getattr(env, "env", None), "robots", None)
+        if robots:
+            robot0 = robots[0]
+            ctrl = getattr(robot0, "controller", None)
+            if ctrl is not None:
+                if hasattr(ctrl, "update"):
+                    ctrl.update(force=True)
+                if hasattr(ctrl, "reset_goal"):
+                    ctrl.reset_goal()
+            gripper = getattr(robot0, "gripper", None)
+            if gripper is not None and hasattr(gripper, "current_action"):
+                dof = getattr(gripper, "dof", None)
+                gripper.current_action = (
+                    np.zeros(int(dof), dtype=np.float64)
+                    if dof is not None
+                    else np.zeros_like(
+                        np.asarray(gripper.current_action, dtype=np.float64)
+                    )
+                )
+        return obs
     if robot_uid != LIBERO_ROBOTIQ_UID:
         raise ValueError(f"Unsupported LIBERO robot_uid: {robot_uid!r}")
 

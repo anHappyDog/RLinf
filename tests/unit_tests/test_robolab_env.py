@@ -425,6 +425,7 @@ class _FakeRoboLabSession:
         self.succeed_at_step = succeed_at_step
         self.reset_seeds: list[int] = []
         self.actions: list[np.ndarray] = []
+        self.render_flags: list[bool] = []
         self.width_queries: int = 0
         self.entered = 0
         self.exited = 0
@@ -449,10 +450,13 @@ class _FakeRoboLabSession:
         self._grip_w = 0.082
         return {"step": 0}
 
-    def step_action(self, action_8d: np.ndarray) -> tuple[dict[str, Any], bool]:
+    def step_action(
+        self, action_8d: np.ndarray, *, render: bool = True
+    ) -> tuple[dict[str, Any], bool]:
         act = np.asarray(action_8d, dtype=np.float32)
         assert act.shape == (8,)
         self.actions.append(act.copy())
+        self.render_flags.append(bool(render))
         self._p_bl = act[:3].astype(np.float64)
         self._r_bl = Rotation.from_quat([act[4], act[5], act[6], act[3]]).as_matrix()
         self._grip_w = 0.082 * (1.0 - float(np.clip(act[7], 0.0, 1.0)))
@@ -659,3 +663,224 @@ def test_robolab_rejects_oracle_sources(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="vllm"):
         run_robolab_episode(0, sess, bundle_vlm)
+
+
+def test_robolab_startup_failure_restores_cwd_and_closes_sim_app(
+    tmp_path: Path,
+) -> None:
+    """Failure inside RoboLabSession.__enter__ restores CWD and closes _sim_app."""
+    import os
+
+    orig_cwd = os.getcwd()
+    app_closed = [False]
+
+    class _FakeApp:
+        def close(self) -> None:
+            app_closed[0] = True
+
+    class _FakeAppLauncher:
+        def __init__(self, **_kw: Any) -> None:
+            self.app = _FakeApp()
+
+    robolab_constants = types.SimpleNamespace(
+        ENABLE_SUBTASK_PROGRESS_CHECKING=False,
+        set_output_dir=lambda _d: None,
+    )
+    robolab_pkg = types.ModuleType("robolab")
+    robolab_pkg.constants = robolab_constants  # type: ignore[attr-defined]
+    fake_modules = {
+        "cv2": types.ModuleType("cv2"),
+        "isaaclab": types.ModuleType("isaaclab"),
+        "isaaclab.app": types.SimpleNamespace(AppLauncher=_FakeAppLauncher),
+        "robolab": robolab_pkg,
+        "robolab.constants": robolab_constants,
+        "robolab.core": types.ModuleType("robolab.core"),
+        "robolab.core.environments": types.ModuleType("robolab.core.environments"),
+        "robolab.core.environments.config": types.SimpleNamespace(
+            parse_env_cfg=lambda *_a, **_kw: (_ for _ in ()).throw(
+                RuntimeError("parse_fail")
+            )
+        ),
+        "robolab.core.environments.runtime": types.SimpleNamespace(
+            create_env=lambda *_a, **_kw: None
+        ),
+        "robolab.core.task": types.ModuleType("robolab.core.task"),
+        "robolab.core.task.instruction": types.SimpleNamespace(
+            primary_instruction=lambda s: (0, s)
+        ),
+        "robolab.registrations": types.ModuleType("robolab.registrations"),
+        "robolab.registrations.droid": types.ModuleType("robolab.registrations.droid"),
+        "robolab.registrations.droid.auto_env_registrations_abs_ik": types.SimpleNamespace(
+            auto_register_droid_abs_ik_envs=lambda **_kw: None
+        ),
+    }
+    with mock.patch.dict(sys.modules, fake_modules):
+        with pytest.raises(RuntimeError, match="parse_fail"):
+            with robolab_env.RoboLabSession("GrabABagelTask", robolab_root=tmp_path):
+                pass
+    assert os.getcwd() == orig_cwd
+    assert app_closed[0] is True
+
+
+def test_robolab_single_seeded_reset_camera_cache_and_no_render_step() -> None:
+    """reset_episode preserves seed in 1 reset, caches camera matrices, and step(render=False) skips RTX."""
+    reset_calls: list[int | None] = []
+    sim_render_calls = [0]
+    sim_step_renders: list[bool] = []
+    env_step_calls = [0]
+    post_step_calls = [0]
+    intr_reads = {"over_shoulder_left_camera": 0, "wrist_cam": 0}
+    ext_pose_reads = [0]
+
+    class _CountingCamData:
+        def __init__(self, name: str) -> None:
+            self._name = name
+            self._k = torch.tensor(
+                [[[320.0, 0.0, 320.0], [0.0, 320.0, 180.0], [0.0, 0.0, 1.0]]]
+            )
+            self._pos = torch.tensor([[0.1, 0.5, 0.6]])
+            self._quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+
+        @property
+        def intrinsic_matrices(self) -> torch.Tensor:
+            intr_reads[self._name] += 1
+            return self._k
+
+        @property
+        def pos_w(self) -> torch.Tensor:
+            ext_pose_reads[0] += 1
+            return self._pos
+
+        @property
+        def quat_w_ros(self) -> torch.Tensor:
+            return self._quat
+
+    robot_data = types.SimpleNamespace(
+        root_pos_w=torch.zeros((1, 3)),
+        root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+        body_pos_w=torch.zeros((1, 3, 3)),
+        body_quat_w=torch.tensor([[[1.0, 0.0, 0.0, 0.0]] * 3]),
+    )
+    sensors = {
+        "over_shoulder_left_camera": types.SimpleNamespace(
+            data=_CountingCamData("over_shoulder_left_camera")
+        ),
+        "wrist_cam": types.SimpleNamespace(data=_CountingCamData("wrist_cam")),
+    }
+
+    class _FakeScene(dict):
+        def __init__(self) -> None:
+            super().__init__(robot=types.SimpleNamespace(data=robot_data))
+            self.sensors = sensors
+
+        def write_data_to_sim(self) -> None:
+            pass
+
+        def update(self, dt: float) -> None:
+            del dt
+
+    class _FakeTermMgr:
+        terminated = torch.tensor([False])
+        time_outs = torch.tensor([False])
+
+        def compute(self) -> torch.Tensor:
+            return self.terminated | self.time_outs
+
+    reset_hooks: list[tuple[str, int]] = []
+    fake_env = types.SimpleNamespace(
+        device="cpu",
+        cfg=types.SimpleNamespace(decimation=4),
+        physics_dt=0.01,
+        step_dt=0.04,
+        episode_length_buf=torch.zeros(1, dtype=torch.long),
+        common_step_counter=0,
+        _sim_step_counter=0,
+        _has_stepped=False,
+        _frozen_envs=torch.tensor([False]),
+        _pre_step_frozen=torch.tensor([False]),
+        all_terminated=False,
+        scene=_FakeScene(),
+        sim=types.SimpleNamespace(
+            render=lambda: sim_render_calls.__setitem__(0, sim_render_calls[0] + 1),
+            step=lambda render=True: sim_step_renders.append(bool(render)),
+        ),
+        action_manager=types.SimpleNamespace(
+            process_action=lambda _a: None, apply_action=lambda: None
+        ),
+        termination_manager=_FakeTermMgr(),
+        reward_manager=types.SimpleNamespace(compute=lambda dt: torch.zeros(1)),
+        recorder_manager=types.SimpleNamespace(
+            record_pre_step=lambda: None,
+            record_pre_reset=lambda ids: reset_hooks.append(("pre", len(ids))),
+            record_post_reset=lambda ids: reset_hooks.append(("post", len(ids))),
+            record_post_step=lambda: post_step_calls.__setitem__(
+                0, post_step_calls[0] + 1
+            ),
+        ),
+        command_manager=types.SimpleNamespace(compute=lambda dt: None),
+        event_manager=types.SimpleNamespace(available_modes=()),
+        observation_manager=types.SimpleNamespace(
+            compute=lambda update_history=False: {"flushed": True}
+        ),
+        _reset_idx=lambda _ids: None,
+        reset_eval_state=lambda: None,
+        reset=lambda seed=None: (reset_calls.append(seed) or {"seed": seed}, {}),
+        step=lambda _act: (
+            env_step_calls.__setitem__(0, env_step_calls[0] + 1) or {"rendered": True},
+            torch.zeros(1),
+            torch.tensor([False]),
+            torch.tensor([False]),
+            {},
+        ),
+    )
+
+    sess = robolab_env.RoboLabSession("GrabABagelTask", target_hw=(360, 640))
+    sess.env = fake_env
+    sess._body_idx = {
+        "base_link": 0,
+        "left_inner_finger": 1,
+        "right_inner_finger": 2,
+    }
+
+    # 1) Single seeded reset (never discards seed with a second unseeded reset).
+    obs0 = sess.reset_episode(seed=17)
+    assert reset_calls == [17]
+    assert sim_render_calls[0] == 1
+    assert obs0 == {"flushed": True}
+
+    # 2) Camera intrinsics and static external extrinsics are cached across chunks in an episode.
+    img_obs = {
+        "image_obs": {
+            "over_shoulder_left_camera": torch.zeros(
+                (1, 360, 640, 3), dtype=torch.uint8
+            ),
+            "wrist_cam": torch.zeros((1, 360, 640, 3), dtype=torch.uint8),
+        }
+    }
+    sess.capture_camera_views(img_obs)
+    sess.capture_camera_views(img_obs)
+    assert intr_reads == {"over_shoulder_left_camera": 1, "wrist_cam": 1}
+    assert ext_pose_reads[0] == 1
+    # Next episode reset invalidates camera caches.
+    sess.reset_episode(seed=18)
+    sess.capture_camera_views(img_obs)
+    assert intr_reads == {"over_shoulder_left_camera": 2, "wrist_cam": 2}
+    assert ext_pose_reads[0] == 2
+
+    # 3) step_chunk skips RTX rendering on intermediate steps and renders only on final step.
+    chunk = np.zeros((3, 8), dtype=np.float32)
+    chunk[:, 3] = 1.0
+    obs_end, done, n_exec = sess.step_chunk(chunk)
+    assert done is False and n_exec == 3
+    assert obs_end == {"rendered": True}
+    assert env_step_calls[0] == 1  # only final step called full env.step()
+    assert sim_step_renders == [False] * 8  # 2 intermediate steps * decimation=4
+    assert post_step_calls[0] == 2  # subtask recorder still ran on intermediate steps
+    assert int(fake_env.episode_length_buf[0].item()) == 2
+    assert fake_env._sim_step_counter == 8
+
+    # 4) Early termination on render=False triggers record_pre_reset & record_post_reset.
+    fake_env.termination_manager.terminated = torch.tensor([True])
+    _, done_early = sess.step_action(chunk[0], render=False)
+    assert done_early is True
+    assert reset_hooks == [("pre", 1), ("post", 1)]

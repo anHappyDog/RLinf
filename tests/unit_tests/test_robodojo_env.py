@@ -503,7 +503,10 @@ def test_robodojo_mocked_multi_res_resize_and_closed_loop(
                 "steps": step_calls[0],
             }
 
-        def check_success(self) -> tuple[bool, dict[str, object]]:
+        def check_success(
+            self, *, final: bool = False
+        ) -> tuple[bool, dict[str, object]]:
+            del final
             return True, {
                 "strict_success": True,
                 "object_goal_satisfied": True,
@@ -615,3 +618,325 @@ def test_target_telemetry_list_pre_state_and_nested_check_list() -> None:
     assert tel["obj_lift_cm"] == pytest.approx(8.0, abs=1e-6)
     # World OBB center = (0.4, -0.5, 0.90) -> base = (0.4, 0.0, 0.135)
     np.testing.assert_allclose(tel["obj_center_base"], [0.4, 0.0, 0.135], atol=1e-9)
+
+
+def test_robodojo_check_success_non_destructive_and_final() -> None:
+    """check_success(final=False) avoids final_check=True; final=True delegates to is_success."""
+    from evaluations.cross_sim import robodojo_env
+
+    sess = robodojo_env.RoboDojoFR3Session("general_pickup")
+    calls: list[tuple[str, bool]] = []
+
+    def _get_reward(*, final_check: bool = True) -> list[float]:
+        calls.append(("get_reward", final_check))
+        return [1.0 if final_check else 0.0]
+
+    def _is_success(*, env_idx: int = 0) -> bool:
+        del env_idx
+        calls.append(("is_success", True))
+        return True
+
+    sess.env = SimpleNamespace(
+        is_success=_is_success,
+        take_action_cnt=[12],
+        reward_manager=SimpleNamespace(
+            get_reward=_get_reward,
+            evaluate_object_goal_progress=lambda env_idx=0: {
+                "object_goal_satisfied": False,
+                "requires_homing": False,
+                "pending_checks": ["final_only"],
+                "process_score": 0.5,
+            },
+        ),
+    )
+
+    ok_mid, info_mid = sess.check_success()
+    assert ok_mid is False
+    assert info_mid["strict_success"] is False
+    assert info_mid["steps"] == 12
+    assert calls == [("get_reward", False)]
+
+    ok_fin, info_fin = sess.check_success(final=True)
+    assert ok_fin is True
+    assert info_fin["strict_success"] is True
+    assert calls == [("get_reward", False), ("is_success", True)]
+
+
+def test_robodojo_strip_depth_annotators_and_start_failure_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """enable_depth=False strips depth annotators and start() failure closes _sim_app."""
+    import sys
+    import types
+
+    from omegaconf import OmegaConf
+
+    from evaluations.cross_sim import robodojo_env
+
+    env_cfg = OmegaConf.create(
+        {
+            "camera": {
+                "annotator": {
+                    "common": {
+                        "enabled": True,
+                        "rgb_capture": {"type": "rgb", "device": "cpu"},
+                        "distance_to_image_plane_capture": {
+                            "type": "distance_to_image_plane",
+                            "device": "cpu",
+                        },
+                    },
+                    "cam_head": {
+                        "enabled": True,
+                        "rgb_capture": {"type": "rgb", "device": "cpu"},
+                        "distance_to_image_plane_capture": {
+                            "type": "distance_to_image_plane",
+                            "device": "cpu",
+                        },
+                    },
+                }
+            }
+        }
+    )
+    robodojo_env._strip_depth_annotators(env_cfg)
+    assert "rgb_capture" in env_cfg.camera.annotator.common
+    assert "distance_to_image_plane_capture" not in env_cfg.camera.annotator.common
+    assert "rgb_capture" in env_cfg.camera.annotator.cam_head
+    assert "distance_to_image_plane_capture" not in env_cfg.camera.annotator.cam_head
+
+    closed = [False]
+
+    class _FakeApp:
+        def close(self) -> None:
+            closed[0] = True
+
+    class _FakeLauncher:
+        def __init__(self, **_kw: object) -> None:
+            self.app = _FakeApp()
+
+    fake_isaaclab = types.ModuleType("isaaclab")
+    fake_app_mod = types.SimpleNamespace(AppLauncher=_FakeLauncher)
+    fake_collect_mod = types.SimpleNamespace(
+        create_collect_env=lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError("boom_create")
+        )
+    )
+    monkeypatch.setitem(sys.modules, "cv2", types.ModuleType("cv2"))
+    monkeypatch.setitem(sys.modules, "isaaclab", fake_isaaclab)
+    monkeypatch.setitem(sys.modules, "isaaclab.app", fake_app_mod)
+    monkeypatch.setitem(sys.modules, "src.collect_client.collect_env", fake_collect_mod)
+
+    sess = robodojo_env.RoboDojoFR3Session("general_pickup", enable_depth=False)
+    with pytest.raises(RuntimeError, match="boom_create"):
+        sess.start()
+    assert closed[0] is True
+    assert sess._sim_app is None
+    assert sess.env is None
+
+
+def test_robodojo_reset_retry_varies_seed_reuses_ik_and_ramped_single_dls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry varies seed+attempt, reuses IK controller, and ramps/settles with capped v_ee."""
+    import sys
+    import types
+
+    import torch
+
+    from evaluations.cross_sim import robodojo_env
+
+    class _FakeUnStableError(Exception):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "utils.cluttered_generator",
+        types.SimpleNamespace(UnStableError=_FakeUnStableError),
+    )
+
+    ik_builds = [0]
+
+    class _FakeIKCfg:
+        def __init__(self, **kw: object) -> None:
+            self.kw = kw
+
+    class _FakeIK:
+        def __init__(self, **kw: object) -> None:
+            self.kw = kw
+            ik_builds[0] += 1
+            self.reset_calls = 0
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+    monkeypatch.setitem(
+        sys.modules,
+        "isaaclab.controllers",
+        types.SimpleNamespace(
+            DifferentialIKController=_FakeIK,
+            DifferentialIKControllerCfg=_FakeIKCfg,
+        ),
+    )
+
+    vel_targets: list[torch.Tensor] = []
+    pos_targets: list[torch.Tensor] = []
+    eye6_ids: list[int] = []
+    sim_steps = [0]
+    reset_seeds: list[int] = []
+
+    def _fake_reset(*, seed: int) -> None:
+        reset_seeds.append(seed)
+        if len(reset_seeds) == 1:
+            raise _FakeUnStableError("unstable layout")
+
+    jac = torch.zeros((1, 3, 6, 14), dtype=torch.float32)
+    jac[0, 0, :6, 6:12] = torch.eye(6, dtype=torch.float32)
+
+    class _FakeArt:
+        body_names = ["base_link", "left_inner_finger", "right_inner_finger"]
+        is_fixed_base = False
+        data = SimpleNamespace(
+            joint_pos=torch.zeros((1, 8), dtype=torch.float32),
+            root_pos_w=torch.zeros((1, 3), dtype=torch.float32),
+            root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
+            body_pos_w=torch.tensor(
+                [[[0.3, 0.0, 0.3], [0.3, 0.0, 0.3], [0.3, 0.0, 0.3]]],
+                dtype=torch.float32,
+            ),
+            body_quat_w=torch.tensor(
+                [[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]],
+                dtype=torch.float32,
+            ),
+            soft_joint_pos_limits=torch.tensor(
+                [[[-3.0, 3.0]] * 8], dtype=torch.float32
+            ),
+            soft_joint_vel_limits=torch.full((1, 8), 10.0, dtype=torch.float32),
+        )
+        root_physx_view = SimpleNamespace(get_jacobians=lambda: jac)
+
+        def set_joint_position_target(
+            self, val: torch.Tensor, joint_ids: list[int]
+        ) -> None:
+            if len(joint_ids) == 7:
+                pos_targets.append(val.clone())
+
+        def set_joint_velocity_target(
+            self, val: torch.Tensor, joint_ids: list[int]
+        ) -> None:
+            del joint_ids
+            vel_targets.append(val.clone())
+
+    art = _FakeArt()
+    robot_meta = SimpleNamespace(
+        arm_joint_indices=list(range(7)), gripper_joint_indices=[7]
+    )
+    is_success_calls = [0]
+    render_calls = [0]
+    obs_mgr_calls = [0]
+
+    def _obs_mgr_get_obs(env_idx_list: list[int]) -> dict[int, dict[str, object]]:
+        obs_mgr_calls[0] += 1
+        k_eye = np.array([[400.0, 0.0, 320.0], [0.0, 400.0, 180.0], [0.0, 0.0, 1.0]])
+        return {
+            env_idx_list[0]: {
+                "vision": {
+                    "cam_head": {
+                        "color": np.full((360, 640, 3), 50, dtype=np.uint8),
+                        "intrinsic_matrix": k_eye,
+                    },
+                    "cam_wrist": {
+                        "color": np.full((360, 640, 3), 80, dtype=np.uint8),
+                        "intrinsic_matrix": k_eye,
+                    },
+                }
+            }
+        }
+
+    sess = robodojo_env.RoboDojoFR3Session(
+        "general_pickup", decimation=5, enable_depth=False, max_reset_retries=3
+    )
+    sess.env = SimpleNamespace(
+        reset=_fake_reset,
+        sim=SimpleNamespace(physics_dt=0.004),
+        sim_step=lambda render=False: sim_steps.__setitem__(0, sim_steps[0] + 1),
+        render=lambda: render_calls.__setitem__(0, render_calls[0] + 1),
+        get_obs=lambda env_idx=0: (_ for _ in ()).throw(
+            AssertionError("Should use obs_manager directly")
+        ),
+        take_action_cnt=[0],
+        is_success=lambda env_idx=0: is_success_calls.__setitem__(
+            0, is_success_calls[0] + 1
+        )
+        or True,
+        robot_manager=SimpleNamespace(robot_list=[robot_meta], robot_key=[art]),
+        obs_manager=SimpleNamespace(
+            instruction=["Pick cube"], get_obs=_obs_mgr_get_obs
+        ),
+        scene_manager=SimpleNamespace(layout_manager=SimpleNamespace()),
+        camera_manager=SimpleNamespace(
+            camera_names=[["cam_head", "cam_wrist"]],
+            cameras_xform=[
+                [
+                    SimpleNamespace(
+                        get_world_pose=lambda: (
+                            np.array([0.0, 0.5, 1.4]),
+                            np.array([1.0, 0.0, 0.0, 0.0]),
+                        )
+                    )
+                ]
+            ],
+        ),
+        reward_manager=SimpleNamespace(
+            step=lambda env_ids: None,
+            get_reward=lambda final_check=True: [0.0],
+            evaluate_object_goal_progress=lambda env_idx=0: {
+                "object_goal_satisfied": False,
+                "requires_homing": False,
+                "pending_checks": [],
+                "process_score": 0.0,
+            },
+        ),
+    )
+
+    info1 = sess.reset_episode(10)
+    assert reset_seeds == [10, 1010]
+    assert info1["seed"] == 1010
+    assert ik_builds[0] == 1
+    sess.reset_episode(20)
+    assert ik_builds[0] == 1  # DifferentialIKController reused across resets
+
+    # Direct obs_manager read renders once when need_depth=False (no double render/deepcopy).
+    sess.capture_views(need_depth=False)
+    assert render_calls[0] == 1
+    assert obs_mgr_calls[0] == 1
+
+    # Mock isaaclab.utils.math for step_d18_tcp single-solve ramped DLS verification.
+    fake_math = types.SimpleNamespace(
+        quat_inv=lambda q: q,
+        matrix_from_quat=lambda q: torch.eye(3, dtype=torch.float32).unsqueeze(0),
+        subtract_frame_transforms=lambda rp, rq, bp, bq: (bp - rp, bq),
+        compute_pose_error=lambda t1, q1, t2, q2, rot_error_type="axis_angle": (
+            t2 - t1,
+            torch.zeros((1, 3), dtype=torch.float32),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "isaaclab.utils.math", fake_math)
+
+    # Command a large +1.0 m jump -> feedforward vel must be capped and final settle substep zeroed.
+    p_tcp, r_d18 = robodojo_env.robodojo_base_link_to_d18_tcp(
+        np.array([1.3, 0.0, 0.3]), np.eye(3)
+    )
+    eye6_ids.append(id(sess._eye6))
+    done, _ = sess.step_d18_tcp(p_tcp, r_d18, 0.0, decimation=5)
+    assert done is False
+    assert is_success_calls[0] == 0  # non-destructive intermediate check
+    assert sim_steps[0] == 5
+    assert len(vel_targets) == 5
+    # 80% of 5 = 4 ramp substeps (non-zero, capped at <= 0.6 m/s) + 1 settle substep (exact zero).
+    for i in range(4):
+        assert (
+            0.1
+            < float(torch.linalg.norm(vel_targets[i][0, :3]))
+            <= (robodojo_env.ROBODOJO_MAX_LIN_VEL_MPS + 1e-4)
+        )
+    assert torch.allclose(vel_targets[4], torch.zeros_like(vel_targets[4]))
+    assert id(sess._eye6) == eye6_ids[0]

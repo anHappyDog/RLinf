@@ -174,3 +174,191 @@ def test_robot_uid_defaults_validation_and_wrist_rotation_flag():
     )
     assert obs["raw_images"]["left_wrist_0_rgb"][0, 0, 0] == 1
     assert obs["raw_images"]["left_wrist_0_rgb"][1, 1, 0] == 4
+
+
+def test_fr3_agent_lazy_urdf_property_and_thread_safe_tmp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR3Robotiq2F85WristCam.urdf_path is lazy and temp URDF includes thread ident."""
+    import os
+    import threading
+    from pathlib import Path
+
+    from evaluations.cross_sim import fr3_robotiq_agent as mod
+
+    assert isinstance(mod.FR3Robotiq2F85WristCam.urdf_path, property)
+
+    replaced: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src: Path, dst: Path) -> None:
+        replaced.append((Path(src), Path(dst)))
+        real_replace(src, dst)
+
+    existing = mod.build_fr3_robotiq_urdf()
+    existing.unlink(missing_ok=True)
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    rebuilt = mod.build_fr3_robotiq_urdf()
+    assert rebuilt.is_file()
+    assert len(replaced) == 1
+    assert f".{os.getpid()}.{threading.get_ident()}.tmp" in replaced[0][0].name
+
+
+def test_maniskill_settle_obs_mode_toggle_and_lightweight_tcp_pos() -> None:
+    """settle_maniskill_env skips intermediate renders, restores _obs_mode, and _get_ms_tcp_pos is minimal."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from evaluations.cross_sim import maniskill_env as ms
+
+    observed_modes: list[str] = []
+
+    class _FakeUnwrapped:
+        _obs_mode = "rgbd"
+
+        def __init__(self) -> None:
+            self.agent = SimpleNamespace(
+                tcp=SimpleNamespace(
+                    pose=SimpleNamespace(
+                        p=torch.tensor([[0.12, -0.04, 0.35]]),
+                        q=torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+                    )
+                ),
+                robot=SimpleNamespace(
+                    pose=SimpleNamespace(
+                        p=torch.tensor([[-0.615, 0.0, 0.0]]),
+                        q=torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+                    ),
+                    get_qpos=lambda: torch.zeros((1, 9)),
+                ),
+            )
+
+        def get_obs(self) -> dict[str, str]:
+            return {"mode": self._obs_mode}
+
+    class _FakeEnv:
+        def __init__(self) -> None:
+            self.unwrapped = _FakeUnwrapped()
+
+        def step(
+            self, _act: np.ndarray
+        ) -> tuple[dict[str, str], float, bool, bool, dict]:
+            observed_modes.append(self.unwrapped._obs_mode)
+            return {"mode": self.unwrapped._obs_mode}, 0.0, False, False, {}
+
+    env = _FakeEnv()
+    obs = ms.settle_maniskill_env(env, settle_steps=4, skip_intermediate_renders=True)
+    assert observed_modes == ["none", "none", "none", "rgbd"]
+    assert obs == {"mode": "rgbd"}
+    assert env.unwrapped._obs_mode == "rgbd"
+
+    # settle_steps=0 returns current obs cleanly without stepping.
+    obs0 = ms.settle_maniskill_env(env, settle_steps=0)
+    assert obs0 == {"mode": "rgbd"}
+
+    # Lightweight _get_ms_tcp_pos reads only tcp.pose.p without touching robot.get_qpos.
+    env.unwrapped.agent.robot.get_qpos = lambda: (_ for _ in ()).throw(
+        AssertionError("should not read qpos")
+    )
+    np.testing.assert_allclose(ms._get_ms_tcp_pos(env), [0.12, -0.04, 0.35], atol=1e-6)
+
+
+def test_maniskill_case_env_resets_actor_pose_and_velocity_on_repeat_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_CasePickEnv._initialize_episode resets every actor pose and zeros velocities."""
+    from types import SimpleNamespace
+
+    import mani_skill.envs.sapien_env as sapien_env_mod
+    import sapien
+    import torch
+    from mani_skill.utils.building import actors as actors_mod
+    from mani_skill.utils.scene_builder import table as table_mod
+
+    from evaluations.cross_sim import maniskill_env as ms
+
+    class _FakeActor:
+        def __init__(self, initial_pose: sapien.Pose) -> None:
+            self.pose = initial_pose
+            self.lin_vel = torch.zeros(3, dtype=torch.float32)
+            self.ang_vel = torch.zeros(3, dtype=torch.float32)
+
+        def set_pose(self, pose: sapien.Pose) -> None:
+            self.pose = pose
+
+        def set_linear_velocity(self, vel: torch.Tensor) -> None:
+            self.lin_vel = vel.clone()
+
+        def set_angular_velocity(self, vel: torch.Tensor) -> None:
+            self.ang_vel = vel.clone()
+
+    class _FakeBaseEnv:
+        def __init__(self, **_kw: object) -> None:
+            self.device = "cpu"
+            self.num_envs = 1
+            self.scene = SimpleNamespace()
+            self.agent = SimpleNamespace(
+                robot=SimpleNamespace(set_pose=lambda _p: None),
+                reset=lambda _q: None,
+            )
+            self._load_scene({})
+            self._initialize_episode(torch.tensor([0]), {})
+
+        def close(self) -> None:
+            pass
+
+    class _FakeTableBuilder:
+        def __init__(self, _env: object, **_kw: object) -> None:
+            pass
+
+        def build(self) -> None:
+            pass
+
+        def initialize(self, _env_idx: torch.Tensor) -> None:
+            pass
+
+    monkeypatch.setattr(sapien_env_mod, "BaseEnv", _FakeBaseEnv)
+    monkeypatch.setattr(table_mod, "TableSceneBuilder", _FakeTableBuilder)
+    monkeypatch.setattr(
+        actors_mod,
+        "build_cube",
+        lambda _scene, initial_pose, **_kw: _FakeActor(initial_pose),
+    )
+    monkeypatch.setattr(ms, "_assert_ms_controller_contract", lambda _env: {})
+
+    case = {
+        "case_id": "unit_cube",
+        "suite": "single_cube",
+        "seed": 7,
+        "prompt": "Pick up the red cube.",
+        "ambient_rgb": [0.35, 0.35, 0.35],
+        "cam_yaw_deg": 35.0,
+        "target_idx": 0,
+        "objects": [
+            {
+                "kind": "cube",
+                "name": "red cube",
+                "half_size": 0.02,
+                "rgba": [0.85, 0.12, 0.12, 1.0],
+                "xy": [0.05, -0.03],
+                "yaw": 0.4,
+            }
+        ],
+    }
+    env = ms._make_single_episode_env(case, robot_uid="panda_wristcam")
+    actor = env.obj_actors[0]
+    init_p = np.asarray(actor.pose.p, dtype=np.float64).copy()
+    init_q = np.asarray(actor.pose.q, dtype=np.float64).copy()
+
+    # Perturb actor state as if an episode moved and accelerated it.
+    actor.set_pose(sapien.Pose(p=[0.25, 0.25, 0.30], q=[1.0, 0.0, 0.0, 0.0]))
+    actor.set_linear_velocity(torch.tensor([1.0, -0.5, 0.2]))
+    actor.set_angular_velocity(torch.tensor([0.3, 0.4, -0.5]))
+
+    # Re-initializing the episode must restore initial_pose and zero both velocities.
+    env._initialize_episode(torch.tensor([0]), {})
+    np.testing.assert_allclose(actor.pose.p, init_p, atol=1e-6)
+    np.testing.assert_allclose(actor.pose.q, init_q, atol=1e-6)
+    np.testing.assert_allclose(actor.lin_vel.numpy(), np.zeros(3), atol=1e-6)
+    np.testing.assert_allclose(actor.ang_vel.numpy(), np.zeros(3), atol=1e-6)

@@ -38,6 +38,8 @@ _GL_TO_CV = np.diag([1.0, -1.0, -1.0])
 
 ROBODOJO_MAX_OPEN_WIDTH_M = 0.0831
 ROBODOJO_FINGER_JOINT_MAX_RAD = math.pi / 4.0
+ROBODOJO_MAX_LIN_VEL_MPS = 0.6
+ROBODOJO_MAX_ANG_VEL_RADPS = 2.5
 ROBODOJO_EXT_CAM_NAME = "cam_head"
 ROBODOJO_WRIST_CAM_NAME = "cam_wrist"
 ROBODOJO_TARGET_HW = (360, 640)
@@ -149,6 +151,53 @@ def infer_robodojo_task_intent(task_name: str) -> str:
     return "pick_d16"
 
 
+def _strip_depth_annotators(env_cfg: Any) -> None:
+    """Remove distance_to_image_plane annotators from ``env_cfg.camera.annotator``."""
+    cam_cfg = (
+        env_cfg.get("camera")
+        if hasattr(env_cfg, "get")
+        else getattr(env_cfg, "camera", None)
+    )
+    ann_cfg = (
+        cam_cfg.get("annotator")
+        if hasattr(cam_cfg, "get")
+        else getattr(cam_cfg, "annotator", None)
+    )
+    if ann_cfg is None or not hasattr(ann_cfg, "keys"):
+        return
+    try:
+        from omegaconf import open_dict
+    except ImportError:  # pragma: no cover
+        open_dict = None
+
+    def _delete_depth_keys(container: Any) -> None:
+        for group_key in list(container.keys()):
+            group = container[group_key]
+            if not hasattr(group, "keys"):
+                continue
+            for key in list(group.keys()):
+                val = group[key]
+                is_depth = key == "distance_to_image_plane_capture" or (
+                    hasattr(val, "get") and val.get("type") == "distance_to_image_plane"
+                )
+                if is_depth:
+                    del group[key]
+
+    if open_dict is not None and not isinstance(ann_cfg, dict):
+        with open_dict(ann_cfg):
+            _delete_depth_keys(ann_cfg)
+    else:
+        _delete_depth_keys(ann_cfg)
+
+
+def _clip_vec_norm(vec: np.ndarray, max_norm: float) -> np.ndarray:
+    """Scale ``vec`` down if its Euclidean norm exceeds ``max_norm``."""
+    norm = float(np.linalg.norm(vec))
+    if norm > max_norm > 0.0:
+        return vec * (max_norm / norm)
+    return vec
+
+
 class RoboDojoFR3Session:
     """Single Isaac Sim 5.1 / forked RoboDojo FR3+Robotiq session reused across episodes."""
 
@@ -201,6 +250,8 @@ class RoboDojoFR3Session:
         self._arm_joint_ids: list[int] = []
         self._gripper_joint_ids: list[int] = []
         self._jacobi_joint_ids: list[int] = []
+        self._eye6: Any = None
+        self._zero_vel: Any = None
 
     def __enter__(self) -> RoboDojoFR3Session:
         self.start()
@@ -213,105 +264,110 @@ class RoboDojoFR3Session:
         """Initialize Isaac Sim 5.1 AppLauncher and forked RoboDojo CollectEnv once."""
         if self.env is not None:
             return
-        import cv2  # noqa: F401 - must precede AppLauncher kit/Qt initialization
+        self._closed = False
+        try:
+            import cv2  # noqa: F401 - must precede AppLauncher kit/Qt initialization
 
-        os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
-        os.environ["ROBODOJO_ROOT"] = str(self.robodojo_root)
-        os.environ["ROBODOJO_ASSETS_ROOT"] = str(self.assets_root)
-        if str(self.robodojo_root) not in sys.path:
-            sys.path.insert(0, str(self.robodojo_root))
+            os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
+            os.environ["ROBODOJO_ROOT"] = str(self.robodojo_root)
+            os.environ["ROBODOJO_ASSETS_ROOT"] = str(self.assets_root)
+            if str(self.robodojo_root) not in sys.path:
+                sys.path.insert(0, str(self.robodojo_root))
 
-        from isaaclab.app import AppLauncher
+            from isaaclab.app import AppLauncher
 
-        kit_args = (
-            f"--/renderer/activeGpu={self.active_gpu} --/renderer/multiGpu/enabled=false "
-            "--/rtx/verifyDriverVersion/enabled=false --/ngx/enabled=false "
-            "--/rtx/post/aa/op=0 --/rtx-transient/dlssg/enabled=false "
-            "--/plugins/carb.tasking.plugin/threadCount=8 "
-            "--/plugins/omni.tbb.globalcontrol/maxThreadCount=8 "
-            "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
-        )
-        self._app_launcher = AppLauncher(
-            headless=True, enable_cameras=True, device="cuda:0", kit_args=kit_args
-        )
-        self._sim_app = self._app_launcher.app
+            kit_args = (
+                f"--/renderer/activeGpu={self.active_gpu} --/renderer/multiGpu/enabled=false "
+                "--/rtx/verifyDriverVersion/enabled=false --/ngx/enabled=false "
+                "--/rtx/post/aa/op=0 --/rtx-transient/dlssg/enabled=false "
+                "--/plugins/carb.tasking.plugin/threadCount=8 "
+                "--/plugins/omni.tbb.globalcontrol/maxThreadCount=8 "
+                "--enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
+            )
+            self._app_launcher = AppLauncher(
+                headless=True, enable_cameras=True, device="cuda:0", kit_args=kit_args
+            )
+            self._sim_app = self._app_launcher.app
 
-        from env.global_configs import BENCHMARK, ENV_CONFIG_PATH, ROOT_DIR
-        from omegaconf import OmegaConf
-        from src.collect_client.collect_env import create_collect_env
-        from utils.load_file import load_yaml
-        from utils.pipeline_utils import process_config, process_randomization
+            from env.global_configs import BENCHMARK, ENV_CONFIG_PATH, ROOT_DIR
+            from omegaconf import OmegaConf
+            from src.collect_client.collect_env import create_collect_env
+            from utils.load_file import load_yaml
+            from utils.pipeline_utils import process_config, process_randomization
 
-        task_reg = __import__(
-            f"task.{BENCHMARK}.task_registry", fromlist=["task_config_path"]
-        )
-        cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, "single_franka_robotiq.yml"))
-        cfg.update(
-            task_name=self.task_name,
-            num_envs=1,
-            device_id=self.active_gpu,
-            seed=self.seed,
-            save_dir=str(self.save_dir),
-        )
-        cfg.setdefault("observation", {}).setdefault("vision", {}).update(
-            depth=self.enable_depth, intrinsic_matrix=True, extrinsic_matrix=True
-        )
-        c_sub = cfg["config"]
-        env_cfg = OmegaConf.create(
-            {
-                k: load_yaml(os.path.join(ENV_CONFIG_PATH, k, c_sub[k] + ".yml"))
-                for k in ("sim", "scene", "camera", "robot")
-            }
-            | {
-                "task_env": load_yaml(
-                    task_reg.task_config_path(
-                        os.path.join(ROOT_DIR, "task", BENCHMARK, "config"),
-                        self.task_name,
-                    )
-                ),
-                "collect_cfg": cfg,
-                "eval_cfg": cfg,
-                "preserve_robot": True,
-                "preserve_camera": True,
-            }
-        )
-        OmegaConf.update(env_cfg, "sim.scene.num_envs", 1, force_add=True)
-        OmegaConf.update(env_cfg, "collect_cfg.num_envs", 1, force_add=True)
-        if self.rendering_mode == "performance":
+            task_reg = __import__(
+                f"task.{BENCHMARK}.task_registry", fromlist=["task_config_path"]
+            )
+            cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, "single_franka_robotiq.yml"))
+            cfg.update(
+                task_name=self.task_name,
+                num_envs=1,
+                device_id=self.active_gpu,
+                seed=self.seed,
+                save_dir=str(self.save_dir),
+            )
+            cfg.setdefault("observation", {}).setdefault("vision", {}).update(
+                depth=self.enable_depth,
+                approximate_depth=self.enable_depth,
+                intrinsic_matrix=True,
+                extrinsic_matrix=True,
+            )
+            c_sub = cfg["config"]
+            env_cfg = OmegaConf.create(
+                {
+                    k: load_yaml(os.path.join(ENV_CONFIG_PATH, k, c_sub[k] + ".yml"))
+                    for k in ("sim", "scene", "camera", "robot")
+                }
+                | {
+                    "task_env": load_yaml(
+                        task_reg.task_config_path(
+                            os.path.join(ROOT_DIR, "task", BENCHMARK, "config"),
+                            self.task_name,
+                        )
+                    ),
+                    "collect_cfg": cfg,
+                    "eval_cfg": cfg,
+                    "preserve_robot": True,
+                    "preserve_camera": True,
+                }
+            )
+            OmegaConf.update(env_cfg, "sim.scene.num_envs", 1, force_add=True)
+            OmegaConf.update(env_cfg, "collect_cfg.num_envs", 1, force_add=True)
+            if self.rendering_mode == "performance":
+                OmegaConf.update(
+                    env_cfg,
+                    "sim.render",
+                    {
+                        "rendering_mode": "performance",
+                        "enable_translucency": False,
+                        "enable_reflections": False,
+                        "enable_global_illumination": False,
+                        "antialiasing_mode": "Off",
+                        "dlss_mode": 0,
+                        "enable_dl_denoiser": False,
+                    },
+                    force_add=True,
+                )
+            env_cfg = process_randomization(env_cfg)
+            env_cfg, _ = process_config(
+                env_cfg, task_name=self.task_name, preserve_robot=True
+            )
+            if not self.enable_depth:
+                _strip_depth_annotators(env_cfg)
             OmegaConf.update(
                 env_cfg,
-                "sim.render",
-                {
-                    "rendering_mode": "performance",
-                    "enable_translucency": False,
-                    "enable_reflections": False,
-                    "enable_global_illumination": False,
-                    "antialiasing_mode": "Off",
-                    "dlss_mode": 0,
-                    "enable_dl_denoiser": False,
-                },
+                "camera.default_frequency",
+                cfg["observation"].get("collect_freq", 0),
                 force_add=True,
             )
-        env_cfg = process_randomization(env_cfg)
-        env_cfg, _ = process_config(
-            env_cfg, task_name=self.task_name, preserve_robot=True
-        )
-        OmegaConf.update(
-            env_cfg,
-            "camera.default_frequency",
-            cfg["observation"].get("collect_freq", 0),
-            force_add=True,
-        )
-        env_cfg.sim.seed = [0]
-        self.env = create_collect_env(env_cfg, self._sim_app)
-        self.max_episode_steps = int(getattr(self.env, "step_lim", 200))
+            env_cfg.sim.seed = [0]
+            self.env = create_collect_env(env_cfg, self._sim_app)
+            self.max_episode_steps = int(getattr(self.env, "step_lim", 200))
+        except Exception:
+            self.close()
+            raise
 
     def _bind_robot_and_ik(self) -> None:
-        from isaaclab.controllers import (
-            DifferentialIKController,
-            DifferentialIKControllerCfg,
-        )
-
         rm = self.env.robot_manager
         robot_meta, art = rm.robot_list[0], rm.robot_key[0]
         self._robot_art = art
@@ -329,25 +385,45 @@ class RoboDojoFR3Session:
             if art.is_fixed_base
             else [i + 6 for i in self._arm_joint_ids]
         )
-        self._ik_device = str(art.data.joint_pos.device)
-        ik_cfg = DifferentialIKControllerCfg(
-            command_type="pose",
-            use_relative_mode=False,
-            ik_method="dls",
-            ik_params={"lambda_val": self.dls_lambda},
-        )
-        self._ik_controller = DifferentialIKController(
-            cfg=ik_cfg, num_envs=1, device=self._ik_device
-        )
+        dev = str(art.data.joint_pos.device)
+        if self._ik_controller is None or self._ik_device != dev:
+            import torch
+            from isaaclab.controllers import (
+                DifferentialIKController,
+                DifferentialIKControllerCfg,
+            )
+
+            self._ik_device = dev
+            ik_cfg = DifferentialIKControllerCfg(
+                command_type="pose",
+                use_relative_mode=False,
+                ik_method="dls",
+                ik_params={"lambda_val": self.dls_lambda},
+            )
+            self._ik_controller = DifferentialIKController(
+                cfg=ik_cfg, num_envs=1, device=self._ik_device
+            )
+            self._eye6 = torch.eye(
+                6, dtype=torch.float32, device=self._ik_device
+            ).unsqueeze(0)
+            self._zero_vel = torch.zeros(
+                (1, len(self._arm_joint_ids)),
+                dtype=torch.float32,
+                device=self._ik_device,
+            )
 
     def reset_episode(self, seed: int) -> dict[str, Any]:
         """Reset to saved Eval_Layout ``seed`` with bounded ``UnStableError`` settle retry."""
         from utils.cluttered_generator import UnStableError
 
+        base_seed = int(seed)
+        used_seed = base_seed
         last_err: Exception | None = None
-        for _ in range(self.max_reset_retries):
+        for attempt in range(self.max_reset_retries):
+            cand_seed = base_seed + 1000 * attempt
             try:
-                self.env.reset(seed=int(seed))
+                self.env.reset(seed=cand_seed)
+                used_seed = cand_seed
                 last_err = None
                 break
             except UnStableError as exc:
@@ -365,7 +441,7 @@ class RoboDojoFR3Session:
             self.prompt = str(
                 self.env.obs_manager.desc_manager.get_one_description()[0]
             )
-        return {"prompt": self.prompt, "seed": int(seed)}
+        return {"prompt": self.prompt, "seed": used_seed}
 
     def _root_pose_w(self) -> tuple[np.ndarray, np.ndarray]:
         return _np64(self._robot_art.data.root_pos_w[0]).reshape(3), _np64(
@@ -485,9 +561,18 @@ class RoboDojoFR3Session:
             raise ValueError(
                 "RoboDojoFR3Session(enable_depth=True) is required when need_depth=True"
             )
-        # Flush Replicator's 1-frame-buffered depth annotator after render=False physics ticks.
-        self.env.render()
-        vision = self.env.get_obs(env_idx=0)["vision"]
+        obs_mgr = getattr(self.env, "obs_manager", None)
+        if obs_mgr is not None and callable(getattr(obs_mgr, "get_obs", None)):
+            # Direct obs_manager read avoids CollectEnv.get_obs()'s full deepcopy and
+            # skips the extra render when depth flushing is not needed.
+            self.env.render()
+            if need_depth:
+                # Flush Replicator's 1-frame-buffered depth annotator after render=False ticks.
+                self.env.render()
+            vision = obs_mgr.get_obs(env_idx_list=[0])[0]["vision"]
+        else:
+            self.env.render()
+            vision = self.env.get_obs(env_idx=0)["vision"]
         rp_w, rq_w = self._root_pose_w()
         p_bl, r_bl = self.get_base_link_pose_base()
         cam_mgr = self.env.camera_manager
@@ -496,7 +581,7 @@ class RoboDojoFR3Session:
         def _frame(name: str, c2b: np.ndarray) -> dict[str, Any]:
             e = vision[name]
             k = np.asarray(e["intrinsic_matrix"], dtype=np.float64)
-            rgb = np.ascontiguousarray(e["color"][:, :, :3], dtype=np.uint8)
+            rgb = np.array(e["color"][:, :, :3], dtype=np.uint8, copy=True)
             depth: np.ndarray | None = None
             if need_depth:
                 raw_d = e.get("depth")
@@ -558,26 +643,30 @@ class RoboDojoFR3Session:
         *,
         decimation: int | None = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Track target D18 TCP pose + gripper closedness via IsaacLab DifferentialIK."""
+        """Track target D18 TCP pose + gripper closedness via single-solve ramped DLS IK."""
         import torch
         from isaaclab.utils.math import (
+            compute_pose_error,
             matrix_from_quat,
             quat_inv,
             subtract_frame_transforms,
         )
 
         p_bl, r_bl = d18_tcp_to_robodojo_base_link(p_tcp_base, r_d18_base)
-        n_sub = int(decimation) if decimation is not None else self.decimation
+        n_sub = max(1, int(decimation) if decimation is not None else self.decimation)
+        n_ramp = max(1, int(math.floor(n_sub * 0.8))) if n_sub > 1 else 1
         phys_dt = float(
             getattr(getattr(self.env, "sim", None), "physics_dt", 0.004) or 0.004
         )
-        dt_policy = max(1, n_sub) * phys_dt
+        dt_ramp = float(n_ramp) * phys_dt
         if self._prev_bl_target is None:
             prev_p_bl, prev_r_bl = self.get_base_link_pose_base()
         else:
             prev_p_bl, prev_r_bl = self._prev_bl_target
-        v_lin = (p_bl - prev_p_bl) / dt_policy
-        v_ang = Rotation.from_matrix(r_bl @ prev_r_bl.T).as_rotvec() / dt_policy
+
+        rotvec_delta = Rotation.from_matrix(r_bl @ prev_r_bl.T).as_rotvec()
+        v_lin = _clip_vec_norm((p_bl - prev_p_bl) / dt_ramp, ROBODOJO_MAX_LIN_VEL_MPS)
+        v_ang = _clip_vec_norm(rotvec_delta / dt_ramp, ROBODOJO_MAX_ANG_VEL_RADPS)
         v_ee_b = torch.tensor(
             [[v_lin[0], v_lin[1], v_lin[2], v_ang[0], v_ang[1], v_ang[2]]],
             dtype=torch.float32,
@@ -585,13 +674,30 @@ class RoboDojoFR3Session:
         )
         self._prev_bl_target = (p_bl.copy(), r_bl.copy())
 
-        q = Rotation.from_matrix(r_bl).as_quat()
-        cmd = torch.tensor(
-            [[p_bl[0], p_bl[1], p_bl[2], q[3], q[0], q[1], q[2]]],
-            dtype=torch.float32,
-            device=self._ik_device,
-        )
-        self._ik_controller.set_command(cmd)
+        # Precompute ramped substep poses (80% ramp, 20% settle at final target with q_vel=0).
+        ramp_targets: list[tuple[Any, Any]] = []
+        for idx in range(n_ramp):
+            alpha = float(idx + 1) / float(n_ramp)
+            p_sub = (1.0 - alpha) * prev_p_bl + alpha * p_bl
+            r_sub = (
+                r_bl
+                if idx == n_ramp - 1
+                else Rotation.from_rotvec(alpha * rotvec_delta).as_matrix() @ prev_r_bl
+            )
+            q_xyzw = Rotation.from_matrix(r_sub).as_quat()
+            p_t = torch.tensor(
+                [[p_sub[0], p_sub[1], p_sub[2]]],
+                dtype=torch.float32,
+                device=self._ik_device,
+            )
+            q_t = torch.tensor(
+                [[q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]]],
+                dtype=torch.float32,
+                device=self._ik_device,
+            )
+            ramp_targets.append((p_t, q_t))
+        final_p_t, final_q_t = ramp_targets[-1]
+
         grip_t = torch.tensor(
             [[grip_closedness_to_finger_joint_rad(grip_closedness)]],
             dtype=torch.float32,
@@ -600,10 +706,25 @@ class RoboDojoFR3Session:
         art = self._robot_art
         limits = art.data.soft_joint_pos_limits[:, self._arm_joint_ids, :]
         vel_limits = art.data.soft_joint_vel_limits[:, self._arm_joint_ids]
-        eye6 = torch.eye(6, dtype=torch.float32, device=self._ik_device).unsqueeze(0)
+        if self._eye6 is None or str(self._eye6.device) != self._ik_device:
+            self._eye6 = torch.eye(
+                6, dtype=torch.float32, device=self._ik_device
+            ).unsqueeze(0)
+        if (
+            self._zero_vel is None
+            or str(self._zero_vel.device) != self._ik_device
+            or self._zero_vel.shape[-1] != len(self._arm_joint_ids)
+        ):
+            self._zero_vel = torch.zeros(
+                (1, len(self._arm_joint_ids)),
+                dtype=torch.float32,
+                device=self._ik_device,
+            )
+        eye6 = self._eye6
+        zero_vel = self._zero_vel
         lam2 = float(self.dls_lambda) ** 2
 
-        for _ in range(n_sub):
+        for sub_idx in range(n_sub):
             rp, rq = art.data.root_pos_w, art.data.root_quat_w
             ee_p, ee_q = subtract_frame_transforms(
                 rp,
@@ -618,14 +739,26 @@ class RoboDojoFR3Session:
             jac_b = jac_w.clone()
             jac_b[:, :3, :] = torch.bmm(rot_w2b, jac_w[:, :3, :])
             jac_b[:, 3:, :] = torch.bmm(rot_w2b, jac_w[:, 3:, :])
-            q_des = self._ik_controller.compute(
-                ee_p, ee_q, jac_b, art.data.joint_pos[:, self._arm_joint_ids]
+            tgt_p, tgt_q = (
+                ramp_targets[sub_idx] if sub_idx < n_ramp else (final_p_t, final_q_t)
             )
+            pos_err, rot_err = compute_pose_error(
+                ee_p, ee_q, tgt_p, tgt_q, rot_error_type="axis_angle"
+            )
+            pose_err = torch.cat((pos_err, rot_err), dim=-1)
             jjt = torch.bmm(jac_b, jac_b.transpose(1, 2)) + lam2 * eye6
-            q_vel = torch.bmm(
-                jac_b.transpose(1, 2),
-                torch.linalg.solve(jjt, v_ee_b.unsqueeze(-1)),
-            ).squeeze(-1)
+            if sub_idx < n_ramp:
+                rhs = torch.stack((pose_err, v_ee_b), dim=-1)
+                sol = torch.bmm(jac_b.transpose(1, 2), torch.linalg.solve(jjt, rhs))
+                delta_q = sol[:, :, 0]
+                q_vel = sol[:, :, 1]
+            else:
+                delta_q = torch.bmm(
+                    jac_b.transpose(1, 2),
+                    torch.linalg.solve(jjt, pose_err.unsqueeze(-1)),
+                ).squeeze(-1)
+                q_vel = zero_vel
+            q_des = art.data.joint_pos[:, self._arm_joint_ids] + delta_q
             art.set_joint_position_target(
                 torch.clamp(q_des, min=limits[..., 0], max=limits[..., 1]),
                 joint_ids=self._arm_joint_ids,
@@ -639,12 +772,29 @@ class RoboDojoFR3Session:
 
         self.env.take_action_cnt[0] += 1
         self.env.reward_manager.step([0])
-        return self.check_success()
+        return self.check_success(final=False)
 
-    def check_success(self) -> tuple[bool, dict[str, Any]]:
-        """Return ``(strict_success, info_dict)`` with official and object-goal status."""
-        strict = bool(self.env.is_success(env_idx=0))
-        prog = self.env.reward_manager.evaluate_object_goal_progress(env_idx=0)
+    def check_success(self, *, final: bool = False) -> tuple[bool, dict[str, Any]]:
+        """Return ``(strict_success, info_dict)`` with official and object-goal status.
+
+        Intermediate steps use ``final=False`` so episode-end ``final_check_list`` /
+        ``final_score_list`` entries are not evaluated or mutated prematurely.
+        Pass ``final=True`` for episode-end verification.
+        """
+        rm = self.env.reward_manager
+        if final:
+            strict = bool(self.env.is_success(env_idx=0))
+        else:
+            get_reward = getattr(rm, "get_reward", None)
+            if callable(get_reward):
+                try:
+                    reward_list = get_reward(final_check=False)
+                    strict = bool(float(reward_list[0]) > 1.0 - 1e-3)
+                except TypeError:
+                    strict = bool(self.env.is_success(env_idx=0))
+            else:
+                strict = bool(self.env.is_success(env_idx=0))
+        prog = rm.evaluate_object_goal_progress(env_idx=0)
         return strict, {
             "strict_success": strict,
             "object_goal_satisfied": bool(strict or prog["object_goal_satisfied"]),
@@ -671,6 +821,9 @@ class RoboDojoFR3Session:
                 self.env.close()
         finally:
             self.env = None
+            self._ik_controller = None
+            self._eye6 = None
+            self._zero_vel = None
             if self._sim_app is not None:
                 try:
                     import omni.replicator.core as rep
@@ -686,3 +839,4 @@ class RoboDojoFR3Session:
                     self._sim_app.close()
                 finally:
                     self._sim_app = None
+            self._app_launcher = None

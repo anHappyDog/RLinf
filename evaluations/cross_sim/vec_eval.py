@@ -8,10 +8,15 @@ from __future__ import annotations
 import dataclasses
 import multiprocessing as mp
 import os
+import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from multiprocessing import connection as mp_connection
+from pathlib import Path
 from typing import Any, Literal
 
+import imageio.v2 as imageio
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -209,7 +214,10 @@ def _step_ms_case_in_worker(
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
     finally:
         if env is not None:
-            env.close()
+            try:
+                env.close()
+            except Exception:
+                pass
 
     if tracker is None:
         tracker = LiftHoldTracker(
@@ -227,6 +235,32 @@ def _step_ms_case_in_worker(
         "metrics": dataclasses.asdict(tracker.finalize(sim_or_policy_error=err_msg)),
     }
     return rec, frames
+
+
+def _save_video_in_worker(
+    frames: list[np.ndarray],
+    video_out_dir: str | Path | None,
+    rec: dict[str, Any],
+    video_fps: float,
+) -> str | None:
+    """Encode captured frames directly inside the worker process to avoid Pipe pickling."""
+    if not frames or video_out_dir is None:
+        return None
+    m = rec["metrics"]
+    cid = rec["meta"]["case_id"]
+    fname = (
+        f"ok_{cid}.mp4"
+        if m["strict_success"]
+        else f"fail_{m['failure_bucket']}_{cid}.mp4"
+    )
+    out_path = Path(video_out_dir) / fname
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        imageio.mimsave(str(out_path), frames, fps=float(video_fps))
+        return str(out_path)
+    except Exception as exc:
+        print(f"[warn] worker video save failed for {cid}: {exc}", flush=True)
+        return None
 
 
 def _maniskill_worker_main(
@@ -255,7 +289,19 @@ def _maniskill_worker_main(
                 if out is None:
                     return
                 rec, frames = out
-                conn.send({"status": "done", "record": rec, "frames": frames})
+                video_out_dir = msg.get("video_out_dir")
+                video_fps = float(msg.get("video_fps") or 7.5)
+                video_path = _save_video_in_worker(
+                    frames, video_out_dir, rec, video_fps
+                )
+                conn.send(
+                    {
+                        "status": "done",
+                        "record": rec,
+                        "frames": [] if video_out_dir is not None else frames,
+                        "video_path": video_path,
+                    }
+                )
     finally:
         conn.close()
 
@@ -271,7 +317,7 @@ def _libero_worker_main(
     _ensure_libero_importable()
     from libero.libero import benchmark, get_libero_path
 
-    from rlinf.envs.sim.libero.venv import _set_camera_rendering
+    from evaluations.cross_sim.libero_env import _set_camera_rendering
 
     rotate_wrist = _wrist_rotate_180_for_libero(camera_view)
     max_open_w = _max_open_width_for_libero(robot_uid)
@@ -318,6 +364,7 @@ def _libero_worker_main(
                         robot_uid=robot_uid,
                         camera_heights=360,
                         camera_widths=640,
+                        hard_reset=False,
                     )
                     cached_fingers = _resolve_gripper_finger_geom_ids(cached_env)
                     cached_pads = resolve_libero_pad_geom_ids(cached_env)
@@ -503,7 +550,17 @@ def _libero_worker_main(
                     tracker.finalize(sim_or_policy_error=err_msg)
                 ),
             }
-            conn.send({"status": "done", "record": rec, "frames": frames})
+            video_out_dir = msg.get("video_out_dir")
+            video_fps = float(msg.get("video_fps") or 10.0)
+            video_path = _save_video_in_worker(frames, video_out_dir, rec, video_fps)
+            conn.send(
+                {
+                    "status": "done",
+                    "record": rec,
+                    "frames": [] if video_out_dir is not None else frames,
+                    "video_path": video_path,
+                }
+            )
     finally:
         if cached_env is not None:
             try:
@@ -511,6 +568,96 @@ def _libero_worker_main(
             except Exception:
                 pass
         conn.close()
+
+
+class _WorkStealingQueue:
+    """Thread-safe dynamic work-stealing queue with BDDL affinity for LIBERO."""
+
+    def __init__(
+        self,
+        cases: list[dict[str, Any]],
+        *,
+        group_key: str | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._group_key = group_key
+        self._slot_affinity: dict[int, str] = {}
+        self._fifo: deque[dict[str, Any]] = deque()
+        self._groups: dict[str, deque[dict[str, Any]]] = {}
+        if group_key is None:
+            self._fifo = deque(cases)
+        else:
+            sorted_cases = sorted(
+                cases,
+                key=lambda c: (str(c[group_key]), int(c.get("init_idx", 0))),
+            )
+            for c in sorted_cases:
+                k = str(c[group_key])
+                self._groups.setdefault(k, deque()).append(c)
+
+    def remaining_count(self) -> int:
+        with self._lock:
+            if self._group_key is None:
+                return len(self._fifo)
+            return sum(len(q) for q in self._groups.values())
+
+    def pop_for_slot(self, slot: int) -> dict[str, Any] | None:
+        with self._lock:
+            if self._group_key is None:
+                return self._fifo.popleft() if self._fifo else None
+            # 1. Keep affinity to the slot's current BDDL group (zero env reload).
+            cur = self._slot_affinity.get(slot)
+            if cur is not None:
+                q = self._groups.get(cur)
+                if q:
+                    return q.popleft()
+                self._groups.pop(cur, None)
+                self._slot_affinity.pop(slot, None)
+
+            non_empty = {k: q for k, q in self._groups.items() if q}
+            self._groups = non_empty
+            if not non_empty:
+                return None
+
+            # 2. Prefer an unowned BDDL group (largest remaining first).
+            owned = set(self._slot_affinity.values())
+            unowned = [k for k in non_empty if k not in owned]
+            if unowned:
+                chosen = max(unowned, key=lambda k: (len(non_empty[k]), k))
+            else:
+                # 3. Tail work-stealing: steal from the largest remaining group.
+                chosen = max(non_empty, key=lambda k: (len(non_empty[k]), k))
+            self._slot_affinity[slot] = chosen
+            return non_empty[chosen].popleft()
+
+
+def _make_worker_error_record(
+    case: dict[str, Any],
+    *,
+    env_name: Literal["maniskill3", "libero"],
+    camera_view: CameraView,
+    robot_uid: RobotUid | LiberoRobotUid,
+    err_msg: str,
+) -> dict[str, Any]:
+    tracker = LiftHoldTracker(
+        initial_target_z=0.0,
+        initial_distractor_z={},
+        control_freq_hz=20.0 if env_name == "libero" else 15.0,
+    )
+    meta: dict[str, Any] = {
+        "case_id": case["case_id"],
+        "suite": case["suite"],
+        "prompt": case["prompt"],
+        "camera_view": camera_view,
+        "robot_uid": robot_uid,
+        "state_bounds": {"in_bounds": False, "oob_dims": [], "state8": []},
+    }
+    if env_name == "libero" and "target_object" in case:
+        meta["target_object"] = case["target_object"]
+    return {
+        "meta": meta,
+        "metrics": dataclasses.asdict(tracker.finalize(sim_or_policy_error=err_msg)),
+    }
 
 
 def run_vectorized_eval(
@@ -526,10 +673,16 @@ def run_vectorized_eval(
     pipeline_waves: int,
     max_videos: int,
     on_case_done: Any,
+    worker_timeout_s: float = 300.0,
+    video_out_dir: Path | None = None,
+    video_fps: float | None = None,
+    worker_target: Any = None,
 ) -> list[dict[str, Any]]:
     """Run ``cases`` across parallel ``spawn`` env workers with 2-wave GPU/CPU pipelining."""
     if not cases:
         return []
+    if worker_timeout_s <= 0.0:
+        raise ValueError(f"Expected positive worker_timeout_s, got {worker_timeout_s}")
 
     n_slots = min(max(1, num_envs), len(cases))
     effective_waves = 2 if (pipeline_waves >= 2 and n_slots >= 2) else 1
@@ -539,23 +692,9 @@ def run_vectorized_eval(
     else:
         wave_slots = [list(range(n_slots))]
 
-    # Per-slot queues: sort LIBERO cases by bddl_rel and assign contiguous balanced slices
-    # so EVERY worker is utilized AND reuses its cached OffScreenRenderEnv across inits.
-    ordered_cases = (
-        sorted(cases, key=lambda c: (str(c["bddl_rel"]), int(c["init_idx"])))
-        if env_name == "libero"
-        else list(cases)
+    work_queue = _WorkStealingQueue(
+        cases, group_key="bddl_rel" if env_name == "libero" else None
     )
-    slot_queues: list[list[dict[str, Any]]] = []
-    q_base, q_rem = divmod(len(ordered_cases), n_slots)
-    cur = 0
-    for s_idx in range(n_slots):
-        sz = q_base + (1 if s_idx < q_rem else 0)
-        slot_queues.append(ordered_cases[cur : cur + sz])
-        cur += sz
-
-    # Mark first max_videos cases for frame capture so video capture doesn't slow down the rest.
-    video_ids = {c["case_id"] for c in cases[:max_videos]}
 
     ctx = mp.get_context("spawn")
     conns: list[Any] = []
@@ -566,20 +705,25 @@ def run_vectorized_eval(
         else robot_uid
     )
     max_steps = 300 if env_name == "maniskill3" else 400
+    eff_video_fps = (
+        float(video_fps)
+        if video_fps is not None
+        else (7.5 if env_name == "maniskill3" else 10.0)
+    )
+    target_fn = (
+        worker_target
+        if worker_target is not None
+        else (
+            _maniskill_worker_main if env_name == "maniskill3" else _libero_worker_main
+        )
+    )
     for _ in range(n_slots):
         parent_c, child_c = ctx.Pipe()
-        if env_name == "maniskill3":
-            proc = ctx.Process(
-                target=_maniskill_worker_main,
-                args=(child_c, camera_view, eff_robot_uid, state_mode, max_steps),
-                daemon=True,
-            )
-        else:
-            proc = ctx.Process(
-                target=_libero_worker_main,
-                args=(child_c, camera_view, eff_robot_uid, state_mode, max_steps),
-                daemon=True,
-            )
+        proc = ctx.Process(
+            target=target_fn,
+            args=(child_c, camera_view, eff_robot_uid, state_mode, max_steps),
+            daemon=True,
+        )
         proc.start()
         child_c.close()
         conns.append(parent_c)
@@ -587,87 +731,304 @@ def run_vectorized_eval(
 
     completed: list[dict[str, Any]] = []
     wave_active: list[set[int]] = [set() for _ in wave_slots]
+    slot_case: dict[int, dict[str, Any]] = {}
+    dead_slots: set[int] = set()
+    vid_ok_quota = max_videos // 2
+    vid_fail_quota = max_videos - vid_ok_quota
+    vid_ok_saved = 0
+    vid_fail_saved = 0
+
+    def _want_video() -> bool:
+        return max_videos > 0 and (
+            vid_ok_saved < vid_ok_quota or vid_fail_saved < vid_fail_quota
+        )
+
+    def _reconcile_worker_video(rec: dict[str, Any], video_path: str | None) -> None:
+        nonlocal vid_ok_saved, vid_fail_saved
+        if not video_path:
+            return
+        ok = bool(rec["metrics"]["strict_success"])
+        if ok and vid_ok_saved < vid_ok_quota:
+            vid_ok_saved += 1
+            return
+        if (not ok) and vid_fail_saved < vid_fail_quota:
+            vid_fail_saved += 1
+            return
+        try:
+            Path(video_path).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    state_lock = threading.Lock()
+    shutting_down = threading.Event()
+
+    def _kill_slot(slot: int, w_idx: int, reason: str) -> None:
+        if shutting_down.is_set():
+            return
+        with state_lock:
+            if shutting_down.is_set() or slot in dead_slots:
+                return
+            dead_slots.add(slot)
+            wave_active[w_idx].discard(slot)
+            active_case = slot_case.pop(slot, None)
+            try:
+                conns[slot].close()
+            except Exception:
+                pass
+            if procs[slot].is_alive():
+                try:
+                    procs[slot].terminate()
+                    procs[slot].join(timeout=2.0)
+                except Exception:
+                    pass
+            if active_case is not None:
+                rec = _make_worker_error_record(
+                    active_case,
+                    env_name=env_name,
+                    camera_view=camera_view,
+                    robot_uid=eff_robot_uid,
+                    err_msg=reason,
+                )
+                completed.append(rec)
+                on_case_done(rec, [], len(completed), len(cases))
 
     def _dispatch(slot: int, w_idx: int) -> None:
-        if slot_queues[slot]:
-            case = slot_queues[slot].pop(0)
+        if shutting_down.is_set():
+            return
+        with state_lock:
+            if shutting_down.is_set() or slot in dead_slots:
+                return
+            case = work_queue.pop_for_slot(slot)
+            if case is None:
+                return
+            slot_case[slot] = case
+            want_vid = _want_video()
+        try:
             conns[slot].send(
                 {
                     "cmd": "start_case",
                     "case": case,
-                    "capture_frames": case["case_id"] in video_ids,
+                    "capture_frames": want_vid,
+                    "video_out_dir": (
+                        str(video_out_dir) if video_out_dir is not None else None
+                    ),
+                    "video_fps": eff_video_fps,
                 }
             )
-            wave_active[w_idx].add(slot)
+            with state_lock:
+                if not shutting_down.is_set() and slot not in dead_slots:
+                    wave_active[w_idx].add(slot)
+        except Exception as exc:
+            _kill_slot(slot, w_idx, f"worker_send_error:{type(exc).__name__}:{exc}")
 
     def _collect_wave(
         w_idx: int,
     ) -> tuple[list[int], list[dict[str, Any]], list[str], list[int]]:
-        obs_slots: list[int] = []
-        obs_list: list[dict[str, Any]] = []
-        case_ids: list[str] = []
-        generations: list[int] = []
-        for slot in sorted(wave_active[w_idx]):
-            reply = conns[slot].recv()
-            if reply["status"] == "obs":
-                obs_slots.append(slot)
-                obs_list.append(reply["obs"])
-                case_ids.append(str(reply["case_id"]))
-                generations.append(int(reply["gen"]))
-            elif reply["status"] == "done":
-                rec = reply["record"]
-                completed.append(rec)
-                on_case_done(rec, reply["frames"], len(completed), len(cases))
-                wave_active[w_idx].remove(slot)
-                _dispatch(slot, w_idx)
-        return obs_slots, obs_list, case_ids, generations
+        obs_by_slot: dict[int, tuple[dict[str, Any], str, int]] = {}
+        with state_lock:
+            pending_slots = set(wave_active[w_idx])
+        deadline = time.monotonic() + float(worker_timeout_s)
 
+        while pending_slots and not shutting_down.is_set():
+            conn_to_slot = {conns[s]: s for s in pending_slots if not conns[s].closed}
+            for s in list(pending_slots):
+                if conns[s].closed:
+                    pending_slots.discard(s)
+                    _kill_slot(s, w_idx, f"worker_crash:exitcode={procs[s].exitcode}")
+            if not pending_slots or shutting_down.is_set():
+                break
+            rem_timeout = deadline - time.monotonic()
+            if rem_timeout <= 0.0:
+                ready = []
+            else:
+                # Poll in bounded slices so dead workers without pipe EOF are caught promptly.
+                slice_t = min(rem_timeout, 1.0)
+                try:
+                    ready = mp_connection.wait(
+                        list(conn_to_slot.keys()), timeout=slice_t
+                    )
+                except OSError:
+                    if shutting_down.is_set():
+                        break
+                    ready = []
+                    for s in list(pending_slots):
+                        if not procs[s].is_alive() or conns[s].closed:
+                            pending_slots.discard(s)
+                            _kill_slot(
+                                s,
+                                w_idx,
+                                f"worker_crash:exitcode={procs[s].exitcode}",
+                            )
+                    continue
+
+            if shutting_down.is_set():
+                break
+
+            if not ready:
+                # Check for any silently exited worker before declaring timeout.
+                exited_any = False
+                for s in list(pending_slots):
+                    if shutting_down.is_set():
+                        break
+                    try:
+                        has_data = not conns[s].closed and conns[s].poll(0.0)
+                    except OSError:
+                        has_data = False
+                    if not procs[s].is_alive() and not has_data:
+                        pending_slots.discard(s)
+                        _kill_slot(
+                            s,
+                            w_idx,
+                            f"worker_crash:exitcode={procs[s].exitcode}",
+                        )
+                        exited_any = True
+                if exited_any or shutting_down.is_set():
+                    continue
+                if time.monotonic() >= deadline:
+                    for s in sorted(pending_slots):
+                        _kill_slot(
+                            s,
+                            w_idx,
+                            f"worker_timeout:no_reply_after_{worker_timeout_s:.1f}s",
+                        )
+                    pending_slots.clear()
+                continue
+
+            for conn in ready:
+                if shutting_down.is_set():
+                    break
+                slot = conn_to_slot[conn]
+                pending_slots.discard(slot)
+                try:
+                    reply = conn.recv()
+                except (EOFError, OSError) as exc:
+                    _kill_slot(
+                        slot,
+                        w_idx,
+                        f"worker_crash:{type(exc).__name__}:exitcode={procs[slot].exitcode}",
+                    )
+                    continue
+
+                status = reply.get("status")
+                if status == "obs":
+                    obs_by_slot[slot] = (
+                        reply["obs"],
+                        str(reply["case_id"]),
+                        int(reply["gen"]),
+                    )
+                elif status == "done":
+                    rec = reply["record"]
+                    with state_lock:
+                        if shutting_down.is_set():
+                            break
+                        slot_case.pop(slot, None)
+                        _reconcile_worker_video(rec, reply.get("video_path"))
+                        completed.append(rec)
+                        on_case_done(
+                            rec, reply.get("frames", []), len(completed), len(cases)
+                        )
+                        wave_active[w_idx].discard(slot)
+                    _dispatch(slot, w_idx)
+                else:
+                    _kill_slot(slot, w_idx, f"worker_protocol_error:{status!r}")
+
+        if shutting_down.is_set():
+            return [], [], [], []
+
+        with state_lock:
+            all_dead = len(dead_slots) == n_slots
+        if all_dead and work_queue.remaining_count() > 0:
+            raise RuntimeError(
+                f"All {n_slots} worker processes failed/timed out with "
+                f"{work_queue.remaining_count()} cases still queued"
+            )
+
+        ordered_slots = sorted(obs_by_slot.keys())
+        return (
+            ordered_slots,
+            [obs_by_slot[s][0] for s in ordered_slots],
+            [obs_by_slot[s][1] for s in ordered_slots],
+            [obs_by_slot[s][2] for s in ordered_slots],
+        )
+
+    def _wave_has_active(w_idx: int) -> bool:
+        with state_lock:
+            return bool(wave_active[w_idx])
+
+    pipe_exec: ThreadPoolExecutor | None = None
+    aborting = True
     try:
         for w_idx, slots in enumerate(wave_slots):
             for slot in slots:
                 _dispatch(slot, w_idx)
 
         if effective_waves == 1:
-            while wave_active[0]:
+            while _wave_has_active(0):
                 o_slots, o_list, c_ids, gens = _collect_wave(0)
                 if o_slots:
                     chunks = policy.predict_batch(
                         o_list, c_ids, gens, eval_seed=eval_seed
                     )
                     for i, slot in enumerate(o_slots):
-                        conns[slot].send(
-                            {"cmd": "step_chunk", "action_chunk": chunks[i]}
-                        )
-        else:
-            with ThreadPoolExecutor(max_workers=1) as pipe_exec:
-                pending: tuple[int, Future[Any]] | None = None
-                if wave_active[0]:
-                    pending = (0, pipe_exec.submit(_collect_wave, 0))
-                elif wave_active[1]:
-                    pending = (1, pipe_exec.submit(_collect_wave, 1))
-                while pending is not None:
-                    w, fut = pending
-                    pending = None
-                    o_slots, o_list, c_ids, gens = fut.result()
-                    other = 1 - w
-                    if o_slots:
-                        if wave_active[other]:
-                            pending = (other, pipe_exec.submit(_collect_wave, other))
-                        chunks = policy.predict_batch(
-                            o_list, c_ids, gens, eval_seed=eval_seed
-                        )
-                        for i, slot in enumerate(o_slots):
+                        try:
                             conns[slot].send(
                                 {"cmd": "step_chunk", "action_chunk": chunks[i]}
                             )
-                        if pending is None and wave_active[w]:
-                            pending = (w, pipe_exec.submit(_collect_wave, w))
-                    else:
-                        if wave_active[other]:
-                            pending = (other, pipe_exec.submit(_collect_wave, other))
-                        elif wave_active[w]:
-                            pending = (w, pipe_exec.submit(_collect_wave, w))
+                        except Exception as exc:
+                            _kill_slot(
+                                slot,
+                                0,
+                                f"worker_send_error:{type(exc).__name__}:{exc}",
+                            )
+        else:
+            pipe_exec = ThreadPoolExecutor(max_workers=1)
+            pending: tuple[int, Future[Any]] | None = None
+            if _wave_has_active(0):
+                pending = (0, pipe_exec.submit(_collect_wave, 0))
+            elif _wave_has_active(1):
+                pending = (1, pipe_exec.submit(_collect_wave, 1))
+            while pending is not None:
+                w, fut = pending
+                pending = None
+                o_slots, o_list, c_ids, gens = fut.result()
+                other = 1 - w
+                if o_slots:
+                    if _wave_has_active(other):
+                        pending = (other, pipe_exec.submit(_collect_wave, other))
+                    chunks = policy.predict_batch(
+                        o_list, c_ids, gens, eval_seed=eval_seed
+                    )
+                    for i, slot in enumerate(o_slots):
+                        try:
+                            conns[slot].send(
+                                {"cmd": "step_chunk", "action_chunk": chunks[i]}
+                            )
+                        except Exception as exc:
+                            _kill_slot(
+                                slot,
+                                w,
+                                f"worker_send_error:{type(exc).__name__}:{exc}",
+                            )
+                    if pending is None and _wave_has_active(w):
+                        pending = (w, pipe_exec.submit(_collect_wave, w))
+                else:
+                    if _wave_has_active(other):
+                        pending = (other, pipe_exec.submit(_collect_wave, other))
+                    elif _wave_has_active(w):
+                        pending = (w, pipe_exec.submit(_collect_wave, w))
+
+        with state_lock:
+            all_dead = len(dead_slots) == n_slots
+        if all_dead and work_queue.remaining_count() > 0:
+            raise RuntimeError(
+                f"All {n_slots} worker processes failed/timed out with "
+                f"{work_queue.remaining_count()} cases still queued"
+            )
+        aborting = False
     finally:
+        # Signal shutdown BEFORE closing pipes/terminating procs so any in-flight
+        # _collect_wave thread exits cleanly without firing late callbacks or errors.
+        shutting_down.set()
         for conn in conns:
             try:
                 conn.send({"cmd": "shutdown"})
@@ -677,13 +1038,16 @@ def run_vectorized_eval(
                 conn.close()
             except Exception:
                 pass
-        deadline = time.monotonic() + 10.0
+        join_budget = 0.5 if aborting else 10.0
+        deadline = time.monotonic() + join_budget
         for p in procs:
             p.join(timeout=max(0.05, deadline - time.monotonic()))
         for p in procs:
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=2.0)
+        if pipe_exec is not None:
+            pipe_exec.shutdown(wait=True, cancel_futures=True)
 
     # Restore deterministic panel order regardless of worker completion order.
     order = {c["case_id"]: i for i, c in enumerate(cases)}

@@ -201,3 +201,162 @@ def test_apply_libero_init_state_validates_state_length():
             np.zeros(110, dtype=np.float64),
             robot_uid="bad_uid",  # type: ignore[arg-type]
         )
+
+
+def test_apply_libero_init_state_resets_panda_controller_and_gripper():
+    """apply_libero_init_state resets controller goal and gripper.current_action for panda."""
+    ctrl_calls: list[str] = []
+    ctrl = SimpleNamespace(
+        update=lambda force=False: ctrl_calls.append(f"update:{force}"),
+        reset_goal=lambda: ctrl_calls.append("reset_goal"),
+    )
+    gripper = SimpleNamespace(dof=1, current_action=np.array([0.85, -0.85]))
+    fake_env = SimpleNamespace(
+        set_init_state=lambda st: {"applied_len": len(st)},
+        env=SimpleNamespace(robots=[SimpleNamespace(controller=ctrl, gripper=gripper)]),
+    )
+    obs = apply_libero_init_state(
+        fake_env, np.zeros(10, dtype=np.float64), robot_uid=LIBERO_PANDA_UID
+    )
+    assert obs == {"applied_len": 10}
+    assert ctrl_calls == ["update:True", "reset_goal"]
+    np.testing.assert_allclose(gripper.current_action, np.zeros(1))
+
+
+def test_reset_libero_episode_camera_state_and_zero_settle():
+    """_reset_libero_episode always restores camera observables and supports settle_steps=0."""
+    from evaluations.cross_sim import libero_env
+
+    step_cam_states: list[bool] = []
+    init_cam_states: list[bool] = []
+
+    class _ObsFlag:
+        def __init__(self, enabled: bool) -> None:
+            self._enabled = enabled
+
+    class _FakeRobEnv:
+        def __init__(self) -> None:
+            self._observables = {
+                "agentview_image": _ObsFlag(False),
+                "robot0_eye_in_hand_image": _ObsFlag(False),
+            }
+            self.robots = [
+                SimpleNamespace(
+                    controller=SimpleNamespace(
+                        update=lambda force=False: None, reset_goal=lambda: None
+                    ),
+                    gripper=SimpleNamespace(dof=1, current_action=np.array([1.0])),
+                )
+            ]
+
+    class _FakeLiberoWrapper:
+        def __init__(self) -> None:
+            self.env = _FakeRobEnv()
+
+        def seed(self, _s: int) -> None:
+            pass
+
+        def reset(self) -> None:
+            # Simulate hard_reset=True recreating enabled observables.
+            self.env._observables = {
+                "agentview_image": _ObsFlag(True),
+                "robot0_eye_in_hand_image": _ObsFlag(True),
+            }
+
+        def set_init_state(self, _st: np.ndarray) -> dict[str, bool]:
+            init_cam_states.append(self.env._observables["agentview_image"]._enabled)
+            return {"agentview_image": True}
+
+        def step(self, _act: list[float]):
+            step_cam_states.append(self.env._observables["agentview_image"]._enabled)
+            return {"agentview_image": True}, 0.0, False, {}
+
+    # 1) skip_intermediate_renders=True with settle_steps=3 disables during init & steps 0..1, enables on step 2.
+    env = _FakeLiberoWrapper()
+    obs = libero_env._reset_libero_episode(
+        env,
+        seed=1,
+        init_state=np.zeros(4),
+        robot_uid=LIBERO_PANDA_UID,
+        settle_steps=3,
+        skip_intermediate_renders=True,
+    )
+    assert obs is not None
+    assert init_cam_states == [False]
+    assert step_cam_states == [False, False, True]
+    assert env.env._observables["agentview_image"]._enabled is True
+
+    # 2) settle_steps=0 returns valid obs and re-enables cameras left disabled by a prior run.
+    env.env._observables["agentview_image"]._enabled = False
+    env.env._observables["robot0_eye_in_hand_image"]._enabled = False
+    init_cam_states.clear()
+    step_cam_states.clear()
+    obs0 = libero_env._reset_libero_episode(
+        env,
+        seed=2,
+        init_state=np.zeros(4),
+        robot_uid=LIBERO_PANDA_UID,
+        settle_steps=0,
+        skip_intermediate_renders=True,
+    )
+    assert obs0 == {"agentview_image": True}
+    assert init_cam_states == [True]
+    assert step_cam_states == []
+    assert env.env._observables["agentview_image"]._enabled is True
+    assert env.env._observables["robot0_eye_in_hand_image"]._enabled is True
+
+
+def test_check_libero_gripper_contact_vectorized_prefilter(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_check_libero_gripper_contact pre-filters contacts before calling mj_contactForce."""
+    import mujoco
+
+    from evaluations.cross_sim import libero_env
+
+    force_calls: list[int] = []
+
+    def _fake_contact_force(_m, _d, idx: int, buf: np.ndarray) -> None:
+        force_calls.append(idx)
+        buf[:] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    monkeypatch.setattr(mujoco, "mj_contactForce", _fake_contact_force)
+
+    class _FakeContactList:
+        def __init__(self, pairs: list[tuple[int, int]]) -> None:
+            self.geom1 = np.array([p[0] for p in pairs], dtype=np.int32)
+            self.geom2 = np.array([p[1] for p in pairs], dtype=np.int32)
+            self._items = [
+                SimpleNamespace(frame=np.eye(3, dtype=np.float64).reshape(-1))
+                for _ in pairs
+            ]
+
+        def __getitem__(self, idx: int) -> SimpleNamespace:
+            return self._items[idx]
+
+    def _make_env(pairs: list[tuple[int, int]]):
+        sim = SimpleNamespace(
+            model=SimpleNamespace(_model=None),
+            data=SimpleNamespace(
+                _data=None, ncon=len(pairs), contact=_FakeContactList(pairs)
+            ),
+        )
+        return SimpleNamespace(env=SimpleNamespace(sim=sim))
+
+    # Unilateral contact (only left finger hits target) -> short-circuits with 0 mj_contactForce calls.
+    assert (
+        libero_env._check_libero_gripper_contact(
+            _make_env([(1, 9), (10, 50), (3, 4)]), {10}, {20}, {50}
+        )
+        is False
+    )
+    assert force_calls == []
+
+    # Bilateral contact -> evaluates only the 2 matching contacts out of 4.
+    assert (
+        libero_env._check_libero_gripper_contact(
+            _make_env([(1, 2), (10, 50), (3, 4), (50, 20)]), {10}, {20}, {50}
+        )
+        is True
+    )
+    assert force_calls == [1, 3]

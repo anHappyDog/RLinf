@@ -207,82 +207,98 @@ class RoboLabSession:
         self.prompt: str = self.task_name
         self.max_episode_steps: int = 450
         self._body_idx: dict[str, int] = {}
+        self._cached_intrinsics: dict[str, tuple[float, float, float, float]] = {}
+        self._cached_ext_c2b: np.ndarray | None = None
+
+    def _clear_episode_camera_cache(self) -> None:
+        self._cached_intrinsics.clear()
+        self._cached_ext_c2b = None
 
     def __enter__(self) -> RoboLabSession:
         # OpenCV MUST be imported before Isaac Sim AppLauncher initializes kit/Qt symbols.
         import cv2  # noqa: F401
 
         self._orig_cwd = os.getcwd()
-        os.chdir(self.robolab_root)
-        os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
-        from isaaclab.app import AppLauncher
+        try:
+            os.chdir(self.robolab_root)
+            os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
+            from isaaclab.app import AppLauncher
 
-        kit_args = (
-            f"--/renderer/activeGpu={self.active_gpu} "
-            "--/renderer/multiGpu/enabled=false --/rtx/verifyDriverVersion/enabled=false "
-            "--/ngx/enabled=false --/rtx/post/aa/op=0 --/rtx-transient/dlssg/enabled=false "
-            "--/plugins/carb.tasking.plugin/threadCount=8 "
-            "--/plugins/omni.tbb.globalcontrol/maxThreadCount=8"
-        )
-        self._sim_app = AppLauncher(
-            headless=True, enable_cameras=True, device="cuda:0", kit_args=kit_args
-        ).app
+            kit_args = (
+                f"--/renderer/activeGpu={self.active_gpu} "
+                "--/renderer/multiGpu/enabled=false --/rtx/verifyDriverVersion/enabled=false "
+                "--/ngx/enabled=false --/rtx/post/aa/op=0 --/rtx-transient/dlssg/enabled=false "
+                "--/plugins/carb.tasking.plugin/threadCount=8 "
+                "--/plugins/omni.tbb.globalcontrol/maxThreadCount=8"
+            )
+            self._sim_app = AppLauncher(
+                headless=True, enable_cameras=True, device="cuda:0", kit_args=kit_args
+            ).app
 
-        import robolab.constants
-        from robolab.core.environments.config import parse_env_cfg
-        from robolab.core.environments.runtime import create_env
-        from robolab.core.task.instruction import primary_instruction
-        from robolab.registrations.droid.auto_env_registrations_abs_ik import (
-            auto_register_droid_abs_ik_envs,
-        )
+            import robolab.constants
+            from robolab.core.environments.config import parse_env_cfg
+            from robolab.core.environments.runtime import create_env
+            from robolab.core.task.instruction import primary_instruction
+            from robolab.registrations.droid.auto_env_registrations_abs_ik import (
+                auto_register_droid_abs_ik_envs,
+            )
 
-        robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = True
-        robolab.constants.set_output_dir(str(self.output_dir))
-        auto_register_droid_abs_ik_envs(task=self.task_name)
-        env_cfg = parse_env_cfg(
-            self.task_name,
-            device="cuda:0",
-            seed=self.seed,
-            num_envs=1,
-            use_fabric=True,
-        )
-        # Render directly at target_hw (4x fewer pixels than 1280x720) with identical 16:9 FOV.
-        th, tw = self.target_hw
-        for cam_attr in (ROBOLAB_EXT_CAM_NAME, ROBOLAB_WRIST_CAM_NAME):
-            cam_cfg = getattr(env_cfg.scene, cam_attr, None)
-            if cam_cfg is not None:
-                cam_cfg.height = th
-                cam_cfg.width = tw
-                if self.enable_depth:
-                    cam_cfg.data_types = ["rgb", "distance_to_image_plane"]
-        # Keep lazy_sensor_update=True even with depth enabled: TiledCamera._update_buffers_impl()
-        # refreshes both rgba and distance_to_image_plane on render, avoiding 7 wasted pre-render
-        # sensor updates per decimation=8 policy step.
-        env_cfg.scene.lazy_sensor_update = True
-        if self.disable_viewport_cam:
-            if hasattr(env_cfg.scene, "egocentric_mirrored_camera"):
-                env_cfg.scene.egocentric_mirrored_camera = None
-            if hasattr(env_cfg.observations, "viewport_cam"):
-                env_cfg.observations.viewport_cam = None
-        self.env, self.env_cfg = create_env(
-            env_cfg,
-            device="cuda:0",
-            seed=self.seed,
-            num_envs=1,
-            policy="rlinf",
-            renderer="realtime",
-            rendering_mode=self.rendering_mode,
-        )
-        _, self.prompt = primary_instruction(self.env_cfg.instruction)
-        self.max_episode_steps = int(getattr(self.env, "max_episode_length", 450))
-        names = list(self.env.scene["robot"].data.body_names)
-        self._body_idx = {
-            k: names.index(k)
-            for k in ("base_link", "left_inner_finger", "right_inner_finger")
-        }
-        return self
+            robolab.constants.ENABLE_SUBTASK_PROGRESS_CHECKING = True
+            robolab.constants.set_output_dir(str(self.output_dir))
+            auto_register_droid_abs_ik_envs(task=self.task_name)
+            env_cfg = parse_env_cfg(
+                self.task_name,
+                device="cuda:0",
+                seed=self.seed,
+                num_envs=1,
+                use_fabric=True,
+            )
+            # Render directly at target_hw (4x fewer pixels than 1280x720) with identical 16:9 FOV.
+            th, tw = self.target_hw
+            for cam_attr in (ROBOLAB_EXT_CAM_NAME, ROBOLAB_WRIST_CAM_NAME):
+                cam_cfg = getattr(env_cfg.scene, cam_attr, None)
+                if cam_cfg is not None:
+                    cam_cfg.height = th
+                    cam_cfg.width = tw
+                    if self.enable_depth:
+                        cam_cfg.data_types = ["rgb", "distance_to_image_plane"]
+            # Keep lazy_sensor_update=True even with depth enabled: TiledCamera._update_buffers_impl()
+            # refreshes both rgba and distance_to_image_plane on render, avoiding 7 wasted pre-render
+            # sensor updates per decimation=8 policy step.
+            env_cfg.scene.lazy_sensor_update = True
+            if self.disable_viewport_cam:
+                if hasattr(env_cfg.scene, "egocentric_mirrored_camera"):
+                    env_cfg.scene.egocentric_mirrored_camera = None
+                if hasattr(env_cfg.observations, "viewport_cam"):
+                    env_cfg.observations.viewport_cam = None
+            self.env, self.env_cfg = create_env(
+                env_cfg,
+                device="cuda:0",
+                seed=self.seed,
+                num_envs=1,
+                policy="rlinf",
+                renderer="realtime",
+                rendering_mode=self.rendering_mode,
+            )
+            _, self.prompt = primary_instruction(self.env_cfg.instruction)
+            self.max_episode_steps = int(getattr(self.env, "max_episode_length", 450))
+            names = list(self.env.scene["robot"].data.body_names)
+            self._body_idx = {
+                k: names.index(k)
+                for k in ("base_link", "left_inner_finger", "right_inner_finger")
+            }
+            # One-time Replicator annotator warmup so reset_episode(seed) only calls reset once.
+            if callable(getattr(self.env, "reset", None)):
+                self.env.reset()
+                if callable(getattr(self.env, "reset_eval_state", None)):
+                    self.env.reset_eval_state()
+            return self
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._clear_episode_camera_cache()
         try:
             if self.env is not None:
                 self.env.close()
@@ -298,14 +314,114 @@ class RoboLabSession:
                     self._orig_cwd = None
 
     def reset_episode(self, seed: int) -> dict[str, Any]:
-        """Reset frozen eval state and run RoboLab's required double reset."""
+        """Reset frozen eval state and reset once with ``seed`` (preserving seeded layout)."""
+        self._clear_episode_camera_cache()
         self.env.reset_eval_state()
-        self.env.reset(seed=int(seed))
-        obs, _ = self.env.reset()
+        obs, _ = self.env.reset(seed=int(seed))
+        sim = getattr(self.env, "sim", None)
+        if sim is not None and callable(getattr(sim, "render", None)):
+            sim.render()
+            scene = getattr(self.env, "scene", None)
+            if scene is not None and callable(getattr(scene, "update", None)):
+                scene.update(dt=0.0)
+            obs_mgr = getattr(self.env, "observation_manager", None)
+            if obs_mgr is not None and callable(getattr(obs_mgr, "compute", None)):
+                try:
+                    obs = obs_mgr.compute(update_history=False)
+                except TypeError:
+                    obs = obs_mgr.compute()
         return obs
 
-    def step_action(self, action_8d: np.ndarray) -> tuple[dict[str, Any], bool]:
-        """Step ``DroidIKActionCfg`` with a float32 ``[8]`` action; return ``(obs, done)``."""
+    @staticmethod
+    def _supports_no_render_step(env: Any) -> bool:
+        return (
+            hasattr(env, "sim")
+            and callable(getattr(env.sim, "step", None))
+            and hasattr(env, "scene")
+            and callable(getattr(env.scene, "write_data_to_sim", None))
+            and callable(getattr(env.scene, "update", None))
+            and hasattr(env, "action_manager")
+            and callable(getattr(env.action_manager, "process_action", None))
+            and callable(getattr(env.action_manager, "apply_action", None))
+            and hasattr(env, "termination_manager")
+            and callable(getattr(env.termination_manager, "compute", None))
+            and hasattr(env, "cfg")
+            and hasattr(env.cfg, "decimation")
+            and hasattr(env, "episode_length_buf")
+            and hasattr(env, "physics_dt")
+            and hasattr(env, "step_dt")
+            and callable(getattr(env, "_reset_idx", None))
+        )
+
+    def _step_no_render(self, act_t: Any) -> tuple[dict[str, Any], bool]:
+        """Advance physics, action, termination, and subtask recorder without RTX rendering."""
+        env = self.env
+        if hasattr(env, "_has_stepped"):
+            env._has_stepped = True
+        frozen = getattr(env, "_frozen_envs", None)
+        if frozen is not None:
+            env._pre_step_frozen = frozen.clone()
+            if frozen.any():
+                act_t = act_t.clone()
+                act_t[frozen] = 0.0
+        env.action_manager.process_action(act_t)
+        rec_mgr = getattr(env, "recorder_manager", None)
+        if rec_mgr is not None:
+            rec_mgr.record_pre_step()
+        decimation = int(env.cfg.decimation)
+        for _ in range(decimation):
+            if hasattr(env, "_sim_step_counter"):
+                env._sim_step_counter += 1
+            env.action_manager.apply_action()
+            env.scene.write_data_to_sim()
+            env.sim.step(render=False)
+            env.scene.update(dt=env.physics_dt)
+        env.episode_length_buf += 1
+        if hasattr(env, "common_step_counter"):
+            env.common_step_counter += 1
+        env.reset_buf = env.termination_manager.compute()
+        env.reset_terminated = env.termination_manager.terminated
+        env.reset_time_outs = env.termination_manager.time_outs
+        rew_mgr = getattr(env, "reward_manager", None)
+        if rew_mgr is not None:
+            env.reward_buf = rew_mgr.compute(dt=env.step_dt)
+        reset_env_ids = env.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+        if len(reset_env_ids) > 0:
+            if rec_mgr is not None and callable(
+                getattr(rec_mgr, "record_pre_reset", None)
+            ):
+                rec_mgr.record_pre_reset(reset_env_ids)
+            env._reset_idx(reset_env_ids)
+            if rec_mgr is not None and callable(
+                getattr(rec_mgr, "record_post_reset", None)
+            ):
+                rec_mgr.record_post_reset(reset_env_ids)
+        if rec_mgr is not None:
+            rec_mgr.record_post_step()
+        cmd_mgr = getattr(env, "command_manager", None)
+        if cmd_mgr is not None:
+            cmd_mgr.compute(dt=env.step_dt)
+        evt_mgr = getattr(env, "event_manager", None)
+        if evt_mgr is not None and "interval" in getattr(
+            evt_mgr, "available_modes", ()
+        ):
+            evt_mgr.apply(mode="interval", dt=env.step_dt)
+        done = bool(
+            getattr(env, "all_terminated", False)
+            or bool(env.reset_terminated[0].item())
+            or bool(env.reset_time_outs[0].item())
+        )
+        return {}, done
+
+    def step_action(
+        self, action_8d: np.ndarray, *, render: bool = True
+    ) -> tuple[dict[str, Any], bool]:
+        """Step ``DroidIKActionCfg`` with a float32 ``[8]`` action; return ``(obs, done)``.
+
+        When ``render=False`` and the underlying env supports ``sim.step(render=False)``,
+        advances physics, termination, and subtask recorders without triggering RTX
+        raytracing or camera observation reads.
+        """
         import torch
 
         act_t = torch.as_tensor(
@@ -313,6 +429,8 @@ class RoboLabSession:
             dtype=torch.float32,
             device=self.env.device,
         )
+        if not render and self._supports_no_render_step(self.env):
+            return self._step_no_render(act_t)
         obs, _, terminated, truncated, _ = self.env.step(act_t)
         done = bool(
             getattr(self.env, "all_terminated", False)
@@ -320,6 +438,22 @@ class RoboLabSession:
             or bool(truncated[0].item())
         )
         return obs, done
+
+    def step_chunk(self, actions_hd: np.ndarray) -> tuple[dict[str, Any], bool, int]:
+        """Execute an ``(H, 8)`` chunk, rendering only on the final step."""
+        acts = np.asarray(actions_hd, dtype=np.float32)
+        if acts.ndim != 2 or acts.shape[1] != 8:
+            raise ValueError(f"Expected actions_hd of shape (H, 8), got {acts.shape}")
+        n = int(acts.shape[0])
+        obs: dict[str, Any] = {}
+        done = False
+        executed = 0
+        for k in range(n):
+            obs, done = self.step_action(acts[k], render=(k == n - 1))
+            executed += 1
+            if done:
+                break
+        return obs, done, executed
 
     def get_base_link_pose_base(self) -> tuple[np.ndarray, np.ndarray]:
         """Return live Robotiq ``base_link`` ``(pos, rot)`` in robot-base frame."""
@@ -354,35 +488,38 @@ class RoboLabSession:
     ]:
         """Extract calibrated ``(ext, wrist)`` tuples of ``(rgb, intrinsics, cam2base_cv)``."""
         img_obs, sensors = obs["image_obs"], self.env.scene.sensors
-        robot = self.env.scene["robot"]
-        rp_w, rq_w = (
-            _to_np64(robot.data.root_pos_w[0]),
-            _to_np64(robot.data.root_quat_w[0]),
-        )
         p_bl, r_bl = self.get_base_link_pose_base()
 
         def _cam_rgb_intr(
             name: str,
         ) -> tuple[np.ndarray, tuple[float, float, float, float]]:
-            k_m = sensors[name].data.intrinsic_matrices[0].detach().cpu().numpy()
-            intr = (
-                float(k_m[0, 0]),
-                float(k_m[1, 1]),
-                float(k_m[0, 2]),
-                float(k_m[1, 2]),
-            )
+            intr = self._cached_intrinsics.get(name)
+            if intr is None:
+                k_m = sensors[name].data.intrinsic_matrices[0].detach().cpu().numpy()
+                intr = (
+                    float(k_m[0, 0]),
+                    float(k_m[1, 1]),
+                    float(k_m[0, 2]),
+                    float(k_m[1, 2]),
+                )
+                self._cached_intrinsics[name] = intr
             return resize_rgb_and_intrinsics(
                 img_obs[name][0].detach().cpu().numpy(), intr, target_hw=self.target_hw
             )
 
         ext_rgb, ext_intr = _cam_rgb_intr(ROBOLAB_EXT_CAM_NAME)
-        ext_cam = sensors[ROBOLAB_EXT_CAM_NAME]
-        ext_c2b = compute_robolab_ext_cam2base_cv(
-            _to_np64(ext_cam.data.pos_w[0]),
-            _to_np64(ext_cam.data.quat_w_ros[0]),
-            rp_w,
-            rq_w,
-        )
+        if self._cached_ext_c2b is None:
+            robot = self.env.scene["robot"]
+            rp_w = _to_np64(robot.data.root_pos_w[0])
+            rq_w = _to_np64(robot.data.root_quat_w[0])
+            ext_cam = sensors[ROBOLAB_EXT_CAM_NAME]
+            self._cached_ext_c2b = compute_robolab_ext_cam2base_cv(
+                _to_np64(ext_cam.data.pos_w[0]),
+                _to_np64(ext_cam.data.quat_w_ros[0]),
+                rp_w,
+                rq_w,
+            )
+        ext_c2b = self._cached_ext_c2b.copy()
         wri_rgb, wri_intr = _cam_rgb_intr(ROBOLAB_WRIST_CAM_NAME)
         wri_c2b = compute_robolab_wrist_cam2base_cv(p_bl, r_bl)
         return (ext_rgb, ext_intr, ext_c2b), (wri_rgb, wri_intr, wri_c2b)

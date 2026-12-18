@@ -4308,18 +4308,19 @@ def run_robolab_episode(
                     decoded.target_positions is not None
                     and decoded.target_rotations is not None
                 )
-                h_eff = max(1, min(int(exec_h), int(raw_chunk.shape[0])))
+                rem = max_steps - step
+                if rem <= 0:
+                    return 0, True
+                h_eff = max(1, min(int(exec_h), int(raw_chunk.shape[0]), rem))
                 ran = 0
                 for k in range(h_eff):
-                    if step >= max_steps:
-                        return ran, True
                     g_cmd_k = float(decoded.gripper_closedness[k])
                     act = robolab_env.d18_tcp_to_robolab_abs_ik_action(
                         decoded.target_positions[k],
                         decoded.target_rotations[k],
                         g_cmd_k,
                     )
-                    obs, done = session.step_action(act)
+                    obs, done = session.step_action(act, render=(k == h_eff - 1))
                     step += 1
                     ran += 1
                     if k < h_eff - 1:
@@ -4544,7 +4545,7 @@ def run_robodojo_episode(
                 step_obs_buffer=step_obs_buf,
             )
         )
-        _, verdict = session.check_success()
+        _, verdict = session.check_success(final=True)
     except Exception as exc:  # noqa: BLE001
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
 

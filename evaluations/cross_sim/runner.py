@@ -438,6 +438,50 @@ def _assert_policy_contract(policy: Any) -> None:
         )
 
 
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write strict JSON via temporary file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _build_run_tag(
+    *,
+    label: str,
+    env_name: Literal["maniskill3", "libero"],
+    robot_uid: RobotUid | LiberoRobotUid,
+    camera_view: CameraView,
+    state_mode: StateMode,
+    eval_seed: int = 0,
+    limit: int | None = None,
+    t0_point_dot_source: str = "none",
+    counterfactual_swap: bool = False,
+) -> str:
+    """Build collision-free output tag encoding non-default robot, cue, seed, and slice limit."""
+    default_uid = DEFAULT_ROBOT_UID if env_name == "maniskill3" else LIBERO_PANDA_UID
+    robot_suffix = f"_{robot_uid}" if robot_uid != default_uid else ""
+    dot_suffix = (
+        f"_dot_{t0_point_dot_source}" + ("_cfswap" if counterfactual_swap else "")
+        if t0_point_dot_source != "none"
+        else ""
+    )
+    seed_suffix = f"_seed{int(eval_seed)}" if int(eval_seed) != 0 else ""
+    limit_suffix = f"_n{int(limit)}" if limit is not None else ""
+    return (
+        f"{label}_{env_name}{robot_suffix}_{camera_view}_{state_mode}"
+        f"{dot_suffix}{seed_suffix}{limit_suffix}"
+    )
+
+
+def _resolve_pipeline_waves(pipeline_waves: int | None, num_envs: int) -> int:
+    """Default to 2-wave pipelining when ``num_envs >= 2`` unless explicitly overridden."""
+    if pipeline_waves is not None:
+        return int(pipeline_waves)
+    return 2 if int(num_envs) >= 2 else 1
+
+
 def _save_video(frames: list[np.ndarray], out_path: Path, fps: float) -> None:
     if not frames:
         return
@@ -834,9 +878,7 @@ def run_preflight(
         "ms_oracle_records": ms_oracle_recs,
         "lib_oracle_records": lib_oracle_recs,
     }
-    (out_dir / "PREFLIGHT_REPORT.json").write_text(
-        json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    _atomic_write_json(out_dir / "PREFLIGHT_REPORT.json", report)
     return report
 
 
@@ -855,7 +897,7 @@ def run_eval(
     eval_seed: int = 0,
     max_videos: int = 10,
     num_envs: int | None = None,
-    pipeline_waves: int = 1,
+    pipeline_waves: int | None = None,
     limit: int | None = None,
     t0_point_dot_source: T0PointDotSource = "none",
     vlm_url: str | None = None,
@@ -881,6 +923,7 @@ def run_eval(
     )
     if eff_num_envs <= 0:
         raise ValueError(f"Expected positive --num-envs, got {eff_num_envs}")
+    eff_pipeline_waves = _resolve_pipeline_waves(pipeline_waves, eff_num_envs)
 
     t0 = time.monotonic()
     policy = load_vla_sim_policy(
@@ -914,14 +957,17 @@ def run_eval(
         )
         policy = dot_wrapper
     eff_cam = camera_view
-    default_uid = DEFAULT_ROBOT_UID if env_name == "maniskill3" else LIBERO_PANDA_UID
-    robot_suffix = f"_{eff_robot_uid}" if eff_robot_uid != default_uid else ""
-    dot_suffix = (
-        f"_dot_{t0_point_dot_source}" + ("_cfswap" if counterfactual_swap else "")
-        if t0_point_dot_source != "none"
-        else ""
+    run_tag = _build_run_tag(
+        label=label,
+        env_name=env_name,
+        robot_uid=eff_robot_uid,
+        camera_view=eff_cam,
+        state_mode=state_mode,
+        eval_seed=eval_seed,
+        limit=limit,
+        t0_point_dot_source=t0_point_dot_source,
+        counterfactual_swap=counterfactual_swap,
     )
-    run_tag = f"{label}_{env_name}{robot_suffix}_{eff_cam}_{state_mode}{dot_suffix}"
     vid_dir = out_dir / "videos" / run_tag
     vid_fps = 7.5 if env_name == "maniskill3" else 10.0
     vid_ok = 0
@@ -1000,9 +1046,11 @@ def run_eval(
             robot_uid=eff_robot_uid,
             eval_seed=eval_seed,
             num_envs=eff_num_envs,
-            pipeline_waves=pipeline_waves,
+            pipeline_waves=eff_pipeline_waves,
             max_videos=max_videos,
             on_case_done=_on_case_done,
+            video_out_dir=vid_dir,
+            video_fps=vid_fps,
         )
 
     if dot_wrapper is not None:
@@ -1013,33 +1061,28 @@ def run_eval(
 
     summary = _summarize_results(records)
     out_json = out_dir / f"{run_tag}.json"
-    out_json.write_text(
-        json.dumps(
-            {
-                "env": env_name,
-                "label": label,
-                "model_path": str(model_path),
-                "policy_metadata": policy.metadata,
-                "ref_assets": str(ref_assets) if ref_assets is not None else None,
-                "panel_path": str(panel_path),
-                "panel_sha256": panel_sha,
-                "state_mode": state_mode,
-                "camera_view": eff_cam,
-                "robot_uid": eff_robot_uid,
-                "eval_seed": eval_seed,
-                "t0_point_dot_source": t0_point_dot_source,
-                "vlm_url": vlm_url,
-                "vlm_model": vlm_model if t0_point_dot_source == "vllm_point" else None,
-                "counterfactual_swap": counterfactual_swap,
-                "elapsed_s": round(time.monotonic() - t0, 2),
-                "summary": summary,
-                "cases": records,
-            },
-            indent=2,
-            allow_nan=False,
-        )
-        + "\n",
-        encoding="utf-8",
+    _atomic_write_json(
+        out_json,
+        {
+            "env": env_name,
+            "label": label,
+            "model_path": str(model_path),
+            "policy_metadata": policy.metadata,
+            "ref_assets": str(ref_assets) if ref_assets is not None else None,
+            "panel_path": str(panel_path),
+            "panel_sha256": panel_sha,
+            "state_mode": state_mode,
+            "camera_view": eff_cam,
+            "robot_uid": eff_robot_uid,
+            "eval_seed": eval_seed,
+            "t0_point_dot_source": t0_point_dot_source,
+            "vlm_url": vlm_url,
+            "vlm_model": vlm_model if t0_point_dot_source == "vllm_point" else None,
+            "counterfactual_swap": counterfactual_swap,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "summary": summary,
+            "cases": records,
+        },
     )
     print(
         f"[{env_name}:{label}] DONE -> {out_json} | overall={summary['overall']}",
@@ -1118,7 +1161,7 @@ def main() -> int:
     p_ev.add_argument("--eval-seed", type=int, default=0)
     p_ev.add_argument("--max-videos", type=int, default=10)
     p_ev.add_argument("--num-envs", type=int, default=None)
-    p_ev.add_argument("--pipeline-waves", type=int, default=1)
+    p_ev.add_argument("--pipeline-waves", type=int, default=None)
     p_ev.add_argument("--limit", type=int, default=None)
     p_ev.add_argument(
         "--t0-point-dot-source",

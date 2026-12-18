@@ -45,7 +45,24 @@ LIBERO_REPO_ROOT = Path("/opt/envs/LIBERO")
 OSC_POS_MAX = 0.05
 OSC_ROT_MAX = 0.50
 CONTACT_FORCE_THRESHOLD_N = 0.05
+LIBERO_CAMERA_OBS_NAMES: tuple[str, ...] = (
+    "agentview_image",
+    "robot0_eye_in_hand_image",
+)
 LiberoCameraView = Literal["native", "d18_aligned"]
+
+
+def _set_camera_rendering(env: Any, enabled: bool) -> None:
+    """Enable or disable LIBERO camera observables without resetting the env."""
+    rob = getattr(env, "env", env)
+    while hasattr(rob, "env"):
+        rob = rob.env
+    observables = getattr(rob, "_observables", None)
+    if observables is None:
+        return
+    for name in LIBERO_CAMERA_OBS_NAMES:
+        if name in observables:
+            observables[name]._enabled = enabled
 
 
 def _wrist_rotate_180_for_libero(camera_view: LiberoCameraView) -> bool:
@@ -71,6 +88,7 @@ def _make_libero_env(
     robot_uid: LiberoRobotUid = LIBERO_PANDA_UID,
     camera_heights: int = 360,
     camera_widths: int = 640,
+    hard_reset: bool = True,
 ) -> Any:
     """Construct an ``OffScreenRenderEnv`` for ``robot_uid`` and verify its OSC contract."""
     if robot_uid not in LIBERO_SUPPORTED_ROBOT_UIDS:
@@ -91,6 +109,7 @@ def _make_libero_env(
         gripper_types=gripper_type,
         camera_heights=camera_heights,
         camera_widths=camera_widths,
+        hard_reset=hard_reset,
     )
     try:
         _assert_libero_runtime_contract(env)
@@ -113,26 +132,27 @@ def _reset_libero_episode(
     """Seed, reset, align cameras (if requested), apply init state, and settle."""
     if camera_view not in ("native", "d18_aligned"):
         raise ValueError(f"Unsupported LIBERO camera_view: {camera_view!r}")
-    set_render = None
-    if skip_intermediate_renders:
-        from rlinf.envs.sim.libero.venv import _set_camera_rendering
+    n_settle = max(0, int(settle_steps))
+    skip_during_reset = bool(skip_intermediate_renders and n_settle > 0)
+    try:
+        _set_camera_rendering(env, not skip_during_reset)
+        env.seed(int(seed))
+        env.reset()
+        # Re-apply after hard_reset=True (which recreates _observables) and ensure
+        # cameras are enabled whenever a prior episode exited with them disabled.
+        _set_camera_rendering(env, not skip_during_reset)
+        if camera_view == "d18_aligned":
+            apply_d18_aligned_cameras(env)
+        obs = apply_libero_init_state(env, init_state, robot_uid=robot_uid)
 
-        set_render = _set_camera_rendering
-        set_render(env, False)
-
-    env.seed(int(seed))
-    env.reset()
-    if camera_view == "d18_aligned":
-        apply_d18_aligned_cameras(env)
-    apply_libero_init_state(env, init_state, robot_uid=robot_uid)
-
-    obs = None
-    for s_i in range(settle_steps):
-        if set_render is not None:
-            set_render(env, s_i == settle_steps - 1)
-        obs, _, _, _ = env.step([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])
-    assert obs is not None
-    return obs
+        for s_i in range(n_settle):
+            if skip_during_reset and s_i == n_settle - 1:
+                _set_camera_rendering(env, True)
+            obs, _, _, _ = env.step([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])
+        assert obs is not None
+        return obs
+    finally:
+        _set_camera_rendering(env, True)
 
 
 def _ensure_libero_importable() -> None:
@@ -161,7 +181,7 @@ def build_libero_panel(
     """Build deterministic frozen 100-episode LIBERO Pick-up panel JSON."""
     _ensure_libero_importable()
     from libero.libero import benchmark, get_libero_path
-    from libero.libero.envs import OffScreenRenderEnv
+    from libero.libero.envs.env_wrapper import ControlEnv
 
     cases: list[dict[str, Any]] = []
     for suite_name in suites:
@@ -170,8 +190,11 @@ def build_libero_panel(
             task = b.get_task(task_id)
             bddl_rel = os.path.join(task.problem_folder, task.bddl_file)
             bddl_abs = os.path.join(get_libero_path("bddl_files"), bddl_rel)
-            env = OffScreenRenderEnv(
-                bddl_file_name=bddl_abs, camera_heights=128, camera_widths=128
+            env = ControlEnv(
+                bddl_file_name=bddl_abs,
+                use_camera_obs=False,
+                has_renderer=False,
+                has_offscreen_renderer=False,
             )
             try:
                 goal_state = env.env.parsed_problem.get("goal_state", [])
@@ -387,31 +410,41 @@ def _check_libero_gripper_contact(
     import mujoco
 
     sim = env.env.sim
+    ncon = int(sim.data.ncon)
+    if ncon <= 0 or not left_geom_ids or not right_geom_ids or not target_geom_ids:
+        return False
+
+    contact = sim.data.contact
+    g1 = np.asarray(contact.geom1[:ncon], dtype=np.int64)
+    g2 = np.asarray(contact.geom2[:ncon], dtype=np.int64)
+    t_arr = np.fromiter(target_geom_ids, dtype=np.int64, count=len(target_geom_ids))
+    l_arr = np.fromiter(left_geom_ids, dtype=np.int64, count=len(left_geom_ids))
+    r_arr = np.fromiter(right_geom_ids, dtype=np.int64, count=len(right_geom_ids))
+
+    g1_t = np.isin(g1, t_arr)
+    g2_t = np.isin(g2, t_arr)
+    hit_l = (np.isin(g1, l_arr) & g2_t) | (np.isin(g2, l_arr) & g1_t)
+    hit_r = (np.isin(g1, r_arr) & g2_t) | (np.isin(g2, r_arr) & g1_t)
+    if not (bool(hit_l.any()) and bool(hit_r.any())):
+        return False
+
     m_raw = sim.model._model
     d_raw = sim.data._data
     f_buf = np.zeros(6, dtype=np.float64)
     l_vec = np.zeros(3, dtype=np.float64)
     r_vec = np.zeros(3, dtype=np.float64)
-    for i in range(sim.data.ncon):
-        con = sim.data.contact[i]
-        g1 = int(con.geom1)
-        g2 = int(con.geom2)
-        hit_l = (g1 in left_geom_ids and g2 in target_geom_ids) or (
-            g2 in left_geom_ids and g1 in target_geom_ids
-        )
-        hit_r = (g1 in right_geom_ids and g2 in target_geom_ids) or (
-            g2 in right_geom_ids and g1 in target_geom_ids
-        )
-        if not (hit_l or hit_r):
-            continue
+    for idx in np.flatnonzero(hit_l | hit_r):
+        i = int(idx)
+        con = contact[i]
         mujoco.mj_contactForce(m_raw, d_raw, i, f_buf)
         rot_c2w = np.asarray(con.frame, dtype=np.float64).reshape(3, 3).T
         f_world = rot_c2w @ f_buf[:3]
-        if hit_l:
-            sign = 1.0 if g1 in left_geom_ids else -1.0
+        g1_i = int(g1[i])
+        if hit_l[i]:
+            sign = 1.0 if g1_i in left_geom_ids else -1.0
             l_vec += sign * f_world
-        if hit_r:
-            sign = 1.0 if g1 in right_geom_ids else -1.0
+        if hit_r[i]:
+            sign = 1.0 if g1_i in right_geom_ids else -1.0
             r_vec += sign * f_world
     return (float(np.linalg.norm(l_vec)) > CONTACT_FORCE_THRESHOLD_N) and (
         float(np.linalg.norm(r_vec)) > CONTACT_FORCE_THRESHOLD_N
@@ -705,6 +738,7 @@ def run_libero_episode(
     max_steps: int = 400,
     eval_seed: int = 0,
     capture_frames: bool = False,
+    skip_intermediate_renders: bool = True,
 ) -> tuple[EpisodeMetrics, dict[str, Any], list[np.ndarray]]:
     """Run one frozen LIBERO Pick-up episode (20 s @ 20 Hz = 400 steps)."""
     _ensure_libero_importable()
@@ -733,6 +767,7 @@ def run_libero_episode(
             robot_uid=robot_uid,
             camera_view=camera_view,
             settle_steps=10,
+            skip_intermediate_renders=skip_intermediate_renders,
         )
         pad_gids = resolve_libero_pad_geom_ids(env)
 
@@ -836,9 +871,13 @@ def run_libero_episode(
                 decoded.gripper_closedness,
                 n_out=10,
             )
-            for k in range(10):
-                if step >= max_steps:
-                    break
+            rem_steps = min(10, max_steps - step)
+            for k in range(rem_steps):
+                if skip_intermediate_renders:
+                    need_render = (k == rem_steps - 1) or (
+                        capture_frames and ((step + 1) % 2 == 0)
+                    )
+                    _set_camera_rendering(env, need_render)
                 cur_p = obs["robot0_eef_pos"].astype(np.float64)
                 cur_r = Rotation.from_quat(obs["robot0_eef_quat"]).as_matrix()
                 act = _osc_pose_feedback_action(
@@ -880,6 +919,7 @@ def run_libero_episode(
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
     finally:
         if env is not None:
+            _set_camera_rendering(env, True)
             env.close()
 
     if tracker is None:

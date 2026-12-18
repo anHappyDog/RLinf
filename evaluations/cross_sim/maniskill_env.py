@@ -354,23 +354,25 @@ def _make_single_episode_env(
                                 part.material.roughness = 0.75
 
             self.obj_actors = []
+            self._obj_initial_poses = []
             for idx, spec in enumerate(case["objects"]):
                 q = Rotation.from_euler("z", float(spec["yaw"])).as_quat()  # xyzw
                 q_wxyz = [q[3], q[0], q[1], q[2]]
                 if spec["kind"] == "cube":
+                    init_pose = sapien.Pose(
+                        p=[
+                            spec["xy"][0],
+                            spec["xy"][1],
+                            float(spec["half_size"]) + 0.002,
+                        ],
+                        q=q_wxyz,
+                    )
                     actor = actors.build_cube(
                         self.scene,
                         half_size=float(spec["half_size"]),
                         color=spec["rgba"],
                         name=f"obj_{idx}",
-                        initial_pose=sapien.Pose(
-                            p=[
-                                spec["xy"][0],
-                                spec["xy"][1],
-                                float(spec["half_size"]) + 0.002,
-                            ],
-                            q=q_wxyz,
-                        ),
+                        initial_pose=init_pose,
                     )
                 else:
                     builder = self.scene.create_actor_builder()
@@ -380,12 +382,14 @@ def _make_single_episode_env(
                     )
                     builder.add_visual_from_file(spec["visual_path"], scale=sc)
                     z0 = max(0.015, float(spec["half_height"]) + 0.005)
-                    builder.initial_pose = sapien.Pose(
+                    init_pose = sapien.Pose(
                         p=[spec["xy"][0], spec["xy"][1], z0],
                         q=q_wxyz,
                     )
+                    builder.initial_pose = init_pose
                     actor = builder.build(name=f"obj_{idx}")
                 self.obj_actors.append(actor)
+                self._obj_initial_poses.append(init_pose)
 
         def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
             self.table_scene.initialize(env_idx)
@@ -395,6 +399,11 @@ def _make_single_episode_env(
                 _reset_qpos_for_robot(robot_uid), device=self.device
             ).unsqueeze(0)
             self.agent.reset(q)
+            zero_vel = torch.zeros(3, dtype=torch.float32, device=self.device)
+            for actor, init_pose in zip(self.obj_actors, self._obj_initial_poses):
+                actor.set_pose(init_pose)
+                actor.set_linear_velocity(zero_vel)
+                actor.set_angular_velocity(zero_vel)
 
         def evaluate(self):
             return {
@@ -420,6 +429,11 @@ def _make_single_episode_env(
         env.close()
         raise
     return env
+
+
+def _get_ms_tcp_pos(env) -> np.ndarray:
+    """Return world-frame TCP position ``[3]`` without rotation or joint readbacks."""
+    return env.unwrapped.agent.tcp.pose.p[0].detach().cpu().numpy().astype(np.float64)
 
 
 def _get_ms_state(
@@ -547,13 +561,30 @@ def _world_pose_to_ms_action(
     return np.concatenate([p_base, euler_xyz, [grip_cmd]]).astype(np.float32)
 
 
-def settle_maniskill_env(env, *, settle_steps: int = 10) -> dict[str, Any]:
+def settle_maniskill_env(
+    env,
+    *,
+    settle_steps: int = 10,
+    skip_intermediate_renders: bool = True,
+) -> dict[str, Any]:
     """Run standardized reset settling while holding initial Panda TCP open."""
     p0, r0, _, _, rp_w, rr_w = _get_ms_state(env)
     hold_act = _world_pose_to_ms_action(p0, r0, 0.0, rp_w, rr_w)
+    n_settle = max(0, int(settle_steps))
+    orig_obs_mode = getattr(env.unwrapped, "_obs_mode", None)
+    if n_settle == 0:
+        return env.unwrapped.get_obs()
     obs = None
-    for _ in range(settle_steps):
-        obs, _, _, _, _ = env.step(hold_act)
+    try:
+        for s_i in range(n_settle):
+            if skip_intermediate_renders and orig_obs_mode is not None:
+                env.unwrapped._obs_mode = (
+                    orig_obs_mode if s_i == n_settle - 1 else "none"
+                )
+            obs, _, _, _, _ = env.step(hold_act)
+    finally:
+        if orig_obs_mode is not None:
+            env.unwrapped._obs_mode = orig_obs_mode
     return obs
 
 
@@ -767,6 +798,7 @@ def run_maniskill_episode(
         gen_idx = 0
         last_contact = False
 
+        orig_obs_mode = getattr(env.unwrapped, "_obs_mode", None)
         while step < max_steps:
             p_cur, r_cur, q_cur, gw_cur, rp_w, rr_w = _get_ms_state(env)
             t_pose = target_actor.pose
@@ -821,9 +853,13 @@ def run_maniskill_episode(
                 decoded.target_positions is not None
                 and decoded.target_rotations is not None
             )
-            for k in range(8):
-                if step >= max_steps:
-                    break
+            rem_steps = min(8, max_steps - step)
+            for k in range(rem_steps):
+                need_render = (k == rem_steps - 1) or (
+                    capture_frames and ((step + 1) % 2 == 0)
+                )
+                if orig_obs_mode is not None:
+                    env.unwrapped._obs_mode = orig_obs_mode if need_render else "none"
                 act = _world_pose_to_ms_action(
                     decoded.target_positions[k],
                     decoded.target_rotations[k],
@@ -834,7 +870,7 @@ def run_maniskill_episode(
                 obs, _, _, _, _ = env.step(act)
                 step += 1
 
-                p_now, _, _, _, _, _ = _get_ms_state(env)
+                p_now = _get_ms_tcp_pos(env)
                 t_now = target_actor.pose.p[0].detach().cpu().numpy().astype(np.float64)
                 d_now = {
                     k_d: a.pose.p[0].detach().cpu().numpy().astype(np.float64)
@@ -871,6 +907,8 @@ def run_maniskill_episode(
         err_msg = f"runtime_error:{type(exc).__name__}:{exc}"
     finally:
         if env is not None:
+            if "orig_obs_mode" in locals() and orig_obs_mode is not None:
+                env.unwrapped._obs_mode = orig_obs_mode
             env.close()
 
     if tracker is None:
