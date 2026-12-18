@@ -157,12 +157,12 @@ class HeldOutRoPE3DAgent(ev.RoPE3DClosedLoopAgent):
         return super()._infer_primitive_id(prompt)
 
     def _resolve_episode_anchors(self, ext_f, wrist_f, depths, prompt, need_dest, rng):
-        ap, av, pools, v_ms = super()._resolve_episode_anchors(
+        ap, av, pools, v_ms, vlm_errs = super()._resolve_episode_anchors(
             ext_f, wrist_f, depths, prompt, need_dest, rng
         )
         dst = self._active_dest_pos_base
         if not need_dest or dst is None:
-            return ap, av, pools, v_ms
+            return ap, av, pools, v_ms, vlm_errs
         src = str(self.args.anchor_source)
         kpr = int(self.model.config.points_per_role)
         nr = int(self.model.config.num_anchors)
@@ -175,7 +175,7 @@ class HeldOutRoPE3DAgent(ev.RoPE3DClosedLoopAgent):
             av[kpr : 2 * kpr] = True
         elif src == "t0_static_mask" and len(pools) > 1 and pools[1] is None:
             pools[1] = torch.from_numpy(dst[None, :]).to(self.dev)
-        return ap, av, pools, v_ms
+        return ap, av, pools, v_ms, vlm_errs
 
 
 class HeldOutScriptedAgent(spb.ScriptedPointAgent):

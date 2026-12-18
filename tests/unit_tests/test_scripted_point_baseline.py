@@ -764,6 +764,9 @@ def test_agent_vlm_point_scripted_oracle_t0_and_missing_anchor(tmp_path: Path) -
             "diag": {"status": "privileged_obb_aligned"},
         }
     )
+    assert agent.needs_gt_seg(0) is True
+    assert agent.needs_gt_seg(1) is False
+    assert priv_agent.needs_gt_seg(0) is False
     chunk_p, s_p, lats_p = priv_agent.predict_chunk(
         frame,
         frame,
@@ -775,6 +778,8 @@ def test_agent_vlm_point_scripted_oracle_t0_and_missing_anchor(tmp_path: Path) -
         0,
         None,
         rng,
+        case_id="priv_case",
+        eval_seed=42,
     )
     assert chunk_p.shape == (8, 10) and np.isfinite(chunk_p).all()
     assert s_p is not None and bool(s_p["anchor_valid"][0])

@@ -260,9 +260,26 @@ class DP3ActionPolicy(nn.Module):
         z_prim = self.prim_emb(obs.get("primitive_id", p_def).long()).to(z_3d.dtype)
         return (torch.cat((z_3d, z_ee, z_anc, z_prim), -1),)
 
+    def _prepare_decode_static(
+        self,
+        ctx: tuple[torch.Tensor, ...],
+        h: int,
+        attn_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        del h
+        empty = torch.empty(
+            (ctx[0].shape[0], 0), device=ctx[0].device, dtype=attn_dtype
+        )
+        return None, empty, empty
+
     def _decode(
-        self, ctx: tuple[torch.Tensor, ...], x_t: torch.Tensor, t: torch.Tensor
+        self,
+        ctx: tuple[torch.Tensor, ...],
+        x_t: torch.Tensor,
+        t: torch.Tensor,
+        static: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        del static
         (g_cond,) = ctx
         fr = torch.exp(-math.log(1e4) * torch.arange(128, device=x_t.device) / 128.0)
         ang = t.float()[:, None] * fr[None]

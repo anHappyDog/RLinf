@@ -761,11 +761,23 @@ def test_runner_run_tag_uniqueness_pipeline_waves_and_atomic_write(
         eval_seed=3,
         limit=10,
     )
+    t_dot = runner._build_run_tag(
+        label="ckptA",
+        env_name="libero",
+        robot_uid="panda",
+        camera_view="native",
+        state_mode="real_qpos",
+        eval_seed=3,
+        limit=10,
+        t0_point_dot_source="oracle_t0",
+        counterfactual_swap=True,
+    )
     assert t_full == "ckptA_libero_native_real_qpos"
     assert t_lim == "ckptA_libero_native_real_qpos_n10"
     assert t_seed == "ckptA_libero_native_real_qpos_seed3"
     assert t_both == "ckptA_libero_native_real_qpos_seed3_n10"
-    assert len({t_full, t_lim, t_seed, t_both}) == 4
+    assert t_dot == "ckptA_libero_native_real_qpos_dot_oracle_t0_cfswap_seed3_n10"
+    assert len({t_full, t_lim, t_seed, t_both, t_dot}) == 5
 
     assert runner._resolve_pipeline_waves(None, 1) == 1
     assert runner._resolve_pipeline_waves(None, 2) == 2

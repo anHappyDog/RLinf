@@ -302,14 +302,14 @@ def test_heldout_rope3d_agent_primitive_and_site_anchor_injection(
     site_pt = np.array([0.45, -0.12, 0.28], dtype=np.float32)
 
     agent.set_episode_context("push", dest_pos_base=site_pt)
-    anc_pos, anc_val, _, _ = agent._resolve_episode_anchors(
+    anc_pos, anc_val, _, _, _ = agent._resolve_episode_anchors(
         ext_f, wri_f, depths, "Push the plate.", True, np.random.default_rng(0)
     )
     assert bool(anc_val[:2].all()) and bool(anc_val[2:4].all())
     assert np.allclose(anc_pos[2:4].numpy(), np.repeat(site_pt[None, :], 2, axis=0))
 
     agent.set_episode_context("open", dest_pos_base=site_pt)
-    _, anc_val_open, _, _ = agent._resolve_episode_anchors(
+    _, anc_val_open, _, _, _ = agent._resolve_episode_anchors(
         ext_f, wri_f, depths, "Open the drawer.", False, np.random.default_rng(0)
     )
     assert bool(anc_val_open[:2].all()) and not bool(anc_val_open[2:4].any())
@@ -339,10 +339,11 @@ def test_heldout_rope3d_agent_primitive_and_site_anchor_injection(
         "evaluations.cross_sim.vlm_point_query.query_native_point_vllm",
         side_effect=[((500.0, 500.0), 1.0, None, ""), (None, 1.0, "miss", "")],
     ):
-        _, anc_val_vlm, _, _ = vlm_agent._resolve_episode_anchors(
+        _, anc_val_vlm, _, _, vlm_errs = vlm_agent._resolve_episode_anchors(
             ext_f, wri_f, depths, "Put the bowl.", True, np.random.default_rng(0)
         )
     assert bool(anc_val_vlm[:2].all()) and not bool(anc_val_vlm[2:4].any())
+    assert vlm_errs
 
     # t0_static_mask mode injects site dest into t0_pools[1] only when need_dest=True.
     dense_ckpt = _write_tiny_anchor_ckpt(
@@ -367,14 +368,14 @@ def test_heldout_rope3d_agent_primitive_and_site_anchor_injection(
     dense_agent = hne.build_agent(args_dense)
     assert isinstance(dense_agent, hne.HeldOutRoPE3DAgent)
     dense_agent.set_episode_context("push", dest_pos_base=site_pt)
-    _, _, pools_push, _ = dense_agent._resolve_episode_anchors(
+    _, _, pools_push, _, _ = dense_agent._resolve_episode_anchors(
         ext_f, wri_f, depths, "Push the plate.", True, np.random.default_rng(0)
     )
     assert pools_push[0] is not None and pools_push[1] is not None
     assert np.allclose(pools_push[1].numpy(), site_pt[None, :])
 
     dense_agent.set_episode_context("open", dest_pos_base=site_pt)
-    _, _, pools_open, _ = dense_agent._resolve_episode_anchors(
+    _, _, pools_open, _, _ = dense_agent._resolve_episode_anchors(
         ext_f, wri_f, depths, "Open the drawer.", False, np.random.default_rng(0)
     )
     assert pools_open[0] is not None and pools_open[1] is None

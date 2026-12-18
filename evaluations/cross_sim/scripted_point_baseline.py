@@ -1357,6 +1357,14 @@ class ScriptedPointAgent:
         """Bind per-episode ground-truth pose/OBB extractor for ``privileged_scripted``."""
         self._privileged_provider = provider
 
+    def needs_gt_seg(self, chunk_idx: int) -> bool:
+        """Return whether GT segmentation masks are required at ``chunk_idx``."""
+        if self.args.baseline_mode != "vlm_point_scripted":
+            return False
+        if str(self.args.anchor_source) in ("vllm_point", "none"):
+            return False
+        return int(chunk_idx) == 0
+
     def _resolve_t0_anchors(
         self,
         ext_f: e3m.MultiModalFrame,
@@ -1450,9 +1458,12 @@ class ScriptedPointAgent:
         chunk_idx: int,
         cached_s: dict[str, Any] | list[torch.Tensor] | None,
         rng: np.random.Generator,
+        *,
+        case_id: str = "ep",
+        eval_seed: int | None = None,
     ) -> tuple[np.ndarray, dict[str, Any] | None, dict[str, float]]:
         """Predict one 10D D18 action chunk via the finite-state scripted controller."""
-        del grip_norm, prev_delta
+        del grip_norm, prev_delta, case_id, eval_seed
         d_ms, v_ms = 0.0, 0.0
         s_state = cached_s if isinstance(cached_s, dict) else None
         skill = resolve_scripted_skill(

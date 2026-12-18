@@ -92,7 +92,7 @@ def test_normalize_grounding_args_rejects_conflicts(mode: str, src: str) -> None
             {"conditioning_mode": "anchor_point", "use_dense_mask": True},
         ),
         (
-            ["--grounding-mode", "oracle_role"],
+            ["--grounding-mode", "oracle_role", "--text-embed-vlm-path", "dummy_vlm"],
             {"conditioning_mode": "visual_firewall"},
         ),
     ],
