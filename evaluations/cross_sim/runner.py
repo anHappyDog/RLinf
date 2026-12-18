@@ -8,10 +8,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import re
 import time
+import urllib.request
 from collections import Counter
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import imageio.v2 as imageio
 import numpy as np
@@ -34,6 +37,7 @@ from evaluations.cross_sim.libero_env import (
     _get_libero_ee_pose_base,
     _make_libero_env,
     _reset_libero_episode,
+    _resolve_object_geom_ids,
     _wrist_rotate_180_for_libero,
     build_libero_panel,
     run_libero_episode,
@@ -62,10 +66,363 @@ from evaluations.cross_sim.maniskill_env import (
     settle_maniskill_env,
 )
 from evaluations.cross_sim.vec_eval import run_vectorized_eval
+from evaluations.cross_sim.vlm_point_query import query_native_point_vllm
 from evaluations.vla_sim.policy import (
     load_vla_sim_policy,
     prepare_qtarget_obs_dict,
 )
+from rlinf.data.datasets.openpi_official.target_cue import (
+    TARGET_PROMPT,
+    draw_t0_point_dot,
+)
+
+T0PointDotSource = Literal["none", "oracle_t0", "vllm_point"]
+DEFAULT_VLM_MODEL = "Qwen3.8-27B"
+_MANISKILL_ROBOT_BASE_WORLD = np.array([-0.615, 0.0, 0.0], dtype=np.float64)
+
+
+def normalize_vlm_chat_url(vlm_url: str) -> str:
+    """Normalize a vLLM base URL into an OpenAI-compatible ``/v1/chat/completions`` URL."""
+    base = vlm_url.strip().rstrip("/")
+    if not base:
+        raise ValueError(
+            "Expected non-empty --vlm-url when --t0-point-dot-source=vllm_point"
+        )
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+def project_base_point_to_norm_xy(
+    point_base: np.ndarray,
+    cam_entry: dict[str, Any],
+) -> tuple[float, float] | None:
+    """Project a 3D point in robot-base frame to normalized ``[0, 1]`` OpenCV image coords."""
+    cam2base = np.asarray(cam_entry["cam2base_cv"], dtype=np.float64)
+    p_cam = cam2base[:3, :3].T @ (
+        np.asarray(point_base, dtype=np.float64).reshape(3) - cam2base[:3, 3]
+    )
+    z = float(p_cam[2])
+    if not np.isfinite(z) or z <= 1e-4:
+        return None
+    fx, fy, cx, cy = (float(v) for v in cam_entry["intrinsics"])
+    w, h = float(cam_entry["image_size"][0]), float(cam_entry["image_size"][1])
+    if w <= 0.0 or h <= 0.0:
+        return None
+    u = (fx * float(p_cam[0]) / z + cx) / w
+    v = (fy * float(p_cam[1]) / z + cy) / h
+    if not (np.isfinite(u) and np.isfinite(v)):
+        return None
+    return float(np.clip(u, 0.0, 1.0)), float(np.clip(v, 0.0, 1.0))
+
+
+def select_counterfactual_distractor(
+    target_name: str, distractor_names: list[str]
+) -> str | None:
+    """Choose the counterfactual swap distractor, preferring same-category objects (e.g. bowls)."""
+    candidates = [str(n) for n in distractor_names if str(n) != str(target_name)]
+    if not candidates:
+        return None
+    stem = re.sub(r"_\d+$", "", str(target_name).lower())
+    for name in candidates:
+        if re.sub(r"_\d+$", "", name.lower()) == stem:
+            return name
+    if "bowl" in str(target_name).lower():
+        for name in candidates:
+            if "bowl" in name.lower():
+                return name
+    return candidates[0]
+
+
+def _libero_object_center_world(env: Any, obj_name: str) -> np.ndarray:
+    """Compute world-frame visual AABB center across ``obj_name`` MuJoCo geoms."""
+    gids = sorted(_resolve_object_geom_ids(env, obj_name))
+    if not gids:
+        return _get_libero_body_pos(env, obj_name)
+    pts = env.env.sim.data.geom_xpos[gids].astype(np.float64)
+    return 0.5 * (pts.min(axis=0) + pts.max(axis=0))
+
+
+def _compute_libero_t0_points(
+    cases: list[dict[str, Any]],
+    *,
+    robot_uid: LiberoRobotUid,
+    camera_view: LiberoCameraView,
+) -> dict[str, dict[str, Any]]:
+    """Precompute exact t=0 normalized 2D target & distractor projections for LIBERO cases."""
+    _ensure_libero_importable()
+    from libero.libero import benchmark, get_libero_path
+
+    bench_cache: dict[str, Any] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for case in cases:
+        grouped.setdefault(str(case["bddl_rel"]), []).append(case)
+
+    rotate_wrist = _wrist_rotate_180_for_libero(camera_view)
+    out: dict[str, dict[str, Any]] = {}
+    for bddl_rel, group in grouped.items():
+        bddl_abs = os.path.join(get_libero_path("bddl_files"), bddl_rel)
+        env = _make_libero_env(
+            bddl_abs, robot_uid=robot_uid, camera_heights=64, camera_widths=64
+        )
+        try:
+            sim = env.env.sim
+            base_bid = sim.model.body_name2id("robot0_base")
+            for case in group:
+                suite = str(case["suite"])
+                if suite not in bench_cache:
+                    bench_cache[suite] = benchmark.get_benchmark_dict()[suite]()
+                init_states = bench_cache[suite].get_task_init_states(
+                    int(case["task_id"])
+                )
+                _reset_libero_episode(
+                    env,
+                    seed=int(case["task_id"]) * 100 + int(case["init_idx"]),
+                    init_state=init_states[int(case["init_idx"])],
+                    robot_uid=robot_uid,
+                    camera_view=camera_view,
+                    settle_steps=10,
+                    skip_intermediate_renders=True,
+                )
+                base_pos = sim.data.body_xpos[base_bid].astype(np.float64)
+                base_rot = sim.data.body_xmat[base_bid].reshape(3, 3).astype(np.float64)
+                cam_entry = _get_libero_camera_info(
+                    env, 640, 360, rotate_wrist_180=rotate_wrist
+                )["base_0_rgb"]
+                target_name = str(case["target_object"])
+                distractor_names = list(
+                    case.get(
+                        "distractor_objects",
+                        [
+                            n
+                            for n in case.get("all_objects", [])
+                            if n != target_name
+                            and "basket" not in n
+                            and "plate" not in n
+                        ],
+                    )
+                )
+                swap_name = select_counterfactual_distractor(
+                    target_name, distractor_names
+                )
+                t_base = base_rot.T @ (
+                    _libero_object_center_world(env, target_name) - base_pos
+                )
+                t_xy = project_base_point_to_norm_xy(t_base, cam_entry)
+                d_xy = None
+                if swap_name is not None:
+                    d_base = base_rot.T @ (
+                        _libero_object_center_world(env, swap_name) - base_pos
+                    )
+                    d_xy = project_base_point_to_norm_xy(d_base, cam_entry)
+                out[str(case["case_id"])] = {
+                    "target_xy": t_xy,
+                    "distractor_xy": d_xy,
+                    "distractor_name": swap_name,
+                }
+        finally:
+            env.close()
+    return out
+
+
+def _maniskill_case_t0_points(
+    case: dict[str, Any], cam_entry: dict[str, Any]
+) -> dict[str, Any]:
+    """Project ManiSkill3 case t=0 target & distractor centers through ``cam_entry``."""
+    objs = list(case.get("objects") or [])
+    if not objs:
+        return {"target_xy": None, "distractor_xy": None, "distractor_name": None}
+
+    def _obj_world(spec: dict[str, Any]) -> np.ndarray:
+        xy = spec["xy"]
+        if spec.get("kind") == "cube":
+            z = float(spec["half_size"]) + 0.002
+        else:
+            z = max(0.015, float(spec.get("half_height", 0.02)) + 0.005)
+        return np.array([float(xy[0]), float(xy[1]), z], dtype=np.float64)
+
+    t_idx = int(case.get("target_idx", 0))
+    t_xy = project_base_point_to_norm_xy(
+        _obj_world(objs[t_idx]) - _MANISKILL_ROBOT_BASE_WORLD, cam_entry
+    )
+    d_xy = None
+    d_name = None
+    for idx, spec in enumerate(objs):
+        if idx != t_idx:
+            d_name = str(spec.get("name", f"obj_{idx}"))
+            d_xy = project_base_point_to_norm_xy(
+                _obj_world(spec) - _MANISKILL_ROBOT_BASE_WORLD, cam_entry
+            )
+            break
+    return {"target_xy": t_xy, "distractor_xy": d_xy, "distractor_name": d_name}
+
+
+class PointDotPolicyWrapper:
+    """Wrap a policy to render a static t=0 1-point dot onto ``base_0_rgb`` & override prompt."""
+
+    def __init__(
+        self,
+        policy: Any,
+        *,
+        source: Literal["oracle_t0", "vllm_point"],
+        env_name: Literal["maniskill3", "libero"],
+        cases_by_id: dict[str, dict[str, Any]] | None = None,
+        oracle_points: dict[str, dict[str, Any]] | None = None,
+        vlm_url: str | None = None,
+        vlm_model: str = DEFAULT_VLM_MODEL,
+        counterfactual_swap: bool = False,
+        query_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        if source not in ("oracle_t0", "vllm_point"):
+            raise ValueError(f"Unsupported t0 point-dot source: {source!r}")
+        if source == "vllm_point" and query_fn is None and not vlm_url:
+            raise ValueError(
+                "--vlm-url is required when --t0-point-dot-source=vllm_point"
+            )
+        self._policy = policy
+        self.source = source
+        self.env_name = env_name
+        self._cases_by_id = cases_by_id or {}
+        self._oracle_points = oracle_points or {}
+        self.vlm_model = str(vlm_model)
+        self.vlm_chat_url = normalize_vlm_chat_url(vlm_url) if vlm_url else None
+        self._opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if self.vlm_chat_url is not None
+            else None
+        )
+        self._query_fn = query_fn or query_native_point_vllm
+        self.counterfactual_swap = bool(counterfactual_swap)
+        self._cached_points: dict[str, tuple[float, float] | None] = {}
+        self.case_trace: dict[str, dict[str, Any]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._policy, name)
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        base = dict(getattr(self._policy, "metadata", {}))
+        base["t0_point_dot"] = {
+            "source": self.source,
+            "vlm_model": self.vlm_model if self.source == "vllm_point" else None,
+            "vlm_chat_url": self.vlm_chat_url,
+            "counterfactual_swap": self.counterfactual_swap,
+            "prompt_override": TARGET_PROMPT,
+        }
+        return base
+
+    def _resolve_oracle_entry(
+        self, case_id: str, obs: dict[str, Any]
+    ) -> dict[str, Any]:
+        if case_id in self._oracle_points:
+            return self._oracle_points[case_id]
+        if self.env_name == "maniskill3":
+            case = self._cases_by_id.get(case_id)
+            cam_entry = (obs.get("camera_info") or {}).get("base_0_rgb")
+            if case is not None and cam_entry is not None:
+                return _maniskill_case_t0_points(case, cam_entry)
+        return {"target_xy": None, "distractor_xy": None, "distractor_name": None}
+
+    def _resolve_case_point(
+        self, case_id: str, obs: dict[str, Any], generation: int
+    ) -> tuple[float, float] | None:
+        if generation == 0:
+            self._cached_points.pop(case_id, None)
+        if case_id in self._cached_points:
+            return self._cached_points[case_id]
+
+        oracle_entry = self._resolve_oracle_entry(case_id, obs)
+        target_xy = oracle_entry.get("target_xy")
+        distractor_xy = oracle_entry.get("distractor_xy")
+        distractor_name = oracle_entry.get("distractor_name")
+        vlm_ms: float | None = None
+        vlm_err: str | None = None
+        swapped = False
+
+        if self.source == "oracle_t0":
+            if self.counterfactual_swap and distractor_xy is not None:
+                point_xy = distractor_xy
+                swapped = True
+            else:
+                point_xy = target_xy
+        else:
+            if self.counterfactual_swap and distractor_xy is not None:
+                point_xy = distractor_xy
+                swapped = True
+            else:
+                ext_rgb = obs["raw_images"]["base_0_rgb"]
+                prompt = str(obs.get("prompt", ""))
+                if self.counterfactual_swap:
+                    prompt = f"Identify a distractor object that is NOT the target of: {prompt}"
+                    swapped = True
+                pt_1000, dt_ms, err, _ = self._query_fn(
+                    self._opener,
+                    self.vlm_chat_url,
+                    self.vlm_model,
+                    ext_rgb,
+                    prompt,
+                    role="target",
+                )
+                vlm_ms = round(float(dt_ms), 2)
+                vlm_err = err
+                point_xy = (
+                    (
+                        float(np.clip(pt_1000[0] / 1000.0, 0.0, 1.0)),
+                        float(np.clip(pt_1000[1] / 1000.0, 0.0, 1.0)),
+                    )
+                    if pt_1000 is not None
+                    else None
+                )
+
+        self._cached_points[case_id] = point_xy
+        prev_queries = int(self.case_trace.get(case_id, {}).get("query_count", 0))
+        self.case_trace[case_id] = {
+            "source": self.source,
+            "counterfactual_swap": self.counterfactual_swap,
+            "swapped": swapped,
+            "point_xy_norm": [round(point_xy[0], 5), round(point_xy[1], 5)]
+            if point_xy is not None
+            else None,
+            "target_xy_norm": [round(target_xy[0], 5), round(target_xy[1], 5)]
+            if target_xy is not None
+            else None,
+            "distractor_xy_norm": [
+                round(distractor_xy[0], 5),
+                round(distractor_xy[1], 5),
+            ]
+            if distractor_xy is not None
+            else None,
+            "distractor_name": distractor_name,
+            "vlm_latency_ms": vlm_ms,
+            "vlm_error": vlm_err,
+            "prompt_override": TARGET_PROMPT,
+            "query_count": prev_queries + 1,
+        }
+        return point_xy
+
+    def predict_batch(
+        self,
+        raw_obs_list: list[dict[str, Any]],
+        case_ids: list[str],
+        generations: list[int],
+        *,
+        eval_seed: int,
+    ) -> np.ndarray:
+        """Render the cached static t=0 dot onto ``base_0_rgb``, override prompt, and infer."""
+        mod_obs_list: list[dict[str, Any]] = []
+        for obs, cid, gen in zip(raw_obs_list, case_ids, generations, strict=True):
+            point_xy = self._resolve_case_point(str(cid), obs, int(gen))
+            new_imgs = dict(obs["raw_images"])
+            new_imgs["base_0_rgb"] = draw_t0_point_dot(new_imgs["base_0_rgb"], point_xy)
+            mod_obs = dict(obs)
+            mod_obs["raw_images"] = new_imgs
+            mod_obs["prompt"] = TARGET_PROMPT
+            mod_obs_list.append(mod_obs)
+        return self._policy.predict_batch(
+            mod_obs_list, case_ids, generations, eval_seed=eval_seed
+        )
 
 
 def _assert_policy_contract(policy: Any) -> None:
@@ -500,8 +857,20 @@ def run_eval(
     num_envs: int | None = None,
     pipeline_waves: int = 1,
     limit: int | None = None,
+    t0_point_dot_source: T0PointDotSource = "none",
+    vlm_url: str | None = None,
+    vlm_model: str = DEFAULT_VLM_MODEL,
+    counterfactual_swap: bool = False,
 ) -> Path:
     """Evaluate one checkpoint on a frozen ManiSkill3 or LIBERO panel."""
+    if t0_point_dot_source not in ("none", "oracle_t0", "vllm_point"):
+        raise ValueError(f"Unsupported --t0-point-dot-source: {t0_point_dot_source!r}")
+    if counterfactual_swap and t0_point_dot_source == "none":
+        raise ValueError(
+            "--counterfactual-swap requires --t0-point-dot-source in ('oracle_t0', 'vllm_point')"
+        )
+    if t0_point_dot_source == "vllm_point" and not vlm_url:
+        raise ValueError("--vlm-url is required when --t0-point-dot-source=vllm_point")
     out_dir.mkdir(parents=True, exist_ok=True)
     panel = json.loads(panel_path.read_text(encoding="utf-8"))
     panel_sha = verify_panel_digest(panel, expected_env=env_name)
@@ -522,10 +891,37 @@ def run_eval(
         precision="bf16",
     )
     _assert_policy_contract(policy)
+    dot_wrapper: PointDotPolicyWrapper | None = None
+    if t0_point_dot_source != "none":
+        oracle_points: dict[str, dict[str, Any]] | None = None
+        if env_name == "libero" and (
+            t0_point_dot_source == "oracle_t0" or counterfactual_swap
+        ):
+            oracle_points = _compute_libero_t0_points(
+                cases,
+                robot_uid=eff_robot_uid,  # type: ignore[arg-type]
+                camera_view=camera_view,
+            )
+        dot_wrapper = PointDotPolicyWrapper(
+            policy,
+            source=t0_point_dot_source,
+            env_name=env_name,
+            cases_by_id={str(c["case_id"]): c for c in cases},
+            oracle_points=oracle_points,
+            vlm_url=vlm_url,
+            vlm_model=vlm_model,
+            counterfactual_swap=counterfactual_swap,
+        )
+        policy = dot_wrapper
     eff_cam = camera_view
     default_uid = DEFAULT_ROBOT_UID if env_name == "maniskill3" else LIBERO_PANDA_UID
     robot_suffix = f"_{eff_robot_uid}" if eff_robot_uid != default_uid else ""
-    run_tag = f"{label}_{env_name}{robot_suffix}_{eff_cam}_{state_mode}"
+    dot_suffix = (
+        f"_dot_{t0_point_dot_source}" + ("_cfswap" if counterfactual_swap else "")
+        if t0_point_dot_source != "none"
+        else ""
+    )
+    run_tag = f"{label}_{env_name}{robot_suffix}_{eff_cam}_{state_mode}{dot_suffix}"
     vid_dir = out_dir / "videos" / run_tag
     vid_fps = 7.5 if env_name == "maniskill3" else 10.0
     vid_ok = 0
@@ -609,6 +1005,12 @@ def run_eval(
             on_case_done=_on_case_done,
         )
 
+    if dot_wrapper is not None:
+        for rec in records:
+            cid = str(rec["meta"]["case_id"])
+            if cid in dot_wrapper.case_trace:
+                rec["meta"]["t0_point_dot"] = dot_wrapper.case_trace[cid]
+
     summary = _summarize_results(records)
     out_json = out_dir / f"{run_tag}.json"
     out_json.write_text(
@@ -625,6 +1027,10 @@ def run_eval(
                 "camera_view": eff_cam,
                 "robot_uid": eff_robot_uid,
                 "eval_seed": eval_seed,
+                "t0_point_dot_source": t0_point_dot_source,
+                "vlm_url": vlm_url,
+                "vlm_model": vlm_model if t0_point_dot_source == "vllm_point" else None,
+                "counterfactual_swap": counterfactual_swap,
                 "elapsed_s": round(time.monotonic() - t0, 2),
                 "summary": summary,
                 "cases": records,
@@ -714,6 +1120,29 @@ def main() -> int:
     p_ev.add_argument("--num-envs", type=int, default=None)
     p_ev.add_argument("--pipeline-waves", type=int, default=1)
     p_ev.add_argument("--limit", type=int, default=None)
+    p_ev.add_argument(
+        "--t0-point-dot-source",
+        choices=("none", "oracle_t0", "vllm_point"),
+        default="none",
+        help="Static t=0 1-point visual anchor rendered onto base_0_rgb (default: none).",
+    )
+    p_ev.add_argument(
+        "--vlm-url",
+        type=str,
+        default=None,
+        help="OpenAI-compatible vLLM base URL for --t0-point-dot-source=vllm_point.",
+    )
+    p_ev.add_argument(
+        "--vlm-model",
+        type=str,
+        default=DEFAULT_VLM_MODEL,
+        help="Served VLM model name for --t0-point-dot-source=vllm_point.",
+    )
+    p_ev.add_argument(
+        "--counterfactual-swap",
+        action="store_true",
+        help="Keep RGB & prompt identical, moving only the single t=0 dot to a distractor object.",
+    )
 
     args = ap.parse_args()
     if args.cmd == "build-panels":
@@ -773,6 +1202,10 @@ def main() -> int:
             num_envs=args.num_envs,
             pipeline_waves=args.pipeline_waves,
             limit=args.limit,
+            t0_point_dot_source=args.t0_point_dot_source,
+            vlm_url=args.vlm_url,
+            vlm_model=args.vlm_model,
+            counterfactual_swap=args.counterfactual_swap,
         )
         return 0
     return 1

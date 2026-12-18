@@ -226,7 +226,9 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         input_model: Any = None,
         camera_index_dir: str | Path | None = None,
         target_cue_path: str | Path | None = None,
-        target_cue_mode: str = "region",
+        target_cue_mode: str | None = "region",
+        target_cue_jitter_std: float | None = None,
+        target_cue_max_jitter: float | None = None,
         target_aux_labels_path: str | Path | None = None,
         tcp_path_mask_path: str | Path | None = None,
         zero_loss_schemas: list[str] | None = None,
@@ -318,13 +320,43 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         )
         self._camera_indexes = {}
         self.target_cue_path = Path(target_cue_path) if target_cue_path else None
-        if target_cue_mode not in {"region", "heatmap"} or (
-            target_cue_mode == "heatmap" and self.target_cue_path is None
+        effective_cue_mode = (
+            "region" if target_cue_mode is None else str(target_cue_mode)
+        )
+        if effective_cue_mode not in {"region", "heatmap", "point_dot"} or (
+            effective_cue_mode in {"heatmap", "point_dot"}
+            and self.target_cue_path is None
         ):
             raise ValueError(
-                "Expected target_cue_mode=region, or heatmap with target_cue_path"
+                "Expected target_cue_mode=region, or heatmap/point_dot with target_cue_path"
             )
-        self.target_cue_mode = target_cue_mode
+        self.target_cue_mode = effective_cue_mode
+        from .target_cue import (
+            DEFAULT_POINT_DOT_JITTER_STD,
+            DEFAULT_POINT_DOT_MAX_JITTER,
+        )
+
+        self.target_cue_jitter_std = (
+            DEFAULT_POINT_DOT_JITTER_STD
+            if target_cue_jitter_std is None
+            else float(target_cue_jitter_std)
+        )
+        self.target_cue_max_jitter = (
+            DEFAULT_POINT_DOT_MAX_JITTER
+            if target_cue_max_jitter is None
+            else float(target_cue_max_jitter)
+        )
+        if self.target_cue_jitter_std < 0.0 or self.target_cue_max_jitter < 0.0:
+            raise ValueError(
+                "Expected non-negative target_cue_jitter_std and target_cue_max_jitter"
+            )
+        if self.target_cue_mode == "point_dot" and self.target_cue_path is not None:
+            with self.target_cue_path.open("rb") as stream:
+                cue_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            self.manifest_fingerprint += (
+                f":target_cue=point_dot:{cue_digest}"
+                f":jitter={self.target_cue_jitter_std}:{self.target_cue_max_jitter}"
+            )
         self.target_aux_labels_path = (
             Path(target_aux_labels_path) if target_aux_labels_path is not None else None
         )
@@ -506,11 +538,6 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         | tuple[int, None, int]
         | tuple[int, None, int, bool],
     ) -> dict:
-        from openpi import transforms
-        from openpi.training.config import ModelTransformFactory
-
-        from rlinf.models.embodiment.openpi_official.config import load_train_config
-
         rng = None
         epoch = 0
         keep_auxiliary: bool | None = None
@@ -557,6 +584,7 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             include_auxiliary=include_aux,
             swap_external_slots=self._swap_external_slots(row["catalog_id"], epoch),
             aug_rng=sample_rng,
+            epoch=epoch,
         )
         observation = {
             "state": state,
@@ -572,6 +600,11 @@ class CanonicalQtargetDataset(MixtureSftDataset):
 
             observation["prompt"] = TARGET_PROMPT
         if self._model_transform is None:
+            from openpi import transforms
+            from openpi.training.config import ModelTransformFactory
+
+            from rlinf.models.embodiment.openpi_official.config import load_train_config
+
             model = self.input_model
             if model is None:
                 model = load_train_config(str(self.model_path)).model
@@ -641,6 +674,7 @@ class CanonicalQtargetDataset(MixtureSftDataset):
         include_auxiliary: bool = True,
         swap_external_slots: bool = False,
         aug_rng: np.random.Generator | None = None,
+        epoch: int = 0,
     ) -> tuple[dict, dict, np.ndarray | None]:
         """Read role-routed views and the aligned cue at the observation timestamp."""
         from rlinf.data.datasets.video import VideoFrameCache
@@ -712,21 +746,54 @@ class CanonicalQtargetDataset(MixtureSftDataset):
             )
             feature = camera_feature(video)
             if self.target_cue_path is not None and slot == "base_0_rgb":
-                from rlinf.data.datasets.openpi_official.target_cue import (
-                    target_heatmap,
-                    target_region,
-                )
+                cam_name = feature.rsplit(".", 1)[-1]
+                if self.target_cue_mode == "point_dot":
+                    from rlinf.data.datasets.openpi_official.target_cue import (
+                        draw_t0_point_dot,
+                        episode_point_dot_rng,
+                        jitter_t0_point,
+                        load_t0_point_cue_table,
+                        lookup_t0_point,
+                    )
 
-                if self._target_cues is None:
-                    with np.load(self.target_cue_path) as archive:
-                        self._target_cues = dict(archive.items())
-                key = f"{row['catalog_id']}/{feature.rsplit('.', 1)[-1]}"
-                count = int(self._target_cues[f"{key}/num_points"][frame])
-                points = self._target_cues[f"{key}/points"][frame, :count]
-                if self.target_cue_mode == "heatmap":
-                    heatmap = target_heatmap(pixels.shape, points)
+                    if self._target_cues is None:
+                        self._target_cues = load_t0_point_cue_table(
+                            self.target_cue_path
+                        )
+                    point_xy = lookup_t0_point(
+                        self._target_cues, row["catalog_id"], cam_name
+                    )
+                    if point_xy is not None:
+                        if self.split == "train" and self.target_cue_jitter_std > 0.0:
+                            pt_rng = episode_point_dot_rng(
+                                seed=self.auxiliary_view_seed,
+                                epoch=epoch,
+                                catalog_id=row["catalog_id"],
+                                camera_name=cam_name,
+                            )
+                            point_xy = jitter_t0_point(
+                                point_xy,
+                                rng=pt_rng,
+                                jitter_std=self.target_cue_jitter_std,
+                                max_jitter=self.target_cue_max_jitter,
+                            )
+                        pixels = draw_t0_point_dot(pixels, point_xy)
                 else:
-                    pixels = target_region(pixels, points)
+                    from rlinf.data.datasets.openpi_official.target_cue import (
+                        target_heatmap,
+                        target_region,
+                    )
+
+                    if self._target_cues is None:
+                        with np.load(self.target_cue_path) as archive:
+                            self._target_cues = dict(archive.items())
+                    key = f"{row['catalog_id']}/{cam_name}"
+                    count = int(self._target_cues[f"{key}/num_points"][frame])
+                    points = self._target_cues[f"{key}/points"][frame, :count]
+                    if self.target_cue_mode == "heatmap":
+                        heatmap = target_heatmap(pixels.shape, points)
+                    else:
+                        pixels = target_region(pixels, points)
             if has_image_aug:
 
                 def apply_aug(crop: np.ndarray, *, _slot: str = slot) -> np.ndarray:
