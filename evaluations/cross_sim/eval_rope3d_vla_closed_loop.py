@@ -975,6 +975,7 @@ def _rollout_loop(
     gw_fn: Callable[[], float],
     exec_fn: Callable[[np.ndarray, int], tuple[int, bool]],
     seed: int,
+    on_chunk: Callable[[dict[str, Any] | None], None] | None = None,
 ) -> dict[str, list[float]]:
     lats: dict[str, list[float]] = {
         k: [] for k in ("depth_ms", "vlm_ms", "policy_ms", "total_ms")
@@ -1004,6 +1005,8 @@ def _rollout_loop(
         chunk, cached_s, lc = agent.predict_chunk(
             wri_f, ext_f, prompt, cur_p, cur_r, gn, prev_d, ci, cached_s, rng
         )
+        if on_chunk is not None:
+            on_chunk(cached_s)
         last_chunk = chunk
         for k, v in lc.items():
             lats[k].append(v)
@@ -1719,17 +1722,48 @@ def _run_robodojo(
         }
         prompt = str(agent.args.task_suite)
         step = 0
+        anchor_base: np.ndarray | None = None
+        vlm_anchor_dist_cm: float | None = None
+        min_tcp_to_obj_cm: float | None = None
+        min_tcp_to_anchor_cm: float | None = None
+        max_obj_lift_cm: float | None = None
+        ik_errs_cm: list[float] = []
+        max_grip_cmd = 0.0
+        target_inst: str | None = None
         try:
             session.reset_episode(ep_seed)
             prompt = str(session.prompt)
             max_steps = int(agent.args.max_steps or session.max_episode_steps)
+            t0_tel = session.get_target_telemetry()
+            target_inst = t0_tel.get("target_inst")
+            t0_obj_center = t0_tel.get("obj_center_base")
+
+            def _on_chunk(cs: dict[str, Any] | None) -> None:
+                nonlocal anchor_base, vlm_anchor_dist_cm
+                if anchor_base is not None or not isinstance(cs, dict):
+                    return
+                ap = cs.get("anchor_pos")
+                av = cs.get("anchor_valid")
+                if ap is None or av is None:
+                    return
+                ap_np = ap.detach().cpu().numpy() if hasattr(ap, "detach") else ap
+                av_np = av.detach().cpu().numpy() if hasattr(av, "detach") else av
+                ap_arr = np.asarray(ap_np, dtype=np.float64).reshape(-1, 3)
+                av_arr = np.asarray(av_np, dtype=bool).reshape(-1)
+                if av_arr.size > 0 and bool(av_arr[0]):
+                    anchor_base = ap_arr[0].copy()
+                    if t0_obj_center is not None:
+                        vlm_anchor_dist_cm = float(
+                            np.linalg.norm(anchor_base - t0_obj_center) * 100.0
+                        )
 
             def _cap() -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
                 ext_d, wri_d = session.capture_views(need_depth=need_d)
                 return _frame_from_view_dict(ext_d), _frame_from_view_dict(wri_d)
 
             def _exec(raw: np.ndarray, eh: int) -> tuple[int, bool]:
-                nonlocal step, verdict
+                nonlocal step, verdict, min_tcp_to_obj_cm, min_tcp_to_anchor_cm
+                nonlocal max_obj_lift_cm, max_grip_cmd
                 cur_p, cur_r = session.get_d18_ee_pose_base()
                 dec = contract.decode_d18_ee_local_chunk(
                     raw,
@@ -1746,11 +1780,40 @@ def _run_robodojo(
                 for k in range(hs):
                     if step >= max_steps:
                         return ran, True
+                    g_k = float(dec.gripper_closedness[k])
+                    max_grip_cmd = max(max_grip_cmd, g_k)
                     done, info = session.step_d18_tcp(
                         dec.target_positions[k],
                         dec.target_rotations[k],
-                        float(dec.gripper_closedness[k]),
+                        g_k,
                     )
+                    p_act, _ = session.get_d18_ee_pose_base()
+                    ik_errs_cm.append(
+                        float(np.linalg.norm(p_act - dec.target_positions[k]) * 100.0)
+                    )
+                    if anchor_base is not None:
+                        d_anc = float(np.linalg.norm(p_act - anchor_base) * 100.0)
+                        min_tcp_to_anchor_cm = (
+                            d_anc
+                            if min_tcp_to_anchor_cm is None
+                            else min(min_tcp_to_anchor_cm, d_anc)
+                        )
+                    tel = session.get_target_telemetry()
+                    obj_c = tel.get("obj_center_base")
+                    if obj_c is not None:
+                        d_obj = float(np.linalg.norm(p_act - obj_c) * 100.0)
+                        min_tcp_to_obj_cm = (
+                            d_obj
+                            if min_tcp_to_obj_cm is None
+                            else min(min_tcp_to_obj_cm, d_obj)
+                        )
+                    lift_cm = tel.get("obj_lift_cm")
+                    if lift_cm is not None:
+                        max_obj_lift_cm = (
+                            float(lift_cm)
+                            if max_obj_lift_cm is None
+                            else max(max_obj_lift_cm, float(lift_cm))
+                        )
                     verdict = info
                     step += 1
                     ran += 1
@@ -1768,6 +1831,7 @@ def _run_robodojo(
                 session.get_gripper_width_m,
                 _exec,
                 ep_seed,
+                on_chunk=_on_chunk,
             )
             _, verdict = session.check_success()
         except Exception as exc:  # noqa: BLE001
@@ -1775,21 +1839,54 @@ def _run_robodojo(
 
         ok_ep = bool(err_msg is None and verdict.get("strict_success") is True)
         obj_goal = bool(verdict.get("object_goal_satisfied", False))
-        raw_bk = (
-            "sim_error"
-            if err_msg is not None
-            else (
-                "success" if ok_ep else ("grasp_fail" if obj_goal else "approach_miss")
-            )
-        )
+        if err_msg is not None:
+            raw_bk = "sim_error"
+        elif ok_ep:
+            raw_bk = "success"
+        elif vlm_anchor_dist_cm is not None and vlm_anchor_dist_cm > 10.0:
+            raw_bk = "vlm_miss"
+        elif max_obj_lift_cm is not None and max_obj_lift_cm >= 2.0:
+            raw_bk = "grasp_slip"
+        elif min_tcp_to_obj_cm is not None and min_tcp_to_obj_cm > 8.0:
+            raw_bk = "approach_miss"
+        elif (
+            vlm_anchor_dist_cm is None
+            and max_obj_lift_cm is None
+            and min_tcp_to_obj_cm is None
+        ):
+            raw_bk = "grasp_fail" if obj_goal else "approach_miss"
+        else:
+            raw_bk = "grasp_fail"
         rec = {
             "case_id": f"robodojo_{agent.args.task_suite}_{ep_idx:03d}",
             "prompt": prompt,
+            "target_inst": target_inst,
             "success": ok_ep,
             "object_goal_satisfied": obj_goal,
             "process_score": verdict.get("process_score"),
             "failure_bucket": raw_bk,
             "raw_bucket": raw_bk,
+            "vlm_anchor_to_gt_obj_dist_cm": (
+                round(vlm_anchor_dist_cm, 2) if vlm_anchor_dist_cm is not None else None
+            ),
+            "min_tcp_to_gt_obj_dist_cm": (
+                round(min_tcp_to_obj_cm, 2) if min_tcp_to_obj_cm is not None else None
+            ),
+            "min_tcp_to_anchor_dist_cm": (
+                round(min_tcp_to_anchor_cm, 2)
+                if min_tcp_to_anchor_cm is not None
+                else None
+            ),
+            "max_obj_lift_cm": (
+                round(max_obj_lift_cm, 2) if max_obj_lift_cm is not None else None
+            ),
+            "mean_ik_pos_err_cm": (
+                round(float(np.mean(ik_errs_cm)), 2) if ik_errs_cm else None
+            ),
+            "max_ik_pos_err_cm": (
+                round(float(np.max(ik_errs_cm)), 2) if ik_errs_cm else None
+            ),
+            "max_grip_cmd": round(max_grip_cmd, 3),
             "error": err_msg,
             "steps": step,
             "wall_s": round(time.perf_counter() - t0, 2),
@@ -1797,7 +1894,10 @@ def _run_robodojo(
         }
         print(
             f"[RoboDojo {ep_idx + 1:02d}/{agent.args.limit:02d}] ok={ok_ep} "
-            f"goal={obj_goal} steps={step} wall={rec['wall_s']}s err={err_msg}",
+            f"bk={raw_bk} anc={rec['vlm_anchor_to_gt_obj_dist_cm']}cm "
+            f"min_d={rec['min_tcp_to_gt_obj_dist_cm']}cm "
+            f"lift={rec['max_obj_lift_cm']}cm ik={rec['mean_ik_pos_err_cm']}cm "
+            f"steps={step} wall={rec['wall_s']}s err={err_msg}",
             flush=True,
         )
         episodes.append(rec)

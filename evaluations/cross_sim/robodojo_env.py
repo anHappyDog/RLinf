@@ -28,7 +28,8 @@ from scipy.spatial.transform import Rotation
 # EEF_OFFSET_ROT matches RoboLab droid.py wxyz=(0.5,-0.5,0.5,-0.5) -> xyzw=(-0.5,0.5,-0.5,0.5).
 ROBODOJO_EEF_OFFSET_QUAT_XYZW = (-0.5, 0.5, -0.5, 0.5)
 ROBODOJO_EEF_OFFSET_ROT = Rotation.from_quat(ROBODOJO_EEF_OFFSET_QUAT_XYZW).as_matrix()
-ROBODOJO_TCP_OFFSET_BASE_LINK = np.array([0.131, 0.0, 0.0], dtype=np.float64)
+# Closed-jaw Robotiq 2F-85 pad center in USD (+0.1445 m), matching MuJoCo D18 (+0.1442 m).
+ROBODOJO_TCP_OFFSET_BASE_LINK = np.array([0.1445, 0.0, 0.0], dtype=np.float64)
 
 ROBODOJO_WRIST_CAM_POS_BASE_LINK = np.array([0.011, -0.031, -0.074], dtype=np.float64)
 _RAW_WRI_Q = np.array([-0.420, 0.570, 0.576, -0.409], dtype=np.float64)
@@ -114,10 +115,13 @@ def compute_robodojo_gripper_width_m(
 
 
 def grip_closedness_to_finger_joint_rad(grip_closedness: float) -> float:
-    """Map scalar closedness in ``[0=open, 1=closed]`` to Robotiq ``finger_joint`` radians."""
-    return (
-        float(np.clip(float(grip_closedness), 0.0, 1.0)) * ROBODOJO_FINGER_JOINT_MAX_RAD
-    )
+    """Map scalar closedness in ``[0=open, 1=closed]`` to Robotiq ``finger_joint`` radians.
+
+    Uses the same ``0.5`` binary close threshold as RoboLab's
+    ``BinaryJointPositionZeroToOneAction`` and LIBERO's gripper adapter so
+    position-controlled USD jaws apply full clamping torque on thin objects.
+    """
+    return ROBODOJO_FINGER_JOINT_MAX_RAD if float(grip_closedness) >= 0.5 else 0.0
 
 
 def resolve_active_gpu_idx(active_gpu: int | None = None) -> int:
@@ -190,6 +194,10 @@ class RoboDojoFR3Session:
         self._base_link_idx = self._left_finger_idx = self._right_finger_idx = (
             self._jacobi_body_idx
         ) = -1
+        self._prev_bl_target: tuple[np.ndarray, np.ndarray] | None = None
+        self._target_inst_name: str | None = None
+        self._target_init_z: float | None = None
+        self._target_verts_local: np.ndarray | None = None
         self._arm_joint_ids: list[int] = []
         self._gripper_joint_ids: list[int] = []
         self._jacobi_joint_ids: list[int] = []
@@ -348,6 +356,8 @@ class RoboDojoFR3Session:
             raise last_err
         self._bind_robot_and_ik()
         self._ik_controller.reset()
+        self._prev_bl_target = None
+        self._cache_target_telemetry_metadata()
         inst = getattr(self.env.obs_manager, "instruction", None)
         if inst:
             self.prompt = str(inst[0])
@@ -381,6 +391,92 @@ class RoboDojoFR3Session:
             _np64(bp[self._left_finger_idx]), _np64(bp[self._right_finger_idx])
         )
 
+    def _cache_target_telemetry_metadata(self) -> None:
+        """Cache read-only target instance metadata for post-hoc failure attribution."""
+        self._target_inst_name = None
+        self._target_init_z = None
+        self._target_verts_local = None
+        try:
+            lm = self.env.scene_manager.layout_manager
+            inst_name = lm.get_instance_name(env_idx=0, label="target")
+            if inst_name is None:
+                rm = self.env.reward_manager
+
+                def _find_label(node: Any) -> str | None:
+                    if isinstance(node, dict):
+                        for key in ("label", "label_A"):
+                            val = node.get(key)
+                            if isinstance(val, str):
+                                cand = lm.get_instance_name(env_idx=0, label=val)
+                                if cand is not None:
+                                    return str(cand)
+                    elif isinstance(node, (list, tuple)):
+                        for elem in node:
+                            found = _find_label(elem)
+                            if found is not None:
+                                return found
+                    return None
+
+                for attr in ("check_list", "final_check_list"):
+                    seq = getattr(rm, attr, None)
+                    if isinstance(seq, (list, tuple)) and seq:
+                        inst_name = _find_label(seq[0])
+                        if inst_name is not None:
+                            break
+            if inst_name is None:
+                return
+            self._target_inst_name = str(inst_name)
+            pre = getattr(self.env.reward_manager.func_parser, "pre_state", None)
+            pre0 = (
+                pre[0]
+                if isinstance(pre, (list, tuple)) and pre
+                else (pre.get(0) if isinstance(pre, dict) else None)
+            )
+            if isinstance(pre0, dict) and self._target_inst_name in pre0:
+                self._target_init_z = float(pre0[self._target_inst_name]["pose"][2])
+            verts = lm.get_instance_bbox_vertices(self._target_inst_name, env_idx=0)
+            if verts is not None:
+                v_arr = np.asarray(verts, dtype=np.float64).reshape(-1, 3)
+                if v_arr.size > 0:
+                    self._target_verts_local = v_arr
+        except Exception:  # noqa: BLE001
+            return
+
+    def get_target_telemetry(self) -> dict[str, Any]:
+        """Return read-only live target OBB center (robot-base frame) and lift in cm."""
+        if self._target_inst_name is None:
+            return {}
+        try:
+            lm = self.env.scene_manager.layout_manager
+            pos_env, _ = lm.get_instance_pose(
+                env_idx=0, inst_name=self._target_inst_name, relative=True
+            )
+            pos_w, rot_wxyz = lm.get_instance_pose(
+                env_idx=0, inst_name=self._target_inst_name, relative=False
+            )
+            p_env = _np64(pos_env).reshape(3)
+            p_w = _np64(pos_w).reshape(3)
+            r_w = _q2r(_np64(rot_wxyz))
+            if self._target_verts_local is not None:
+                verts_w = p_w[None, :] + self._target_verts_local @ r_w.T
+                center_w = verts_w.mean(axis=0)
+            else:
+                center_w = p_w
+            rp_w, rq_w = self._root_pose_w()
+            center_base = _q2r(rq_w).T @ (center_w - rp_w)
+            lift_cm = (
+                float((p_env[2] - self._target_init_z) * 100.0)
+                if self._target_init_z is not None
+                else None
+            )
+            return {
+                "target_inst": self._target_inst_name,
+                "obj_center_base": center_base,
+                "obj_lift_cm": lift_cm,
+            }
+        except Exception:  # noqa: BLE001
+            return {}
+
     def capture_views(
         self, need_depth: bool = False
     ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -389,6 +485,8 @@ class RoboDojoFR3Session:
             raise ValueError(
                 "RoboDojoFR3Session(enable_depth=True) is required when need_depth=True"
             )
+        # Flush Replicator's 1-frame-buffered depth annotator after render=False physics ticks.
+        self.env.render()
         vision = self.env.get_obs(env_idx=0)["vision"]
         rp_w, rq_w = self._root_pose_w()
         p_bl, r_bl = self.get_base_link_pose_base()
@@ -469,6 +567,24 @@ class RoboDojoFR3Session:
         )
 
         p_bl, r_bl = d18_tcp_to_robodojo_base_link(p_tcp_base, r_d18_base)
+        n_sub = int(decimation) if decimation is not None else self.decimation
+        phys_dt = float(
+            getattr(getattr(self.env, "sim", None), "physics_dt", 0.004) or 0.004
+        )
+        dt_policy = max(1, n_sub) * phys_dt
+        if self._prev_bl_target is None:
+            prev_p_bl, prev_r_bl = self.get_base_link_pose_base()
+        else:
+            prev_p_bl, prev_r_bl = self._prev_bl_target
+        v_lin = (p_bl - prev_p_bl) / dt_policy
+        v_ang = Rotation.from_matrix(r_bl @ prev_r_bl.T).as_rotvec() / dt_policy
+        v_ee_b = torch.tensor(
+            [[v_lin[0], v_lin[1], v_lin[2], v_ang[0], v_ang[1], v_ang[2]]],
+            dtype=torch.float32,
+            device=self._ik_device,
+        )
+        self._prev_bl_target = (p_bl.copy(), r_bl.copy())
+
         q = Rotation.from_matrix(r_bl).as_quat()
         cmd = torch.tensor(
             [[p_bl[0], p_bl[1], p_bl[2], q[3], q[0], q[1], q[2]]],
@@ -483,8 +599,11 @@ class RoboDojoFR3Session:
         )
         art = self._robot_art
         limits = art.data.soft_joint_pos_limits[:, self._arm_joint_ids, :]
+        vel_limits = art.data.soft_joint_vel_limits[:, self._arm_joint_ids]
+        eye6 = torch.eye(6, dtype=torch.float32, device=self._ik_device).unsqueeze(0)
+        lam2 = float(self.dls_lambda) ** 2
 
-        for _ in range(int(decimation) if decimation is not None else self.decimation):
+        for _ in range(n_sub):
             rp, rq = art.data.root_pos_w, art.data.root_quat_w
             ee_p, ee_q = subtract_frame_transforms(
                 rp,
@@ -502,8 +621,17 @@ class RoboDojoFR3Session:
             q_des = self._ik_controller.compute(
                 ee_p, ee_q, jac_b, art.data.joint_pos[:, self._arm_joint_ids]
             )
+            jjt = torch.bmm(jac_b, jac_b.transpose(1, 2)) + lam2 * eye6
+            q_vel = torch.bmm(
+                jac_b.transpose(1, 2),
+                torch.linalg.solve(jjt, v_ee_b.unsqueeze(-1)),
+            ).squeeze(-1)
             art.set_joint_position_target(
                 torch.clamp(q_des, min=limits[..., 0], max=limits[..., 1]),
+                joint_ids=self._arm_joint_ids,
+            )
+            art.set_joint_velocity_target(
+                torch.clamp(q_vel, min=-vel_limits, max=vel_limits),
                 joint_ids=self._arm_joint_ids,
             )
             art.set_joint_position_target(grip_t, joint_ids=self._gripper_joint_ids)

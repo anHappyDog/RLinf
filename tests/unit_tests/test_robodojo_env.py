@@ -102,7 +102,8 @@ def test_wrist_cam2base_cv_matches_world_gl_conversion() -> None:
 
 
 def test_d18_tcp_base_link_roundtrip_and_axis_mapping() -> None:
-    """base_link <-> D18 TCP conversion is an exact SE(3) inverse with +0.131 m offset."""
+    """base_link <-> D18 TCP conversion is an exact SE(3) inverse with +0.1445 m offset."""
+    np.testing.assert_allclose(ROBODOJO_TCP_OFFSET_BASE_LINK, [0.1445, 0.0, 0.0])
     # Identity base_link: +x_bl is TCP approach (+z_d18).
     p_tcp, r_d18 = robodojo_base_link_to_d18_tcp(np.zeros(3), np.eye(3))
     np.testing.assert_allclose(p_tcp, ROBODOJO_TCP_OFFSET_BASE_LINK, atol=1e-12)
@@ -135,6 +136,13 @@ def test_gripper_width_and_closedness_mapping() -> None:
     )
 
     assert grip_closedness_to_finger_joint_rad(0.0) == 0.0
+    assert grip_closedness_to_finger_joint_rad(0.49) == 0.0
+    assert grip_closedness_to_finger_joint_rad(0.5) == pytest.approx(
+        ROBODOJO_FINGER_JOINT_MAX_RAD
+    )
+    assert grip_closedness_to_finger_joint_rad(0.85) == pytest.approx(
+        ROBODOJO_FINGER_JOINT_MAX_RAD
+    )
     assert grip_closedness_to_finger_joint_rad(1.0) == pytest.approx(
         ROBODOJO_FINGER_JOINT_MAX_RAD
     )
@@ -375,8 +383,14 @@ def test_robodojo_mocked_multi_res_resize_and_closed_loop(
     )
     k_head = np.array([[400.0, 0.0, 320.0], [0.0, 400.0, 240.0], [0.0, 0.0, 1.0]])
     k_wri = np.array([[333.3, 0.0, 320.0], [0.0, 333.3, 180.0], [0.0, 0.0, 1.0]])
-    sess.env = SimpleNamespace(
-        get_obs=lambda env_idx=0: {
+    call_order: list[str] = []
+
+    def _mock_render() -> None:
+        call_order.append("render")
+
+    def _mock_get_obs(env_idx: int = 0) -> dict[str, object]:
+        call_order.append("get_obs")
+        return {
             "vision": {
                 "cam_head": {
                     "color": np.full((480, 640, 4), 120, dtype=np.uint8),
@@ -389,7 +403,11 @@ def test_robodojo_mocked_multi_res_resize_and_closed_loop(
                     "intrinsic_matrix": k_wri,
                 },
             }
-        },
+        }
+
+    sess.env = SimpleNamespace(
+        render=_mock_render,
+        get_obs=_mock_get_obs,
         camera_manager=SimpleNamespace(
             camera_names=[["cam_head", "cam_wrist"]],
             cameras_xform=[
@@ -411,6 +429,7 @@ def test_robodojo_mocked_multi_res_resize_and_closed_loop(
         ),
     )
     ext_f, wri_f = sess.capture_views(need_depth=True)
+    assert call_order == ["render", "get_obs"]
     assert ext_f["rgb"].shape == (360, 640, 3)
     assert wri_f["rgb"].shape == (360, 640, 3)
     assert ext_f["depth_m"].shape == (360, 640)
@@ -554,3 +573,45 @@ def test_robodojo_mocked_multi_res_resize_and_closed_loop(
     assert step_calls[0] == 4
     # 1 initial read + 1 chunk anchor read + 3 intermediate step_obs_buf reads = 5
     assert ee_reads[0] >= 5
+
+
+def test_target_telemetry_list_pre_state_and_nested_check_list() -> None:
+    """Target telemetry handles list[dict] pre_state, nested check_list, and OBB offset."""
+    from evaluations.cross_sim import robodojo_env
+
+    sess = robodojo_env.RoboDojoFR3Session("custom_task", target_hw=None)
+    sess._robot_art = SimpleNamespace(
+        data=SimpleNamespace(
+            root_pos_w=np.array([[0.0, -0.5, 0.765]]),
+            root_quat_w=np.array([[1.0, 0.0, 0.0, 0.0]]),
+        )
+    )
+    # Local OBB centered at (0.0, 0.0, +0.05) to simulate bottom-origin mesh offset.
+    local_verts = np.array([[-0.02, -0.02, 0.02], [0.02, 0.02, 0.08]], dtype=np.float64)
+    lm = SimpleNamespace(
+        get_instance_name=lambda env_idx=0, label=None: (
+            "corkscrew_0" if label == "obj_a" else None
+        ),
+        get_instance_bbox_vertices=lambda inst_name, env_idx=0: local_verts,
+        get_instance_pose=lambda env_idx=0, inst_name=None, relative=True: (
+            (np.array([0.4, 0.0, 0.85]), np.array([1.0, 0.0, 0.0, 0.0]))
+            if relative
+            else (np.array([0.4, -0.5, 0.85]), np.array([1.0, 0.0, 0.0, 0.0]))
+        ),
+    )
+    sess.env = SimpleNamespace(
+        scene_manager=SimpleNamespace(layout_manager=lm),
+        reward_manager=SimpleNamespace(
+            check_list=[[("is_lift", {"label_A": "obj_a"})]],
+            final_check_list=[[]],
+            func_parser=SimpleNamespace(
+                pre_state=[{"corkscrew_0": {"pose": [0.4, 0.0, 0.77, 1, 0, 0, 0]}}]
+            ),
+        ),
+    )
+    sess._cache_target_telemetry_metadata()
+    tel = sess.get_target_telemetry()
+    assert tel["target_inst"] == "corkscrew_0"
+    assert tel["obj_lift_cm"] == pytest.approx(8.0, abs=1e-6)
+    # World OBB center = (0.4, -0.5, 0.90) -> base = (0.4, 0.0, 0.135)
+    np.testing.assert_allclose(tel["obj_center_base"], [0.4, 0.0, 0.135], atol=1e-9)
