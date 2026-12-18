@@ -80,6 +80,10 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
     reproject_s_rel_multiview,
     resolve_primitive_id,
 )
+from rlinf.models.embodiment.rope3d_vla.dp3_baseline import (  # noqa: E402
+    DP3ActionPolicy,
+    DP3Config,
+)
 
 
 def _lat_stats(xs: list[float]) -> dict[str, float | None]:
@@ -264,7 +268,9 @@ class DepthAdapter:
         return ds_out, ns_out, cs_out, (time.perf_counter() - t0) * 1e3
 
 
-def _validate_eval_contract(cfg: RoPE3DVlaConfig, args: argparse.Namespace) -> None:
+def _validate_eval_contract(
+    cfg: RoPE3DVlaConfig | DP3Config, args: argparse.Namespace
+) -> None:
     """Fail fast on incompatible checkpoint, environment, and grounding arguments."""
     is_anchor = cfg.conditioning_mode == "anchor_point"
     if is_anchor != (args.grounding_mode == "anchor_point"):
@@ -323,13 +329,19 @@ class RoPE3DClosedLoopAgent:
             root = ckpt.parent.parent
         else:
             root = ckpt / "actor" if (ckpt / "actor").is_dir() else ckpt
-        cfg = RoPE3DVlaConfig.from_dict(
-            json.loads((root / "config.json").read_text(encoding="utf-8"))
-        )
+        cfg_dict = json.loads((root / "config.json").read_text(encoding="utf-8"))
         w_p = (
             ckpt if ckpt.is_file() else (root / "model_state_dict" / "full_weights.pt")
         )
-        self.model = RoPE3DActionDiT(cfg).to(self.dev).eval()
+        cfg: RoPE3DVlaConfig | DP3Config
+        if cfg_dict.get("model_type") == "DP3ActionPolicy":
+            cfg = DP3Config.from_dict(cfg_dict)
+            self.model: RoPE3DActionDiT | DP3ActionPolicy = (
+                DP3ActionPolicy(cfg).to(self.dev).eval()
+            )
+        else:
+            cfg = RoPE3DVlaConfig.from_dict(cfg_dict)
+            self.model = RoPE3DActionDiT(cfg).to(self.dev).eval()
         sd = torch.load(w_p, map_location="cpu", weights_only=True)
         self.model.load_state_dict(
             {e3m._strip_key(k): v for k, v in sd.items()}, strict=True

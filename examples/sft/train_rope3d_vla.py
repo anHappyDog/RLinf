@@ -40,6 +40,10 @@ from rlinf.models.embodiment.rope3d_vla import (  # noqa: E402
 from rlinf.models.embodiment.rope3d_vla.dataset import (  # noqa: E402
     build_t0_anchor_pool,
 )
+from rlinf.models.embodiment.rope3d_vla.dp3_baseline import (  # noqa: E402
+    DP3ActionPolicy,
+    DP3Config,
+)
 
 _OBS_KEYS = (
     "p_scene",
@@ -116,7 +120,7 @@ def save_checkpoint(
     output_dir: Path,
     step: int,
     model: torch.nn.Module,
-    cfg: RoPE3DVlaConfig,
+    cfg: RoPE3DVlaConfig | DP3Config,
     grounding_mode: str,
     ema: WeightEma | None = None,
     head_profile: VlmHeadProfile | None = None,
@@ -141,7 +145,7 @@ def save_checkpoint(
         "global_step": int(step),
         "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "actor_path": str(actor_dir.resolve()),
-        "model_type": "RoPE3DActionDiT",
+        "model_type": cfg.to_dict()["model_type"],
         "grounding_mode": grounding_mode,
         "ema_decay": float(ema.decay) if ema is not None else 0.0,
     }
@@ -251,37 +255,52 @@ def train(args: argparse.Namespace) -> None:
         if args.spatial_decay_scales_m
         else ()
     )
-    cfg = RoPE3DVlaConfig(
-        dim=args.dim,
-        depth=args.depth,
-        heads=args.heads,
-        text_dim=int(ds.text_dim),
-        action_horizon=int(ds.manifest["action_horizon"]),
-        num_t_samples=args.num_t_samples,
-        max_text_tokens=int(ds.manifest.get("max_text_tokens", 32)),
-        use_rope3d=not bool(args.no_rope3d),
-        use_obs_axes=not bool(args.no_obs_axes),
-        use_prev_delta=not bool(args.no_prev_delta),
-        use_log_rho=not bool(args.no_log_rho),
-        use_dense_mask=use_dense_mask,
-        points_per_role=int(args.points_per_role),
-        local_radius_m=float(args.local_radius_m),
-        spatial_decay_mode=str(args.spatial_decay_mode),
-        spatial_decay_scales_m=scales,
-        dual_center_decay=bool(args.dual_center_decay),
-        bounded_geom=bool(args.bounded_geom),
-        num_registers=int(args.num_registers),
-        use_text_pos=bool(args.use_text_pos),
-        text_ctx_drop_prob=float(args.text_ctx_drop_prob),
-        tie_text_proj=bool(args.tie_text_proj),
-        use_text_rope1d=bool(args.use_text_rope1d),
-        token_salience_mode=str(args.token_salience_mode),
-        text_repr_mode=str(ds.text_repr_mode),
-        text_layer_frac=float(ds.text_layer_frac),
-        echo_prefill=echo_prefill,
-        conditioning_mode="anchor_point" if is_anchor else "visual_firewall",
-    )
-    model: torch.nn.Module = RoPE3DActionDiT(cfg).to(dev)
+    cfg: RoPE3DVlaConfig | DP3Config
+    if args.arch == "dp3":
+        if not is_anchor:
+            raise ValueError("--arch dp3 requires --grounding-mode anchor_point")
+        cfg = DP3Config(
+            action_horizon=int(ds.manifest["action_horizon"]),
+            num_t_samples=args.num_t_samples,
+            points_per_role=int(args.points_per_role),
+            use_log_rho=not bool(args.no_log_rho),
+            use_dense_mask=use_dense_mask,
+            local_radius_m=float(args.local_radius_m),
+            bounded_geom=bool(args.bounded_geom),
+        )
+        model: torch.nn.Module = DP3ActionPolicy(cfg).to(dev)
+    else:
+        cfg = RoPE3DVlaConfig(
+            dim=args.dim,
+            depth=args.depth,
+            heads=args.heads,
+            text_dim=int(ds.text_dim),
+            action_horizon=int(ds.manifest["action_horizon"]),
+            num_t_samples=args.num_t_samples,
+            max_text_tokens=int(ds.manifest.get("max_text_tokens", 32)),
+            use_rope3d=not bool(args.no_rope3d),
+            use_obs_axes=not bool(args.no_obs_axes),
+            use_prev_delta=not bool(args.no_prev_delta),
+            use_log_rho=not bool(args.no_log_rho),
+            use_dense_mask=use_dense_mask,
+            points_per_role=int(args.points_per_role),
+            local_radius_m=float(args.local_radius_m),
+            spatial_decay_mode=str(args.spatial_decay_mode),
+            spatial_decay_scales_m=scales,
+            dual_center_decay=bool(args.dual_center_decay),
+            bounded_geom=bool(args.bounded_geom),
+            num_registers=int(args.num_registers),
+            use_text_pos=bool(args.use_text_pos),
+            text_ctx_drop_prob=float(args.text_ctx_drop_prob),
+            tie_text_proj=bool(args.tie_text_proj),
+            use_text_rope1d=bool(args.use_text_rope1d),
+            token_salience_mode=str(args.token_salience_mode),
+            text_repr_mode=str(ds.text_repr_mode),
+            text_layer_frac=float(ds.text_layer_frac),
+            echo_prefill=echo_prefill,
+            conditioning_mode="anchor_point" if is_anchor else "visual_firewall",
+        )
+        model = RoPE3DActionDiT(cfg).to(dev)
     if args.resume_ckpt:
         sd = torch.load(args.resume_ckpt, map_location="cpu", weights_only=True)
         model.load_state_dict(sd, strict=True)
@@ -460,6 +479,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--shard-size", type=int, default=512)
     ap.add_argument("--action-horizon", type=int, default=8)
     ap.add_argument("--max-text-tokens", type=int, default=32)
+    ap.add_argument("--arch", choices=("rope3d_dit", "dp3"), default="rope3d_dit")
     ap.add_argument("--dim", type=int, default=512)
     ap.add_argument("--depth", type=int, default=10)
     ap.add_argument("--heads", type=int, default=8)
