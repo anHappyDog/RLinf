@@ -412,18 +412,83 @@ class RoboDojoFR3Session:
                 device=self._ik_device,
             )
 
+    def _cleanup_stale_scene_objects(self) -> None:
+        """Relocate and disable descendant colliders on prior rigid/geometry objects.
+
+        CPU ``SceneManager.reload_env_scene`` skips relocating ``rigid`` objects and
+        ``GeometryPrim.disable_collision`` is a no-op when ``CollisionAPI`` lives on
+        descendant USD prims, leaving zero-G ghost colliders on the table.
+        """
+        sm = getattr(self.env, "scene_manager", None)
+        if sm is None:
+            return
+        try:
+            from pxr import Usd, UsdPhysics
+        except ImportError:
+            Usd = UsdPhysics = None
+        stage = getattr(sm, "stage", None)
+        is_cuda = getattr(getattr(sm, "device", None), "type", "cpu") == "cuda"
+        attrs = (
+            ("_geometry_objects",)
+            if is_cuda
+            else ("_rigid_and_dynamic_objects", "_geometry_objects")
+        )
+        for attr in attrs:
+            collections = getattr(sm, attr, None)
+            if not collections or not isinstance(collections, list):
+                continue
+            for obj in list(collections[0].values()):
+                prim_path = getattr(obj, "_prim_path", None)
+                if (
+                    Usd is not None
+                    and UsdPhysics is not None
+                    and stage is not None
+                    and prim_path
+                ):
+                    root_prim = stage.GetPrimAtPath(prim_path)
+                    if root_prim and root_prim.IsValid():
+                        for prim in Usd.PrimRange(root_prim):
+                            if prim.HasAPI(UsdPhysics.CollisionAPI):
+                                UsdPhysics.CollisionAPI(
+                                    prim
+                                ).CreateCollisionEnabledAttr().Set(False)
+                relocate = getattr(obj, "relocate_offscreen", None)
+                if callable(relocate):
+                    relocate()
+
+    def _reset_robot_articulation_state(self) -> None:
+        """Teleport robot articulation back to default joint pose before scene settle."""
+        art = self._robot_art
+        if art is None:
+            rm = getattr(self.env, "robot_manager", None)
+            rkeys = getattr(rm, "robot_key", None) if rm is not None else None
+            if rkeys:
+                art = rkeys[0]
+        if art is None:
+            return
+        data = getattr(art, "data", None)
+        def_pos = getattr(data, "default_joint_pos", None) if data is not None else None
+        def_vel = getattr(data, "default_joint_vel", None) if data is not None else None
+        if def_pos is None or def_vel is None:
+            return
+        if callable(getattr(art, "set_joint_position_target", None)):
+            art.set_joint_position_target(def_pos.clone())
+        if callable(getattr(art, "set_joint_velocity_target", None)):
+            art.set_joint_velocity_target(def_vel.clone())
+        if callable(getattr(art, "write_joint_state_to_sim", None)):
+            art.write_joint_state_to_sim(def_pos.clone(), def_vel.clone())
+
     def reset_episode(self, seed: int) -> dict[str, Any]:
-        """Reset to saved Eval_Layout ``seed`` with bounded ``UnStableError`` settle retry."""
+        """Reset to saved Eval_Layout ``seed`` with ghost-collider cleanup and retry."""
         from utils.cluttered_generator import UnStableError
 
         base_seed = int(seed)
-        used_seed = base_seed
         last_err: Exception | None = None
-        for attempt in range(self.max_reset_retries):
-            cand_seed = base_seed + 1000 * attempt
+        for _ in range(self.max_reset_retries):
+            self._cleanup_stale_scene_objects()
+            self._reset_robot_articulation_state()
             try:
-                self.env.reset(seed=cand_seed)
-                used_seed = cand_seed
+                self.env.reset(seed=base_seed)
                 last_err = None
                 break
             except UnStableError as exc:
@@ -441,7 +506,7 @@ class RoboDojoFR3Session:
             self.prompt = str(
                 self.env.obs_manager.desc_manager.get_one_description()[0]
             )
-        return {"prompt": self.prompt, "seed": used_seed}
+        return {"prompt": self.prompt, "seed": base_seed}
 
     def _root_pose_w(self) -> tuple[np.ndarray, np.ndarray]:
         return _np64(self._robot_art.data.root_pos_w[0]).reshape(3), _np64(

@@ -786,7 +786,7 @@ def test_robolab_single_seeded_reset_camera_cache_and_no_render_step() -> None:
         def compute(self) -> torch.Tensor:
             return self.terminated | self.time_outs
 
-    reset_hooks: list[tuple[str, int]] = []
+    hook_events: list[str] = []
     fake_env = types.SimpleNamespace(
         device="cpu",
         cfg=types.SimpleNamespace(decimation=4),
@@ -811,10 +811,11 @@ def test_robolab_single_seeded_reset_camera_cache_and_no_render_step() -> None:
         reward_manager=types.SimpleNamespace(compute=lambda dt: torch.zeros(1)),
         recorder_manager=types.SimpleNamespace(
             record_pre_step=lambda: None,
-            record_pre_reset=lambda ids: reset_hooks.append(("pre", len(ids))),
-            record_post_reset=lambda ids: reset_hooks.append(("post", len(ids))),
-            record_post_step=lambda: post_step_calls.__setitem__(
-                0, post_step_calls[0] + 1
+            record_pre_reset=lambda ids: hook_events.append(f"pre_reset:{len(ids)}"),
+            record_post_reset=lambda ids: hook_events.append(f"post_reset:{len(ids)}"),
+            record_post_step=lambda: (
+                post_step_calls.__setitem__(0, post_step_calls[0] + 1)
+                or hook_events.append("post_step")
             ),
         ),
         command_manager=types.SimpleNamespace(compute=lambda dt: None),
@@ -822,14 +823,14 @@ def test_robolab_single_seeded_reset_camera_cache_and_no_render_step() -> None:
         observation_manager=types.SimpleNamespace(
             compute=lambda update_history=False: {"flushed": True}
         ),
-        _reset_idx=lambda _ids: None,
+        _reset_idx=lambda ids: hook_events.append(f"reset_idx:{len(ids)}"),
         reset_eval_state=lambda: None,
         reset=lambda seed=None: (reset_calls.append(seed) or {"seed": seed}, {}),
         step=lambda _act: (
             env_step_calls.__setitem__(0, env_step_calls[0] + 1) or {"rendered": True},
             torch.zeros(1),
-            torch.tensor([False]),
-            torch.tensor([False]),
+            fake_env.termination_manager.terminated,
+            fake_env.termination_manager.time_outs,
             {},
         ),
     )
@@ -879,8 +880,44 @@ def test_robolab_single_seeded_reset_camera_cache_and_no_render_step() -> None:
     assert int(fake_env.episode_length_buf[0].item()) == 2
     assert fake_env._sim_step_counter == 8
 
-    # 4) Early termination on render=False triggers record_pre_reset & record_post_reset.
+    # 4) Early termination on render=False records post_step STRICTLY BEFORE
+    # pre_reset -> reset_idx -> post_reset, honors all_terminated on ep_len<=2
+    # artifact auto-resets, and invalidates camera caches.
+    hook_events.clear()
+    fake_env._frozen_envs = torch.tensor([False])
+    fake_env.all_terminated = False
     fake_env.termination_manager.terminated = torch.tensor([True])
+    _, done_artifact = sess.step_action(chunk[0], render=False)
+    assert done_artifact is False
+    assert post_step_calls[0] == 3
+    assert hook_events == ["post_step", "pre_reset:1", "reset_idx:1", "post_reset:1"]
+    assert sess._cached_intrinsics == {}
+    assert sess._cached_ext_c2b is None
+    sess.capture_camera_views(img_obs)
+    assert intr_reads == {"over_shoulder_left_camera": 3, "wrist_cam": 3}
+    assert ext_pose_reads[0] == 3
+
+    # render=True artifact auto-reset also returns done=False and invalidates caches.
+    _, done_render_artifact = sess.step_action(chunk[0], render=True)
+    assert done_render_artifact is False
+    assert sess._cached_intrinsics == {}
+    assert sess._cached_ext_c2b is None
+
+    hook_events.clear()
+    fake_env.all_terminated = True
     _, done_early = sess.step_action(chunk[0], render=False)
     assert done_early is True
-    assert reset_hooks == [("pre", 1), ("post", 1)]
+    assert post_step_calls[0] == 4
+    assert hook_events == ["post_step", "pre_reset:1", "reset_idx:1", "post_reset:1"]
+
+    # Fallback when _frozen_envs is absent trusts raw terminated/truncated flags.
+    delattr(fake_env, "_frozen_envs")
+    fake_env.all_terminated = False
+    assert (
+        sess._is_episode_done(fake_env, torch.tensor([True]), torch.tensor([False]))
+        is True
+    )
+    assert (
+        sess._is_episode_done(fake_env, torch.tensor([False]), torch.tensor([False]))
+        is False
+    )

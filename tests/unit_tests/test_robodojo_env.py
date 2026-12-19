@@ -733,10 +733,10 @@ def test_robodojo_strip_depth_annotators_and_start_failure_cleanup(
     assert sess.env is None
 
 
-def test_robodojo_reset_retry_varies_seed_reuses_ik_and_ramped_single_dls(
+def test_robodojo_reset_retry_preserves_seed_cleans_ghosts_and_reuses_ik(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Retry varies seed+attempt, reuses IK controller, and ramps/settles with capped v_ee."""
+    """Retry preserves Eval_Layout seed, cleans ghost colliders, and reuses IK controller."""
     import sys
     import types
 
@@ -784,18 +784,83 @@ def test_robodojo_reset_retry_varies_seed_reuses_ik_and_ramped_single_dls(
     reset_seeds: list[int] = []
 
     def _fake_reset(*, seed: int) -> None:
+        if seed >= 55:
+            raise ValueError(f"Seed {seed} not found in seed list.")
         reset_seeds.append(seed)
         if len(reset_seeds) == 1:
             raise _FakeUnStableError("unstable layout")
 
     jac = torch.zeros((1, 3, 6, 14), dtype=torch.float32)
     jac[0, 0, :6, 6:12] = torch.eye(6, dtype=torch.float32)
+    joint_teleports = [0]
+    stale_relocated = [0]
+    geom_relocated = [0]
+    stale_phys_disabled = [0]
+    disabled_colliders: list[str] = []
+
+    class _FakePrim:
+        def __init__(
+            self, path: str, *, has_collision: bool, children: list[_FakePrim] = ()
+        ) -> None:
+            self.path = path
+            self.has_collision = has_collision
+            self.children = list(children)
+
+        def IsValid(self) -> bool:
+            return True
+
+        def HasAPI(self, api: object) -> bool:
+            return api is _FakeCollisionAPI and self.has_collision
+
+    class _FakeCollisionAPI:
+        def __init__(self, prim: _FakePrim) -> None:
+            self._prim = prim
+
+        def CreateCollisionEnabledAttr(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                Set=lambda val: disabled_colliders.append(f"{self._prim.path}:{val}")
+            )
+
+    def _prim_range(root: _FakePrim) -> list[_FakePrim]:
+        out = [root]
+        for ch in root.children:
+            out.extend(_prim_range(ch))
+        return out
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pxr",
+        types.SimpleNamespace(
+            Usd=types.SimpleNamespace(PrimRange=_prim_range),
+            UsdPhysics=types.SimpleNamespace(CollisionAPI=_FakeCollisionAPI),
+        ),
+    )
+
+    prims_by_path = {
+        "/World/env_0/stale_obj": _FakePrim(
+            "/World/env_0/stale_obj",
+            has_collision=False,
+            children=[
+                _FakePrim("/World/env_0/stale_obj/mesh_0", has_collision=True),
+            ],
+        ),
+        "/World/env_0/geom_obj": _FakePrim(
+            "/World/env_0/geom_obj",
+            has_collision=False,
+            children=[
+                _FakePrim("/World/env_0/geom_obj/col_0", has_collision=True),
+            ],
+        ),
+    }
+    fake_stage = SimpleNamespace(GetPrimAtPath=lambda p: prims_by_path.get(p))
 
     class _FakeArt:
         body_names = ["base_link", "left_inner_finger", "right_inner_finger"]
         is_fixed_base = False
         data = SimpleNamespace(
             joint_pos=torch.zeros((1, 8), dtype=torch.float32),
+            default_joint_pos=torch.zeros((1, 8), dtype=torch.float32),
+            default_joint_vel=torch.zeros((1, 8), dtype=torch.float32),
             root_pos_w=torch.zeros((1, 3), dtype=torch.float32),
             root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
             body_pos_w=torch.tensor(
@@ -814,16 +879,38 @@ def test_robodojo_reset_retry_varies_seed_reuses_ik_and_ramped_single_dls(
         root_physx_view = SimpleNamespace(get_jacobians=lambda: jac)
 
         def set_joint_position_target(
-            self, val: torch.Tensor, joint_ids: list[int]
+            self, val: torch.Tensor, joint_ids: list[int] | None = None
         ) -> None:
-            if len(joint_ids) == 7:
+            if joint_ids is not None and len(joint_ids) == 7:
                 pos_targets.append(val.clone())
 
         def set_joint_velocity_target(
-            self, val: torch.Tensor, joint_ids: list[int]
+            self, val: torch.Tensor, joint_ids: list[int] | None = None
         ) -> None:
-            del joint_ids
-            vel_targets.append(val.clone())
+            if joint_ids is not None:
+                vel_targets.append(val.clone())
+
+        def write_joint_state_to_sim(
+            self, pos: torch.Tensor, vel: torch.Tensor
+        ) -> None:
+            del pos, vel
+            joint_teleports[0] += 1
+
+    stale_obj = SimpleNamespace(
+        relocate_offscreen=lambda: stale_relocated.__setitem__(
+            0, stale_relocated[0] + 1
+        ),
+        _rigid_prim_view=SimpleNamespace(
+            disable_rigid_body_physics=lambda: stale_phys_disabled.__setitem__(
+                0, stale_phys_disabled[0] + 1
+            )
+        ),
+        _prim_path="/World/env_0/stale_obj",
+    )
+    geom_obj = SimpleNamespace(
+        relocate_offscreen=lambda: geom_relocated.__setitem__(0, geom_relocated[0] + 1),
+        _prim_path="/World/env_0/geom_obj",
+    )
 
     art = _FakeArt()
     robot_meta = SimpleNamespace(
@@ -871,7 +958,13 @@ def test_robodojo_reset_retry_varies_seed_reuses_ik_and_ramped_single_dls(
         obs_manager=SimpleNamespace(
             instruction=["Pick cube"], get_obs=_obs_mgr_get_obs
         ),
-        scene_manager=SimpleNamespace(layout_manager=SimpleNamespace()),
+        scene_manager=SimpleNamespace(
+            layout_manager=SimpleNamespace(),
+            device=torch.device("cpu"),
+            stage=fake_stage,
+            _rigid_and_dynamic_objects=[{"stale": stale_obj}],
+            _geometry_objects=[{"geom": geom_obj}],
+        ),
         camera_manager=SimpleNamespace(
             camera_names=[["cam_head", "cam_wrist"]],
             cameras_xform=[
@@ -898,11 +991,40 @@ def test_robodojo_reset_retry_varies_seed_reuses_ik_and_ramped_single_dls(
     )
 
     info1 = sess.reset_episode(10)
-    assert reset_seeds == [10, 1010]
-    assert info1["seed"] == 1010
+    assert reset_seeds == [10, 10]
+    assert info1["seed"] == 10
+    assert stale_relocated[0] == 2
+    assert geom_relocated[0] == 2
+    assert stale_phys_disabled[0] == 0  # must never trigger eDISABLE_SIMULATION
+    assert disabled_colliders == [
+        "/World/env_0/stale_obj/mesh_0:False",
+        "/World/env_0/geom_obj/col_0:False",
+        "/World/env_0/stale_obj/mesh_0:False",
+        "/World/env_0/geom_obj/col_0:False",
+    ]
+    assert joint_teleports[0] == 2
     assert ik_builds[0] == 1
     sess.reset_episode(20)
     assert ik_builds[0] == 1  # DifferentialIKController reused across resets
+
+    # CUDA scene_manager reuses rigid bodies across episodes -> only cleans geometry objects.
+    sess.env.scene_manager.device = torch.device("cuda")
+    disabled_colliders.clear()
+    stale_before, geom_before = stale_relocated[0], geom_relocated[0]
+    sess._cleanup_stale_scene_objects()
+    assert stale_relocated[0] == stale_before
+    assert geom_relocated[0] == geom_before + 1
+    assert disabled_colliders == ["/World/env_0/geom_obj/col_0:False"]
+    sess.env.scene_manager.device = torch.device("cpu")
+
+    # Exhausting max_reset_retries re-raises UnStableError.
+    orig_reset = sess.env.reset
+    sess.env.reset = lambda *, seed: (_ for _ in ()).throw(
+        _FakeUnStableError("persistent unstable")
+    )
+    with pytest.raises(_FakeUnStableError, match="persistent unstable"):
+        sess.reset_episode(30)
+    sess.env.reset = orig_reset
 
     # Direct obs_manager read renders once when need_depth=False (no double render/deepcopy).
     sess.capture_views(need_depth=False)

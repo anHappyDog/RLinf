@@ -385,6 +385,8 @@ class RoboLabSession:
         rew_mgr = getattr(env, "reward_manager", None)
         if rew_mgr is not None:
             env.reward_buf = rew_mgr.compute(dt=env.step_dt)
+        if rec_mgr is not None:
+            rec_mgr.record_post_step()
         reset_env_ids = env.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_env_ids) > 0:
             if rec_mgr is not None and callable(
@@ -396,8 +398,6 @@ class RoboLabSession:
                 getattr(rec_mgr, "record_post_reset", None)
             ):
                 rec_mgr.record_post_reset(reset_env_ids)
-        if rec_mgr is not None:
-            rec_mgr.record_post_step()
         cmd_mgr = getattr(env, "command_manager", None)
         if cmd_mgr is not None:
             cmd_mgr.compute(dt=env.step_dt)
@@ -406,12 +406,21 @@ class RoboLabSession:
             evt_mgr, "available_modes", ()
         ):
             evt_mgr.apply(mode="interval", dt=env.step_dt)
-        done = bool(
-            getattr(env, "all_terminated", False)
-            or bool(env.reset_terminated[0].item())
-            or bool(env.reset_time_outs[0].item())
-        )
+        done = self._is_episode_done(env, env.reset_terminated, env.reset_time_outs)
+        if not done and len(reset_env_ids) > 0:
+            self._clear_episode_camera_cache()
         return {}, done
+
+    @staticmethod
+    def _is_episode_done(env: Any, terminated: Any, truncated: Any) -> bool:
+        """Honor ``RobolabEnv.all_terminated`` so ``ep_len <= 2`` artifact resets continue."""
+        if hasattr(env, "_frozen_envs") and hasattr(env, "all_terminated"):
+            return bool(env.all_terminated)
+        return bool(
+            getattr(env, "all_terminated", False)
+            or bool(terminated[0].item())
+            or bool(truncated[0].item())
+        )
 
     def step_action(
         self, action_8d: np.ndarray, *, render: bool = True
@@ -432,11 +441,9 @@ class RoboLabSession:
         if not render and self._supports_no_render_step(self.env):
             return self._step_no_render(act_t)
         obs, _, terminated, truncated, _ = self.env.step(act_t)
-        done = bool(
-            getattr(self.env, "all_terminated", False)
-            or bool(terminated[0].item())
-            or bool(truncated[0].item())
-        )
+        done = self._is_episode_done(self.env, terminated, truncated)
+        if not done and (bool(terminated[0].item()) or bool(truncated[0].item())):
+            self._clear_episode_camera_cache()
         return obs, done
 
     def step_chunk(self, actions_hd: np.ndarray) -> tuple[dict[str, Any], bool, int]:
