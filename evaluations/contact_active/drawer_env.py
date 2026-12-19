@@ -157,6 +157,18 @@ def _intrinsics_matrix(fx: float, fy: float, cx: float, cy: float) -> np.ndarray
     )
 
 
+def _is_drawer_blocked(obs: dict[str, np.ndarray]) -> bool:
+    """Detect drawer contact-blocked state from last valid history entry."""
+    hist_valid = np.asarray(obs["hist_valid"], dtype=bool)
+    valid_idx = np.flatnonzero(hist_valid)
+    if valid_idx.size == 0:
+        return False
+    last = obs["hist_feat"][int(valid_idx[-1])]
+    e_norm_m = float(np.linalg.norm(last[6:9]))
+    rho = float(last[12])
+    return (e_norm_m > 0.004) and (rho < 0.40)
+
+
 def drawer_candidate_branch_actions() -> np.ndarray:
     """Return K=7 unprivileged EE-local continuous 4D candidate branch actions.
 
@@ -463,6 +475,7 @@ class MuJoCoDrawerContactEnv:
             local_radius_m=self.local_radius_m,
             n_local=self.n_local,
             global_grid_hw=self.global_grid_hw,
+            compute_surface_centroid=False,
         )
         pts_base = fov["pts_ee"][:, :3].astype(np.float64) @ r_ee_base.T + p_ee_base
         return fov, pts_base, p_ee_base, r_ee_base, grip_w
@@ -729,8 +742,9 @@ class MuJoCoDrawerContactEnv:
 
         ee_start = self._emb.get_ee_pose(self._world)
         p_start_w = ee_start.pos.astype(np.float64).copy()
-        p_start_base, r_start_base, _ = self._ee_base_pose()
-        u_cmd_base = r_start_base @ u_cmd_ee
+        p_start_base, _, _ = self._ee_base_pose()
+        r_hold_base = self._world_to_base[:3, :3] @ self._hold_rot_w
+        u_cmd_base = r_hold_base @ u_cmd_ee
 
         # Apply episode controller compliance DR to physical target displacement.
         u_exec_w = self._hold_rot_w @ (u_cmd_ee * self._compliance_gain)
@@ -817,7 +831,7 @@ class MuJoCoDrawerContactEnv:
         terminated = bool(success)
         truncated = (not terminated) and (self._step_count >= self.max_steps)
 
-        dx_real_ee = r_start_base.T @ dx_real_base
+        dx_real_ee = r_hold_base.T @ dx_real_base
         e_ee = u_cmd_ee - dx_real_ee
         obs = self._build_obs(fov, r_ee_base, grip_w)
         self._last_obs = {k: v.copy() for k, v in obs.items()}
@@ -827,6 +841,7 @@ class MuJoCoDrawerContactEnv:
             "step": self._step_count,
             "slide_delta_m": slide_delta_m,
             "slide_delta_mm": round(slide_delta_m * 1000.0, 2),
+            "made_progress": bool(delta_q > 1e-3),
             "success": success,
             "bilateral_handle_contact": bilateral,
             "ee_to_handle_mm": round(ee_h_dist * 1000.0, 2),
@@ -911,6 +926,14 @@ class MuJoCoDrawerContactEnv:
     def candidate_branch_actions() -> np.ndarray:
         """Return K=7 structured unprivileged 4D EE-local branch actions."""
         return drawer_candidate_branch_actions()
+
+    def lookahead_action(self) -> np.ndarray:
+        """Return closed-gripper pull follow-up action for 2-step lookahead."""
+        return np.array([0.0, 0.0, -1.0, 1.0], dtype=np.float32)
+
+    def is_blocked(self, obs: dict[str, np.ndarray]) -> bool:
+        """Detect drawer contact-blocked state (`|e| > 4 mm` and `rho < 0.40`)."""
+        return _is_drawer_blocked(obs)
 
 
 def _set_libero_all_camera_rendering(env: Any, enabled: bool) -> None:
@@ -1121,6 +1144,7 @@ class LiberoDrawerContactEnv:
             local_radius_m=self.local_radius_m,
             n_local=self.n_local,
             global_grid_hw=self.global_grid_hw,
+            compute_surface_centroid=False,
         )
         pts_base = fov["pts_ee"][:, :3].astype(np.float64) @ r_ee_base.T + p_ee_base
         return fov, pts_base, p_ee_base, r_ee_base, grip_w
@@ -1306,10 +1330,12 @@ class LiberoDrawerContactEnv:
         u_cmd_ee = a[:3] * self.max_step_m
         closedness = float(0.5 * (a[3] + 1.0))
 
-        p_start_w, _, p_start_base, r_start_base, _ = self._ee_world_and_base_pose(
-            self._raw_obs
-        )
-        u_cmd_base = r_start_base @ u_cmd_ee
+        p_start_w, _, p_start_base, _, _ = self._ee_world_and_base_pose(self._raw_obs)
+        sim = self.env.env.sim
+        base_bid = int(sim.model.body_name2id("robot0_base"))
+        base_rot = sim.data.body_xmat[base_bid].reshape(3, 3).astype(np.float64)
+        r_hold_base = base_rot.T @ self._hold_rot_d18_w
+        u_cmd_base = r_hold_base @ u_cmd_ee
         p_tgt_w = p_start_w + self._hold_rot_d18_w @ u_cmd_ee
 
         n_interp = max(1, self.substeps - 2)
@@ -1378,7 +1404,7 @@ class LiberoDrawerContactEnv:
         terminated = success
         truncated = (not terminated) and (self._step_count >= self.max_steps)
 
-        dx_real_ee = r_start_base.T @ dx_real_base
+        dx_real_ee = r_hold_base.T @ dx_real_base
         e_ee = u_cmd_ee - dx_real_ee
         obs = self._build_obs(fov, r_ee_base, grip_w)
         self._last_obs = {k: v.copy() for k, v in obs.items()}
@@ -1390,6 +1416,7 @@ class LiberoDrawerContactEnv:
             "step": self._step_count,
             "pull_dist_m": pull_m,
             "pull_dist_mm": round(pull_m * 1000.0, 2),
+            "made_progress": bool(delta_q > 1e-3),
             "success": success,
             "bilateral_handle_contact": bilateral,
             "ee_to_handle_mm": round(ee_h_dist * 1000.0, 2),
@@ -1484,3 +1511,11 @@ class LiberoDrawerContactEnv:
     def candidate_branch_actions() -> np.ndarray:
         """Return K=7 structured unprivileged 4D EE-local branch actions."""
         return drawer_candidate_branch_actions()
+
+    def lookahead_action(self) -> np.ndarray:
+        """Return closed-gripper pull follow-up action for 2-step lookahead."""
+        return np.array([0.0, 0.0, -1.0, 1.0], dtype=np.float32)
+
+    def is_blocked(self, obs: dict[str, np.ndarray]) -> bool:
+        """Detect drawer contact-blocked state (`|e| > 4 mm` and `rho < 0.40`)."""
+        return _is_drawer_blocked(obs)

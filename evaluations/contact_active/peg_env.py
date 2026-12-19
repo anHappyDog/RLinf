@@ -176,7 +176,8 @@ class PegInsertionContactEnv:
 
         self.env = gym.make(
             "PegInsertionSide-v1",
-            obs_mode="rgbd",
+            obs_mode="depth",
+            reward_mode="none",
             control_mode="pd_ee_delta_pose",
             robot_uids="panda_wristcam",
             sim_backend="cpu",
@@ -192,6 +193,8 @@ class PegInsertionContactEnv:
         self._hidden_dz_m = 0.0
         self._peg_friction = DEFAULT_FRICTION
         self._box_friction = DEFAULT_FRICTION
+        self._applied_peg_friction: float | None = None
+        self._applied_box_friction: float | None = None
         self._gain_scale = 1.0
         self._step_scale = 1.0
         self._prev_progress_m = 0.0
@@ -207,6 +210,22 @@ class PegInsertionContactEnv:
 
     def close(self) -> None:
         self.env.close()
+
+    def _step_physics(self, act: np.ndarray) -> None:
+        """Advance physics one control step without observation/reward overhead."""
+        eu = self.env.unwrapped
+        eu._step_action(act)
+        eu._elapsed_steps += 1
+
+    def _apply_friction(self, peg_friction: float, box_friction: float) -> None:
+        """Apply peg/box friction only when values differ from cached PhysX state."""
+        eu = self.env.unwrapped
+        if self._applied_peg_friction != peg_friction:
+            _set_actor_friction(eu.peg, peg_friction)
+            self._applied_peg_friction = peg_friction
+        if self._applied_box_friction != box_friction:
+            _set_actor_friction(eu.box, box_friction)
+            self._applied_box_friction = box_friction
 
     def _ee_base_pose(self) -> tuple[np.ndarray, np.ndarray, float]:
         p_w, r_w, _, grip_w, rp_w, rr_w = ms._get_ms_state(self.env)
@@ -251,6 +270,7 @@ class PegInsertionContactEnv:
             local_radius_m=self.local_radius_m,
             n_local=self.n_local,
             global_grid_hw=self.global_grid_hw,
+            compute_surface_centroid=False,
         )
         pts_base = fov["pts_ee"][:, :3].astype(np.float64) @ r_ee_base.T + p_ee_base
         return fov, pts_base, p_ee_base, r_ee_base, grip_w
@@ -287,7 +307,11 @@ class PegInsertionContactEnv:
         peg_len = float(eu.peg_half_sizes[0, 0].item())
         peg_rad = float(eu.peg_half_sizes[0, 1].item())
         hole_rad = float(eu.box_hole_radii[0].item())
-        progress_m = float(head_at_hole[0] - (-peg_len))
+        in_hole_face = (
+            abs(float(head_at_hole[1])) <= hole_rad + 0.008
+            and abs(float(head_at_hole[2])) <= hole_rad + 0.008
+        )
+        progress_m = float(head_at_hole[0] - (-peg_len)) if in_hole_face else 0.0
         is_grasping = bool(eu.agent.is_grasping(eu.peg, max_angle=60).item())
         success = bool(ev["success"].item())
         return {
@@ -331,7 +355,7 @@ class PegInsertionContactEnv:
                 max_step_pos=speed,
                 max_step_rot=0.09,
             )
-            self.env.step(act)
+            self._step_physics(act)
             if float(np.linalg.norm(dp_w)) < pos_tol and (
                 float(np.linalg.norm(rv_w)) < rot_tol
             ):
@@ -392,7 +416,7 @@ class PegInsertionContactEnv:
             act = _delta_world_to_ms_action(
                 self.env, dp_cmd, rv_cmd, 1.0, max_step_pos=speed, max_step_rot=0.08
             )
-            self.env.step(act)
+            self._step_physics(act)
         return int_pos, int_rot
 
     def reset(
@@ -441,12 +465,14 @@ class PegInsertionContactEnv:
             self._hidden_dz_m = dz_sign * float(rng.uniform(dz_lo, dz_hi)) / 1000.0
 
         eu = self.env.unwrapped
-        orig_obs_mode = getattr(eu, "_obs_mode", "rgbd")
+        orig_obs_mode = getattr(eu, "_obs_mode", "depth")
         try:
             eu._obs_mode = "none"
             self.env.reset(seed=self._seed)
+            self._applied_peg_friction = None
+            self._applied_box_friction = None
             for _ in range(4):
-                self.env.step(np.array([0, 0, 0, 0, 0, 0, 1.0], dtype=np.float32))
+                self._step_physics(np.array([0, 0, 0, 0, 0, 0, 1.0], dtype=np.float32))
 
             peg_len = float(eu.peg_half_sizes[0, 0].item())
             t_peg0 = _pose_to_mat(eu.peg.pose)
@@ -481,7 +507,7 @@ class PegInsertionContactEnv:
                 act = _delta_world_to_ms_action(
                     self.env, dp_w, rv_w, 1.0, max_step_pos=0.005, max_step_rot=0.05
                 )
-                self.env.step(act)
+                self._step_physics(act)
             self._move_tcp_to(
                 grasp_pos_w + np.array([0.0, 0.0, 0.10]),
                 grasp_rot_w,
@@ -523,8 +549,7 @@ class PegInsertionContactEnv:
                 self._box_friction = DEFAULT_FRICTION
                 self._gain_scale = 1.0
                 self._step_scale = 1.0
-            _set_actor_friction(eu.peg, self._peg_friction)
-            _set_actor_friction(eu.box, self._box_friction)
+            self._apply_friction(self._peg_friction, self._box_friction)
 
             # Hold 6 settling steps while calibrating static gravity-sag feedforward.
             p_hold, r_hold, _, _, _, _ = ms._get_ms_state(self.env)
@@ -546,13 +571,13 @@ class PegInsertionContactEnv:
                     max_step_pos=0.012 * self._step_scale,
                     max_step_rot=0.05,
                 )
-                self.env.step(act)
+                self._step_physics(act)
             self._hold_bias_pos_w = bias_p
             self._hold_bias_rot_w = bias_r
         finally:
             eu._obs_mode = orig_obs_mode
 
-        raw_obs = eu.get_obs()
+        raw_obs = eu.get_obs(info={})
         self._history.reset()
         self._step_count = 0
         fov, pts_base, p_ee_base, r_ee_base, grip_w = self._render_foveation(raw_obs)
@@ -619,28 +644,23 @@ class PegInsertionContactEnv:
         max_sub_pos = 0.012 * self._step_scale
 
         eu = self.env.unwrapped
-        orig_obs_mode = getattr(eu, "_obs_mode", "rgbd")
-        try:
-            eu._obs_mode = "none"
-            for wp_ee in waypoints_ee:
-                p_tgt_w = p_start_w + r_start_w @ wp_ee
-                p_cur, r_cur, _, _, _, _ = ms._get_ms_state(self.env)
-                dp_e = p_tgt_w - p_cur
-                rv_e = Rotation.from_matrix(self._hold_rot_w @ r_cur.T).as_rotvec()
-                act = _delta_world_to_ms_action(
-                    self.env,
-                    dp_e * pos_gain + self._hold_bias_pos_w,
-                    rv_e * rot_gain + self._hold_bias_rot_w,
-                    1.0,
-                    max_step_pos=max_sub_pos,
-                    max_step_rot=0.05,
-                )
-                self.env.step(act)
-        finally:
-            eu._obs_mode = orig_obs_mode
+        for wp_ee in waypoints_ee:
+            p_tgt_w = p_start_w + r_start_w @ wp_ee
+            p_cur, r_cur, _, _, _, _ = ms._get_ms_state(self.env)
+            dp_e = p_tgt_w - p_cur
+            rv_e = Rotation.from_matrix(self._hold_rot_w @ r_cur.T).as_rotvec()
+            act = _delta_world_to_ms_action(
+                self.env,
+                dp_e * pos_gain + self._hold_bias_pos_w,
+                rv_e * rot_gain + self._hold_bias_rot_w,
+                1.0,
+                max_step_pos=max_sub_pos,
+                max_step_rot=0.05,
+            )
+            self._step_physics(act)
 
         self._step_count += 1
-        raw_obs = eu.get_obs()
+        raw_obs = eu.get_obs(info={})
         fov, pts_base, p_ee_base, r_ee_base, grip_w = self._render_foveation(raw_obs)
 
         dx_real_base = p_ee_base - p_start_base
@@ -698,6 +718,7 @@ class PegInsertionContactEnv:
                 "e_norm_mm": float(np.linalg.norm(e_ee) * 1000.0),
                 "surf_shift_ee_mm": [float(v * 1000.0) for v in dp_surf_ee],
                 "surf_shift_valid": bool(surf_valid),
+                "made_progress": bool(delta_prog > 1e-4),
             }
         )
 
@@ -755,8 +776,7 @@ class PegInsertionContactEnv:
         self._box_friction = float(snap["box_friction"])
         self._gain_scale = float(snap["gain_scale"])
         self._step_scale = float(snap["step_scale"])
-        _set_actor_friction(eu.peg, self._peg_friction)
-        _set_actor_friction(eu.box, self._box_friction)
+        self._apply_friction(self._peg_friction, self._box_friction)
 
         self._prev_progress_m = float(snap["prev_progress_m"])
         self._hold_rot_w = snap["hold_rot_w"].copy()
@@ -823,3 +843,18 @@ class PegInsertionContactEnv:
             ],
             dtype=np.float32,
         )
+
+    def lookahead_action(self) -> np.ndarray:
+        """Return axial forward-push follow-up action for 2-step lookahead."""
+        return np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    def is_blocked(self, obs: dict[str, np.ndarray]) -> bool:
+        """Detect peg contact-blocked state (`|e| > 2 mm` and `rho < 0.45`)."""
+        hist_valid = np.asarray(obs["hist_valid"], dtype=bool)
+        valid_idx = np.flatnonzero(hist_valid)
+        if valid_idx.size == 0:
+            return False
+        last = obs["hist_feat"][int(valid_idx[-1])]
+        e_norm_m = float(np.linalg.norm(last[6:9]))
+        rho = float(last[12])
+        return (e_norm_m > 0.002) and (rho < 0.45)

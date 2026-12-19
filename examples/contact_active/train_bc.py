@@ -184,7 +184,9 @@ def main() -> None:
     args = parse_args()
     t0 = time.monotonic()
     set_seed(args.seed)
-    device = torch.device(args.device)
+    device = torch.device(
+        args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu"
+    )
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     use_history = args.method == "b2"
@@ -269,9 +271,14 @@ def main() -> None:
         "wall_time_s": wall_s,
     }
     write_json(args.out_dir / "metrics.json", metrics)
+    sign_str = (
+        f" (+/-)={eval_res['sign_pos_sr']:.2f}/{eval_res['sign_neg_sr']:.2f}"
+        if args.task == "peg"
+        else ""
+    )
     print(
         f"[BC {args.method}] done in {wall_s:.1f}s | "
-        f"eval_sr={eval_res['success_rate']:.3f} "
+        f"eval_sr={eval_res['success_rate']:.3f}{sign_str} "
         f"mean_ret={eval_res['mean_return']:.3f}",
         flush=True,
     )

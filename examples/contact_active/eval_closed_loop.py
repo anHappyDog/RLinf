@@ -43,7 +43,10 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument("--num-episodes", type=int, default=30)
     p.add_argument("--seed-start", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=0)
     p.add_argument("--use-q-guided", action="store_true")
+    p.add_argument("--n-random", type=int, default=0)
+    p.add_argument("--noise-std", type=float, default=0.25)
     p.add_argument("--kp", type=float, default=150.0)
     p.add_argument("--yaw-perturb-deg", type=float, default=0.0)
     p.add_argument("--offset-min-mm", type=float, default=4.0)
@@ -83,6 +86,10 @@ def _print_summary(payload: dict[str, Any]) -> None:
             [
                 ("offset_range_mm", str(payload["offset_range_mm"])),
                 ("dz_max_mm", f"{payload['dz_max_mm']:.2f}"),
+                (
+                    "sign_sr (+ / -)",
+                    f"{payload['sign_pos_sr']:.4f} / {payload['sign_neg_sr']:.4f}",
+                ),
                 ("initial_probe_rate", f"{payload['initial_probe_rate']:.4f}"),
                 (
                     "post_block_recovery",
@@ -123,6 +130,7 @@ def _print_summary(payload: dict[str, Any]) -> None:
 
 def main() -> None:
     args = _parse_args()
+    common.set_seed(args.seed)
     device = torch.device(
         args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu"
     )
@@ -135,6 +143,11 @@ def main() -> None:
         )
 
     seeds = list(range(args.seed_start, args.seed_start + args.num_episodes))
+    gen = (
+        torch.Generator(device=device).manual_seed(args.seed)
+        if args.n_random > 0
+        else None
+    )
     env = common.make_env(
         args.task,
         randomize_physics=args.randomize_physics,
@@ -150,10 +163,13 @@ def main() -> None:
             device,
             seeds=seeds,
             use_q_guided=args.use_q_guided,
+            n_random=args.n_random,
+            noise_std=args.noise_std,
             hidden_offset_range_mm=(args.offset_min_mm, args.offset_max_mm),
             dz_offset_range_mm=(0.0, args.dz_max_mm),
             sign_mode="alternate",
             randomize_physics=args.randomize_physics,
+            generator=gen,
         )
     finally:
         env.close()
@@ -162,7 +178,10 @@ def main() -> None:
     payload: dict[str, Any] = {
         "checkpoint": str(args.checkpoint),
         "task": args.task,
+        "seed": args.seed,
         "use_q_guided": bool(args.use_q_guided),
+        "n_random": args.n_random,
+        "noise_std": args.noise_std,
         "num_episodes": args.num_episodes,
         "seed_start": args.seed_start,
         "kp": args.kp,

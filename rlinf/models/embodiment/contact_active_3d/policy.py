@@ -55,8 +55,7 @@ def _safe_mask(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Te
     valid = mask.to(dtype=torch.bool)
     has_any = valid.any(dim=-1)
     safe = valid.clone()
-    if not bool(has_any.all()):
-        safe[~has_any, 0] = True
+    safe[:, 0] = safe[:, 0] | (~has_any)
     return valid, has_any, safe
 
 
@@ -235,12 +234,11 @@ class ContactActivePolicy(nn.Module):
         """Compute anchor TD MSE plus pairwise counterfactual contrast loss."""
         q1, q2 = self.q_values(z, actions_k)
         valid = branch_valid_k.to(dtype=q1.dtype)
-        denom_td = valid.sum().clamp_min(1.0)
-        td_loss = (
-            0.5
-            * (((q1 - targets_k).pow(2) + (q2 - targets_k).pow(2)) * valid).sum()
-            / denom_td
-        )
+        td_elem = 0.5 * ((q1 - targets_k).pow(2) + (q2 - targets_k).pow(2)) * valid
+        group_cnt = valid.sum(dim=1)
+        group_valid = (group_cnt > 0.0).to(dtype=q1.dtype)
+        group_td = td_elem.sum(dim=1) / group_cnt.clamp_min(1.0)
+        td_loss = (group_td * group_valid).sum() / group_valid.sum().clamp_min(1.0)
 
         k = actions_k.shape[1]
         dq1 = q1.unsqueeze(2) - q1.unsqueeze(1)
@@ -258,7 +256,7 @@ class ContactActivePolicy(nn.Module):
         )
 
         loss = td_loss + contrast_weight * contrast_loss
-        q_mean = (0.5 * (q1 + q2) * valid).sum() / denom_td
+        q_mean = (0.5 * (q1 + q2) * valid).sum() / valid.sum().clamp_min(1.0)
         return {
             "loss": loss,
             "td_loss": td_loss,
@@ -273,6 +271,7 @@ class ContactActivePolicy(nn.Module):
         candidate_actions: torch.Tensor | None = None,
         n_random: int = 32,
         noise_std: float = 0.25,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Select test-time action maximizing `min(Q1, Q2)` over candidate proposals."""
         if isinstance(obs_tensors, dict):
@@ -309,7 +308,12 @@ class ContactActivePolicy(nn.Module):
             n_gauss = n_random - n_dir
             if n_gauss > 0:
                 noise = (
-                    torch.randn((bsz, n_gauss, act_dim), device=z.device, dtype=z.dtype)
+                    torch.randn(
+                        (bsz, n_gauss, act_dim),
+                        device=z.device,
+                        dtype=z.dtype,
+                        generator=generator,
+                    )
                     * noise_std
                 )
                 proposals.append((mean_action.unsqueeze(1) + noise).clamp(-1.0, 1.0))

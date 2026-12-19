@@ -255,7 +255,9 @@ def main() -> None:
     args = parse_args()
     t0 = time.monotonic()
     set_seed(args.seed)
-    device = torch.device(args.device)
+    device = torch.device(
+        args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu"
+    )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     curve_path = args.out_dir / "curve.jsonl"
     if curve_path.exists():
@@ -378,9 +380,15 @@ def main() -> None:
                             "eval_mean_return": last_eval["mean_return"],
                         },
                     )
+                sign_str = (
+                    f" (+/-)={last_eval['sign_pos_sr']:.2f}/{last_eval['sign_neg_sr']:.2f}"
+                    if args.task == "peg"
+                    else ""
+                )
                 print(
-                    f"[PPO eval @{steps_now}] sr={last_eval['success_rate']:.3f} "
-                    f"mean_ret={last_eval['mean_return']:.3f} best_sr={best_key[0]:.3f}",
+                    f"[PPO eval @{steps_now}] sr={last_eval['success_rate']:.3f}"
+                    f"{sign_str} mean_ret={last_eval['mean_return']:.3f} "
+                    f"best_sr={best_key[0]:.3f}",
                     flush=True,
                 )
     finally:
