@@ -222,6 +222,37 @@ def test_fk_parity_online_tracked_fk_and_goal_energy() -> None:
     assert tr.shape == (1, 6, 32, 3)
     assert (tr - fut_cmd).abs().mean().item() > 0.01
 
+    # OnlineTrackedFK rigid-object contact clamp: stalled hold stays >= min_sep, release opens,
+    # and 1-step-delayed free-air closing is NOT falsely clamped.
+    def _jaw(w: float, x: float = 0.0) -> torch.Tensor:
+        p = torch.zeros((32, 3))
+        p[:, 0] = x
+        p[8:20, 1] = 0.5 * w
+        p[20:32, 1] = -0.5 * w
+        return p
+
+    eh_hold = torch.stack([_jaw(0.055) for _ in range(4)])[None]
+    ch_hold = torch.stack([_jaw(0.012) for _ in range(4)])[None]
+    f_cand = torch.stack(
+        [
+            torch.stack([_jaw(0.012) for _ in range(4)]),
+            torch.stack([_jaw(0.075) for _ in range(4)]),
+        ]
+    )[None]
+    tr_hr = online_tracked_fk(eh_hold, ch_hold, f_cand)
+    sep_hr = (tr_hr[:, :, :, 8:20].mean(3) - tr_hr[:, :, :, 20:32].mean(3)).norm(dim=-1)
+    assert sep_hr[0, 0].min().item() >= 0.054  # stalled hold clamped (no penetration)
+    assert sep_hr[0, 1, -1].item() > 0.065  # release opens freely
+    # d=1 delayed free-air close command at t=-1 must NOT be falsely stalled.
+    eh_d1 = torch.stack([_jaw(0.08, x) for x in (0.0, 0.0, 0.02, 0.04)])[None]
+    ch_d1 = torch.stack(
+        [_jaw(0.08, 0.0), _jaw(0.08, 0.04), _jaw(0.08, 0.06), _jaw(0.01, 0.08)]
+    )[None]
+    f_d1 = torch.stack([_jaw(0.01, 0.08 + 0.02 * h) for h in range(4)])[None]
+    tr_d1 = online_tracked_fk(eh_d1, ch_d1, f_d1)
+    sep_d1 = (tr_d1[:, :, 8:20].mean(2) - tr_d1[:, :, 20:32].mean(2)).norm(dim=-1)
+    assert sep_d1[0, -1].item() < 0.045
+
     # GoalConstraint scoring works for arbitrary H without obj_id.
     g = GoalConstraint(
         kind="move_to_target",
