@@ -97,8 +97,9 @@ def _eval_split(
     device: torch.device,
     batch_size: int,
     num_workers: int,
+    window_stride: int = 1,
 ) -> dict[str, Any]:
-    ds = Stage1Dataset(
+    ds: Any = Stage1Dataset(
         data_dir,
         split,
         hist_len=model.config.hist_len,
@@ -106,6 +107,8 @@ def _eval_split(
         stride_choices=(1,),
         training=False,
     )
+    if window_stride > 1:
+        ds = torch.utils.data.Subset(ds, range(0, len(ds), window_stride))
     loader = DataLoader(
         ds,
         batch_size=batch_size,
@@ -383,6 +386,7 @@ def main(argv: list[str] | None = None) -> None:
         "--boundary-modes", type=str, default="gt_future_boundary,tracked_fk"
     )
     ap.add_argument("--paired-cf", action="store_true")
+    ap.add_argument("--window-stride", type=int, default=1)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--out-json", type=Path, required=True)
@@ -424,6 +428,7 @@ def main(argv: list[str] | None = None) -> None:
                         device,
                         args.batch_size,
                         args.num_workers,
+                        window_stride=args.window_stride,
                     )
                     print(
                         f"[eval_stage1] {key}: {out['runs'][key]['by_cond_mode']}",

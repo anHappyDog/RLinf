@@ -436,6 +436,8 @@ class CausalDynamicsDecoder(nn.Module):
         self.b_in = _mlp(12, cfg.dim)
         self.b_time = _mlp(cfg.dim, cfg.dim)
         self.q_time = _mlp(cfg.dim, cfg.dim)
+        self.base_norm = RMSNorm(cfg.dim)
+        self.b_norm = RMSNorm(cfg.dim)
         self.base_blocks = nn.ModuleList(
             [
                 _CrossBlock(cfg.dim, cfg.heads, cfg.mlp_ratio)
@@ -449,7 +451,7 @@ class CausalDynamicsDecoder(nn.Module):
             ]
         )
         self.out_norm = RMSNorm(cfg.dim)
-        self.disp_head = _mlp(cfg.dim, 3)
+        self.disp_head = _mlp(cfg.dim, 3, hidden=cfg.dim)
 
     def encode_base_queries(
         self,
@@ -519,7 +521,7 @@ class CausalDynamicsDecoder(nn.Module):
         for blk in self.base_blocks:
             mk, mv = blk.project_kv(mem, m_cos, m_sin)
             q_tok = blk(q_tok, q_cos, q_sin, q_mask, mk, mv, m_mask)
-        return q_tok * qv[..., None].to(q_tok.dtype)
+        return self.base_norm(q_tok) * qv[..., None].to(q_tok.dtype)
 
     def readout_horizon(
         self,
@@ -568,7 +570,7 @@ class CausalDynamicsDecoder(nn.Module):
             t_emb_all = _sinusoidal_embed(t_steps * 10.0, cfg.dim)
 
         w_dt = self.b_in[0].weight.dtype
-        b_tok = (
+        b_tok = self.b_norm(
             self.b_in(b_feat.to(w_dt)) + self.b_time(t_emb_all.to(w_dt))[:, :, None, :]
         )
         b_tok = (b_tok * all_v[..., None].to(w_dt)).reshape(
