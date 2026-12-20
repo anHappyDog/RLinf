@@ -65,7 +65,7 @@ DEFAULT_OUTPUT_DIR = Path("/mnt/public/daibo/pickup/datasets/stage1_v2_mujoco")
 
 _MIN_DEPTH_M: float = 0.05
 _MAX_DEPTH_M: float = 2.50
-_MAX_SETTLE_RETRIES: int = 5
+_MAX_SETTLE_RETRIES: int = 8
 
 _ACTIVE_INTERACTIONS: tuple[int, ...] = (
     rs.INTERACTION_PUSH_TOPPLE,
@@ -84,6 +84,7 @@ _SUBTYPES_BY_INTERACTION: dict[int, tuple[str, ...]] = {
         "push_a_into_b",
         "push_into_wall",
         "null_hover",
+        "pull_drag",
     ),
     rs.INTERACTION_GRASP_LIFT_SLIP: (
         "clean_lift",
@@ -91,6 +92,8 @@ _SUBTYPES_BY_INTERACTION: dict[int, tuple[str, ...]] = {
         "true_slip_drop",
         "air_release",
         "knock_neighbor",
+        "place_set_down",
+        "fast_lift_transport",
     ),
     rs.INTERACTION_ARTICULATED: rs.ARTICULATED_SUBTYPES,
     rs.INTERACTION_STACK_JAM: (
@@ -110,11 +113,14 @@ SUBTYPE_TO_FAMILY_ID: dict[str, int] = {
     "push_a_into_b": 14,
     "push_into_wall": 15,
     "null_hover": 16,
+    "pull_drag": 17,
     "clean_lift": 20,
     "side_clean_lift": 21,
     "true_slip_drop": 22,
     "air_release": 23,
     "knock_neighbor": 24,
+    "place_set_down": 25,
+    "fast_lift_transport": 26,
     rs.ART_SLIDE_DRAWER: 30,
     rs.ART_HINGE_DOOR: 31,
     rs.ART_HINGE_LID: 32,
@@ -541,7 +547,7 @@ def _rollout_and_render(
         for r in layout.body_assets
     ]
     body_assets_json = json.dumps([asdict(r) for r in layout.body_assets])
-    solref_obj = min(float(layout.gripper.solref_timeconst), 0.012)
+    solref_obj = float(layout.solref_obj_timeconst)
     phys_params = np.array(
         [layout.mass_scale, layout.friction_scale, solref_obj], dtype=np.float32
     )

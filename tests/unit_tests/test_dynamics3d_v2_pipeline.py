@@ -26,8 +26,8 @@ import torch
 
 from rlinf.models.embodiment.dynamics3d.v2.dataset_v2 import (
     EpisodeWindowSampler,
+    MultiSourceWindowSampler,
     Stage1V2Dataset,
-    _rotate_z,
     collate_stage1_v2,
     prepare_gpu_batch,
     strip_supervision_keys,
@@ -161,12 +161,12 @@ def test_sampler_pads_heavily_skewed_ranks_equally() -> None:
 
 @pytest.mark.skipif(not _HAS_DISK_DATASETS, reason="Stage 1 V2 disk datasets absent")
 def test_train_mix_agent_mask_and_normal_zeroing() -> None:
-    """Verify 30/20/50 train_mix, SEG_AGENT clean mask, and occluded query_normals=0."""
+    """Verify per-sample 15/25/60 train_mix, SEG_AGENT clean mask, and occluded query_normals=0."""
     dev = _device()
     ds = Stage1V2Dataset(_MUJOCO_1K, split="train", max_episodes=8)
     raw = collate_stage1_v2([ds[0], ds[5], ds[10]])
 
-    counts: dict[str, int] = {"clean": 0, "world_only": 0, "d435": 0}
+    counts = {0: 0, 1: 0, 2: 0}
     for s in range(60):
         gb = prepare_gpu_batch(
             raw,
@@ -178,8 +178,10 @@ def test_train_mix_agent_mask_and_normal_zeroing() -> None:
             num_scene_pts=256,
             rng_seed=1000 + s,
         )
-        counts[gb["effective_degradation_mode"]] += 1
-    assert counts["clean"] >= 8 and counts["world_only"] >= 4 and counts["d435"] >= 18
+        assert gb["effective_degradation_mode"] == "train_mix"
+        for m_val in gb["sample_degradation_mode"].tolist():
+            counts[int(m_val)] += 1
+    assert counts[0] >= 12 and counts[1] >= 20 and counts[2] >= 70
 
     # Under d435, dropped pixels get zero normals AND surviving pixels get degraded normals (not clean).
     gb_clean = prepare_gpu_batch(
@@ -453,8 +455,8 @@ def test_eval_pipeline_oracle_zero_epe_and_counterfactual_invariants() -> None:
     )
     gt_disp_local = gb["query_pts_future"] - gb["query_pts"][:, :, None, :]
     gt_disp_world = gb["query_pts_future_world"] - gb["query_pts_world"][:, :, None, :]
-    # Models rotate local disp via _local_disp_to_world using frame_yaw -> exact inverse of _rotate_z.
-    rot_back = _rotate_z(gt_disp_local, -gb["frame_yaw"])
+    # Models rotate local disp via _local_disp_to_world using frame_rot_w2l (yaw + tilt).
+    rot_back = torch.einsum("bqhi,bij->bqhj", gt_disp_local, gb["frame_rot_w2l"])
     valid = gb["query_valid_future"]
     err_mm = float((rot_back - gt_disp_world).norm(dim=-1)[valid].max().item() * 1000.0)
     # 4) Real Stage1V2Dynamics (m1_sparse_voxel + cfm) runs end-to-end through evaluator cleanly.
@@ -769,3 +771,89 @@ def test_review_fixes_scene_es_symmetric_cf_lock_ci_and_cfm_modes() -> None:
         s_out = m_x1.sample_flow(dummy_b, num_samples=2, nfe=2)
     assert s_out["pred_disp_world"].shape == (2, 2, 16, 4, 3)
     assert torch.isfinite(s_out["pred_disp_world"]).all().item()
+
+
+def test_multisource_sampler_exact_ratios_and_ema_ckpt_roundtrip(
+    tmp_path: Path,
+) -> None:
+    """Verify MultiSourceWindowSampler DDP parity + weighted real mix + EMA load."""
+
+    class _MockDS:
+        def __init__(self, n_eps: int, win_per_ep: int) -> None:
+            self.ep_window_indices = [
+                list(range(i * win_per_ep, (i + 1) * win_per_ep)) for i in range(n_eps)
+            ]
+            self._n = n_eps * win_per_ep
+
+        def __len__(self) -> int:
+            return self._n
+
+    sim_ds: Any = _MockDS(12, 4)  # 48 windows: [0..47]
+    real_a: Any = _MockDS(4, 3)  # 12 windows: [48..59]
+    real_b: Any = _MockDS(5, 3)  # 15 windows: [60..74]
+
+    rank_lens = []
+    for rank in range(4):
+        ms = MultiSourceWindowSampler(
+            sim_ds,
+            [real_a, real_b],
+            batch_size=16,
+            real_mix_ratio=0.25,
+            real_dir_weights=[0.4, 0.6],
+            block_episodes=2,
+            shuffle=True,
+            seed=7,
+            rank=rank,
+            world_size=4,
+        )
+        idxs = list(ms)
+        rank_lens.append(len(idxs))
+        assert len(idxs) % 16 == 0
+        # Every single batch must have exact 12 sim + 4 real samples (zero single-domain batch).
+        n_a, n_b = 0, 0
+        for b0 in range(0, len(idxs), 16):
+            chunk = idxs[b0 : b0 + 16]
+            n_sim = sum(1 for x in chunk if x < 48)
+            n_r = sum(1 for x in chunk if x >= 48)
+            assert n_sim == 12 and n_r == 4
+            n_a += sum(1 for x in chunk if 48 <= x < 60)
+            n_b += sum(1 for x in chunk if x >= 60)
+        total_r = n_a + n_b
+        assert abs(n_a / total_r - 0.4) <= 0.15
+        assert abs(n_b / total_r - 0.6) <= 0.15
+    assert len(set(rank_lens)) == 1
+
+    # Verify EMA checkpoint save + eval_stage1_v2 EMA loading.
+    eval_mod = _load_script_module(
+        "eval_stage1_v2_ema_mod", "examples/sft/eval_stage1_v2.py"
+    )
+    cfg = Stage1V2Config(
+        encoder_type="m0_point",
+        objective="det",
+        dim=48,
+        heads=4,
+        enc_layers=1,
+        dec_layers=1,
+        boundary_layers=1,
+    )
+    m = Stage1V2Dynamics(cfg)
+    raw_sd = {k: v.detach().clone() for k, v in m.state_dict().items()}
+    ema_sd = {
+        k: (v.detach().clone() + 0.5 if v.is_floating_point() else v.detach().clone())
+        for k, v in m.state_dict().items()
+    }
+    ckpt_p = tmp_path / "ckpt_ema.pt"
+    torch.save(
+        {"config": cfg.to_dict(), "model": raw_sd, "ema_state_dict": ema_sd}, ckpt_p
+    )
+
+    m_ema, _, meta_ema = eval_mod._load_model_from_ckpt(
+        ckpt_p, torch.device("cpu"), use_ema=True
+    )
+    m_raw, _, meta_raw = eval_mod._load_model_from_ckpt(
+        ckpt_p, torch.device("cpu"), use_ema=False
+    )
+    assert meta_ema["used_ema"] is True and meta_raw["used_ema"] is False
+    k0 = next(k for k, v in raw_sd.items() if v.is_floating_point())
+    assert torch.allclose(m_ema.state_dict()[k0], ema_sd[k0])
+    assert torch.allclose(m_raw.state_dict()[k0], raw_sd[k0])

@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset, Sampler
 
 from .gpu_ops import (
@@ -37,14 +38,18 @@ from .gpu_ops import (
 from .raw_schema import (
     COND_INTERVENTIONAL,
     COND_PASSIVE,
+    DT_S,
     NUM_EE_PTS,
+    NUM_VIEWS,
     SEG_AGENT,
+    SEG_IGNORE,
     SEG_OBJ_START,
     SEG_STATIC,
 )
 
 __all__ = [
     "EpisodeWindowSampler",
+    "MultiSourceWindowSampler",
     "Stage1V2Dataset",
     "collate_stage1_v2",
     "prepare_gpu_batch",
@@ -68,6 +73,7 @@ _INFERENCE_ALLOW_KEYS: frozenset[str] = frozenset(
     {
         # Conditioning & local-to-world frame rotation
         "cond_mode",
+        "dt_s",
         "frame_yaw",
         "frame_rot_w2l",
         # M0 point encoder inputs
@@ -143,6 +149,71 @@ def _rotate_z(vec: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
     return torch.stack((c * x - s * y, s * x + c * y, z), dim=-1)
 
 
+def _build_rot_w2l(
+    yaw: torch.Tensor, pitch: torch.Tensor, roll: torch.Tensor
+) -> torch.Tensor:
+    """Compose ``R_z(yaw) @ R_y(pitch) @ R_x(roll)`` into ``[B, 3, 3]`` FP32 matrices."""
+    cz, sz = torch.cos(yaw.float()), torch.sin(yaw.float())
+    cy, sy = torch.cos(pitch.float()), torch.sin(pitch.float())
+    cx, sx = torch.cos(roll.float()), torch.sin(roll.float())
+    r00 = cz * cy
+    r01 = cz * sy * sx - sz * cx
+    r02 = cz * sy * cx + sz * sx
+    r10 = sz * cy
+    r11 = sz * sy * sx + cz * cx
+    r12 = sz * sy * cx - cz * sx
+    r20 = -sy
+    r21 = cy * sx
+    r22 = cy * cx
+    return torch.stack(
+        (
+            torch.stack((r00, r01, r02), dim=-1),
+            torch.stack((r10, r11, r12), dim=-1),
+            torch.stack((r20, r21, r22), dim=-1),
+        ),
+        dim=-2,
+    )
+
+
+def _apply_rot(vec: torch.Tensor, rot_w2l: torch.Tensor) -> torch.Tensor:
+    """Rotate world vectors ``[B, ..., 3]`` into local frame via ``rot_w2l [B, 3, 3]``."""
+    return torch.einsum("b...j,bij->b...i", vec, rot_w2l.to(dtype=vec.dtype))
+
+
+def _apply_rot_inv(vec: torch.Tensor, rot_w2l: torch.Tensor) -> torch.Tensor:
+    """Rotate local vectors ``[B, ..., 3]`` back to world frame via ``rot_w2l^T``."""
+    return torch.einsum("b...i,bij->b...j", vec, rot_w2l.to(dtype=vec.dtype))
+
+
+def _axis_angle_to_rotmat(omega: torch.Tensor) -> torch.Tensor:
+    """Exact Rodrigues rotation matrix for axis-angle vectors ``[..., 3]`` in FP32."""
+    w = omega.float()
+    th_sq = (w * w).sum(dim=-1, keepdim=True)
+    small = th_sq < 1e-4
+    safe_sq = torch.where(small, torch.ones_like(th_sq), th_sq)
+    safe_th = torch.sqrt(safe_sq)
+    a = torch.where(
+        small, 1.0 - th_sq / 6.0 + (th_sq * th_sq) / 120.0, torch.sin(safe_th) / safe_th
+    )
+    b = torch.where(
+        small,
+        0.5 - th_sq / 24.0 + (th_sq * th_sq) / 720.0,
+        (1.0 - torch.cos(safe_th)) / safe_sq,
+    )
+    wx, wy, wz = w.unbind(dim=-1)
+    z = torch.zeros_like(wx)
+    k = torch.stack(
+        (
+            torch.stack((z, -wz, wy), dim=-1),
+            torch.stack((wz, z, -wx), dim=-1),
+            torch.stack((-wy, wx, z), dim=-1),
+        ),
+        dim=-2,
+    )
+    eye = torch.eye(3, device=w.device, dtype=torch.float32).expand_as(k)
+    return eye + a.unsqueeze(-1) * k + b.unsqueeze(-1) * (k @ k)
+
+
 def strip_supervision_keys(
     batch: dict[str, Any], oracle_mode: str = "cmd_only"
 ) -> dict[str, Any]:
@@ -196,6 +267,12 @@ def _load_episode_arrays(
             "pair_id": int(z["pair_id"]) if "pair_id" in files else -1,
             "pair_kind": str(z["pair_kind"]) if "pair_kind" in files else "",
             "pair_arm": int(z["pair_arm"]) if "pair_arm" in files else -1,
+            "dt_s": float(np.asarray(z["dt_s"]).reshape(-1)[0])
+            if "dt_s" in files
+            else float(DT_S),
+            "is_real_obs": bool(np.asarray(z["is_real_obs"]).reshape(-1)[0])
+            if "is_real_obs" in files
+            else False,
         }
         if need_depth_seg:
             ep["depth_0p1mm"] = np.asarray(z["depth_0p1mm"], dtype=np.uint16)
@@ -219,6 +296,10 @@ class Stage1V2Dataset(Dataset[dict[str, Any]]):
         edge_clamp_history: bool = False,
         window_stride: int = 1,
         need_future_depth: bool = False,
+        training: bool = False,
+        stride_choices: tuple[int, ...] | None = None,
+        edge_clamp_prob: float = 0.15,
+        is_real_obs_override: bool | None = None,
     ) -> None:
         super().__init__()
         self.data_dir = Path(data_dir).resolve()
@@ -229,6 +310,16 @@ class Stage1V2Dataset(Dataset[dict[str, Any]]):
         self.edge_clamp_history = bool(edge_clamp_history)
         self.window_stride = max(1, int(window_stride))
         self.need_future_depth = bool(need_future_depth)
+        self.training = bool(training)
+        if stride_choices is None:
+            self.stride_choices: tuple[int, ...] = (1, 2) if self.training else (1,)
+        else:
+            cleaned = tuple(sorted({max(1, int(s)) for s in stride_choices}))
+            self.stride_choices = cleaned if cleaned else (1,)
+        self.edge_clamp_prob = float(edge_clamp_prob)
+        self.is_real_obs_override = (
+            None if is_real_obs_override is None else bool(is_real_obs_override)
+        )
 
         manifest_path = self.data_dir / "manifest.json"
         if not manifest_path.is_file():
@@ -314,11 +405,35 @@ class Stage1V2Dataset(Dataset[dict[str, Any]]):
         ep = self._get_episode(ep_idx)
         l_len = self.hist_len
         hor = self.horizon
+        t_len = int(ep["body_poses"].shape[0])
 
-        hist_idx = [max(0, t - (l_len - 1 - i)) for i in range(l_len)]
-        fut_idx = [t + 1 + h for h in range(hor)]
-        prev_t = max(0, t - 1)
-        has_prev = t > 0
+        valid_strides = [s for s in self.stride_choices if t + s * hor < t_len]
+        if not valid_strides:
+            stride = 1
+        elif len(valid_strides) == 1:
+            stride = valid_strides[0]
+        else:
+            stride = random.choice(valid_strides)
+
+        hist_idx = [max(0, t - stride * (l_len - 1 - i)) for i in range(l_len)]
+        if (
+            self.training
+            and self.edge_clamp_prob > 0.0
+            and l_len >= 2
+            and random.random() < self.edge_clamp_prob
+        ):
+            k_rep = random.randint(0, l_len - 2)
+            earliest = hist_idx[l_len - 1 - k_rep]
+            hist_idx = [max(idx, earliest) for idx in hist_idx]
+
+        fut_idx = [t + stride * (1 + h) for h in range(hor)]
+        prev_t = max(0, t - stride)
+        has_prev = t >= stride
+        is_real = (
+            ep["is_real_obs"]
+            if self.is_real_obs_override is None
+            else self.is_real_obs_override
+        )
 
         item: dict[str, Any] = {
             "depth_hist": np.ascontiguousarray(ep["depth_0p1mm"][hist_idx]),
@@ -347,6 +462,8 @@ class Stage1V2Dataset(Dataset[dict[str, Any]]):
             "ee_radii_obs_future": np.ascontiguousarray(ep["ee_radii_obs"][fut_idx]),
             "ee_valid_obs_future": np.ascontiguousarray(ep["ee_valid_obs"][fut_idx]),
             "cond_mode": np.int64(ep["cond_mode"]),
+            "dt_s": np.float32(ep["dt_s"] * float(stride)),
+            "is_real_obs": np.bool_(is_real),
             "episode_id": np.int64(ep_idx),
             "timestep": np.int64(t),
             "hidden_locked": np.bool_(ep["hidden_locked"]),
@@ -451,6 +568,201 @@ class EpisodeWindowSampler(Sampler[int]):
         return self._num_samples
 
 
+class MultiSourceWindowSampler(Sampler[int]):
+    """DDP-safe fixed-ratio Sim + Real sampler for ``ConcatDataset([sim, *reals])``.
+
+    Guarantees every batch of size ``batch_size`` contains an exact deterministic
+    split ``n_sim + n_real`` with identical epoch length across all DDP ranks while
+    preserving episode-blocked LRU cache locality inside each source dataset.
+    """
+
+    def __init__(
+        self,
+        sim_dataset: Stage1V2Dataset,
+        real_datasets: list[Stage1V2Dataset],
+        *,
+        batch_size: int,
+        real_mix_ratio: float = 0.25,
+        real_dir_weights: list[float] | None = None,
+        block_episodes: int = 64,
+        shuffle: bool = True,
+        seed: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> None:
+        super().__init__()
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if not (0.0 <= real_mix_ratio < 1.0):
+            raise ValueError(f"real_mix_ratio must be in [0, 1), got {real_mix_ratio}")
+        self.batch_size = int(batch_size)
+        self.real_mix_ratio = float(real_mix_ratio)
+        self.epoch = 0
+
+        self.sim_sampler = EpisodeWindowSampler(
+            sim_dataset,
+            block_episodes=block_episodes,
+            shuffle=shuffle,
+            seed=seed,
+            rank=rank,
+            world_size=world_size,
+        )
+        self.real_samplers = [
+            EpisodeWindowSampler(
+                ds,
+                block_episodes=block_episodes,
+                shuffle=shuffle,
+                seed=seed + 101 * (i + 1),
+                rank=rank,
+                world_size=world_size,
+            )
+            for i, ds in enumerate(real_datasets)
+        ]
+        if self.real_samplers:
+            if real_dir_weights is None:
+                raw_w = [1.0] * len(self.real_samplers)
+            else:
+                if len(real_dir_weights) != len(self.real_samplers):
+                    raise ValueError(
+                        f"real_dir_weights len ({len(real_dir_weights)}) != "
+                        f"real_datasets len ({len(self.real_samplers)})"
+                    )
+                raw_w = [float(w) for w in real_dir_weights]
+                if any(w <= 0.0 for w in raw_w):
+                    raise ValueError(f"All real_dir_weights must be > 0, got {raw_w}")
+            w_sum = sum(raw_w)
+            self.real_weights = [w / w_sum for w in raw_w]
+        else:
+            self.real_weights = []
+
+        self._offsets: list[int] = [0]
+        cur = len(sim_dataset)
+        for ds in real_datasets:
+            self._offsets.append(cur)
+            cur += len(ds)
+
+        if self.real_samplers and self.real_mix_ratio > 0.0 and self.batch_size >= 2:
+            n_real = max(1, int(round(self.batch_size * self.real_mix_ratio)))
+            self.n_real_per_batch = min(n_real, self.batch_size - 1)
+        else:
+            self.n_real_per_batch = 0
+        self.n_sim_per_batch = self.batch_size - self.n_real_per_batch
+        self.n_batches = max(1, len(self.sim_sampler) // self.n_sim_per_batch)
+        self._num_samples = self.n_batches * self.batch_size
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self.sim_sampler.set_epoch(self.epoch)
+        for rs in self.real_samplers:
+            rs.set_epoch(self.epoch)
+
+    def __iter__(self) -> Iterator[int]:
+        self.sim_sampler.set_epoch(self.epoch)
+        sim_pool = list(self.sim_sampler)
+        need_sim = self.n_batches * self.n_sim_per_batch
+        while len(sim_pool) < need_sim:
+            sim_pool.extend(sim_pool[: need_sim - len(sim_pool)])
+
+        real_pools: list[list[int]] = []
+        src_schedule: list[int] = []
+        if self.n_real_per_batch > 0:
+            need_real_total = self.n_batches * self.n_real_per_batch
+            # Deterministic smooth weighted schedule (deficit tracking) hitting exact real_weights.
+            acc = [0.0] * len(self.real_samplers)
+            per_src_cnt = [0] * len(self.real_samplers)
+            for _ in range(need_real_total):
+                for j, wj in enumerate(self.real_weights):
+                    acc[j] += wj
+                best = max(range(len(acc)), key=lambda j: acc[j])
+                acc[best] -= 1.0
+                src_schedule.append(best)
+                per_src_cnt[best] += 1
+
+            for i, rs in enumerate(self.real_samplers):
+                off = self._offsets[i + 1]
+                sub_ep = 0
+                pool: list[int] = []
+                need_i = max(1, per_src_cnt[i])
+                while len(pool) < need_i:
+                    rs.set_epoch(self.epoch * 1009 + sub_ep)
+                    pool.extend(off + idx for idx in rs)
+                    sub_ep += 1
+                real_pools.append(pool)
+
+        indices: list[int] = []
+        sim_cur = 0
+        real_curs = [0] * len(real_pools)
+        sched_pos = 0
+        for _ in range(self.n_batches):
+            indices.extend(sim_pool[sim_cur : sim_cur + self.n_sim_per_batch])
+            sim_cur += self.n_sim_per_batch
+            for _ in range(self.n_real_per_batch):
+                src_i = src_schedule[sched_pos]
+                sched_pos += 1
+                c = real_curs[src_i]
+                indices.append(real_pools[src_i][c])
+                real_curs[src_i] = c + 1
+        return iter(indices)
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+
+def _pad_views_arrays(
+    samples: list[dict[str, Any]],
+) -> dict[str, torch.Tensor]:
+    """Pad heterogeneous-view arrays to fixed ``max(NUM_VIEWS, max_v)`` (zero compile churn)."""
+    bsz = len(samples)
+    v_counts = [int(s["depth_hist"].shape[1]) for s in samples]
+    v_max = max(NUM_VIEWS, max(v_counts))
+    out: dict[str, torch.Tensor] = {}
+    same_v = all(v == v_max for v in v_counts)
+
+    if same_v:
+        for k in ("depth_hist", "seg_hist", "cam_K", "cam2world_hist"):
+            out[k] = torch.from_numpy(np.stack([s[k] for s in samples], axis=0))
+        if "depth_fut" in samples[0]:
+            out["depth_fut"] = torch.from_numpy(
+                np.stack([s["depth_fut"] for s in samples], axis=0)
+            )
+            out["cam2world_fut"] = torch.from_numpy(
+                np.stack([s["cam2world_fut"] for s in samples], axis=0)
+            )
+        return out
+
+    l_len, _, img_h, img_w = samples[0]["depth_hist"].shape
+    d_hist = np.zeros((bsz, l_len, v_max, img_h, img_w), dtype=np.uint16)
+    s_hist = np.zeros((bsz, l_len, v_max, img_h, img_w), dtype=np.uint8)
+    cam_k = np.broadcast_to(np.eye(3, dtype=np.float32), (bsz, v_max, 3, 3)).copy()
+    c2w_h = np.broadcast_to(
+        np.eye(4, dtype=np.float32), (bsz, l_len, v_max, 4, 4)
+    ).copy()
+    for i, s in enumerate(samples):
+        v = v_counts[i]
+        d_hist[i, :, :v] = s["depth_hist"]
+        s_hist[i, :, :v] = s["seg_hist"]
+        cam_k[i, :v] = s["cam_K"]
+        c2w_h[i, :, :v] = s["cam2world_hist"]
+    out["depth_hist"] = torch.from_numpy(d_hist)
+    out["seg_hist"] = torch.from_numpy(s_hist)
+    out["cam_K"] = torch.from_numpy(cam_k)
+    out["cam2world_hist"] = torch.from_numpy(c2w_h)
+
+    if "depth_fut" in samples[0]:
+        hor = int(samples[0]["depth_fut"].shape[0])
+        d_fut = np.zeros((bsz, hor, v_max, img_h, img_w), dtype=np.uint16)
+        c2w_f = np.broadcast_to(
+            np.eye(4, dtype=np.float32), (bsz, hor, v_max, 4, 4)
+        ).copy()
+        for i, s in enumerate(samples):
+            v = v_counts[i]
+            d_fut[i, :, :v] = s["depth_fut"]
+            c2w_f[i, :, :v] = s["cam2world_fut"]
+        out["depth_fut"] = torch.from_numpy(d_fut)
+        out["cam2world_fut"] = torch.from_numpy(c2w_f)
+    return out
+
+
 def _pad_bodies(
     samples: list[dict[str, Any]],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -482,18 +794,26 @@ def _pad_bodies(
 
 
 def collate_stage1_v2(samples: list[dict[str, Any]]) -> dict[str, Any]:
-    """Collate variable-body raw windows with compact uint16/uint8 CPU tensors."""
+    """Collate variable-body and variable-view raw windows with compact uint16/uint8 CPU tensors."""
     if not samples:
         raise ValueError("Cannot collate empty batch")
     p_t, p_prev, p_fut, b_val = _pad_bodies(samples)
+    view_padded = _pad_views_arrays(samples)
     batch: dict[str, Any] = {
         "body_poses_t": p_t,
         "body_poses_prev": p_prev,
         "body_poses_fut": p_fut,
         "body_valid": b_val,
+        **view_padded,
     }
     str_keys = ("submode", "pair_kind")
-    skip_keys = {"body_poses_t", "body_poses_prev", "body_poses_fut", *str_keys}
+    skip_keys = {
+        "body_poses_t",
+        "body_poses_prev",
+        "body_poses_fut",
+        *view_padded.keys(),
+        *str_keys,
+    }
     for k in str_keys:
         batch[k] = [str(s[k]) for s in samples]
     for k in samples[0]:
@@ -530,7 +850,7 @@ def _compute_scene_origin_gpu(
     ee_pts_t: torch.Tensor | None = None,
     ee_valid_t: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute gravity-aligned window origin ``[B, 3]`` (ZERO ``obj_id``, strictly observed)."""
+    """Compute gravity-aligned window origin ``[B, 3]`` (ZERO ``obj_id``, ZERO world-Z clamp)."""
     bsz = xyz_t_w.shape[0]
     dev = xyz_t_w.device
     if origin_mode == "workspace":
@@ -546,20 +866,25 @@ def _compute_scene_origin_gpu(
             "expected 'agent_anchored', 'scene_median', or 'workspace'"
         )
 
-    # Subsample 4x4 grid when image-shaped for fast zero-sync quantile estimation.
+    # Subsample dense grids/clouds for fast zero-sync quantile estimation (~2,700 pts).
     if xyz_t_w.ndim == 5:
         pts_s = xyz_t_w[:, :, ::4, ::4].reshape(bsz, -1, 3).float()
         val_s = valid_t[:, :, ::4, ::4].reshape(bsz, -1).bool()
+    elif xyz_t_w.ndim == 3 and xyz_t_w.shape[1] > 4096:
+        step = max(1, xyz_t_w.shape[1] // 2700)
+        pts_s = xyz_t_w[:, ::step].float()
+        val_s = valid_t[:, ::step].bool()
     else:
         pts_s = xyz_t_w.reshape(bsz, -1, 3).float()
         val_s = valid_t.reshape(bsz, -1).bool()
 
     z = pts_s[..., 2]
-    near_m = val_s & (z >= -0.08) & (z <= 0.45)
+    z_med = _masked_quantile_1d(z, val_s, 0.50)
+    near_m = val_s & (z >= z_med[:, None] - 0.50) & (z <= z_med[:, None] + 0.50)
     use_near = near_m.sum(dim=1, keepdim=True) >= 16
     base_m = torch.where(use_near, near_m, val_s)
 
-    z_tbl = _masked_quantile_1d(z, base_m, 0.15).clamp(-0.08, 0.25)
+    z_tbl = _masked_quantile_1d(z, base_m, 0.15)
     above_m = base_m & (z >= (z_tbl[:, None] + 0.015)) & (z <= (z_tbl[:, None] + 0.35))
     use_above = above_m.sum(dim=1, keepdim=True) >= 32
     xy_m = torch.where(use_above, above_m, base_m)
@@ -571,8 +896,7 @@ def _compute_scene_origin_gpu(
     if origin_mode == "scene_median" or ee_pts_t is None or ee_valid_t is None:
         return scene_orig
 
-    # Agent-anchored mode: keep active interaction & lifted objects inside +-0.20 m fine core
-    # across MuJoCo / SAPIEN / DexYCB while falling back to scene_median on PASSIVE / missing EE.
+    # Agent-anchored mode: estimate local support plane purely relative to ee_c[:, 2].
     ev = ee_valid_t.to(device=dev, dtype=torch.bool)
     if ev.ndim == 1:
         ev = ev.unsqueeze(-1).expand(bsz, ee_pts_t.shape[1])
@@ -580,15 +904,13 @@ def _compute_scene_origin_gpu(
     ee_c = torch.where(ev[..., None], ee_pts_t.float(), 0.0).sum(
         dim=1
     ) / ev.float().sum(dim=1, keepdim=True).clamp_min(1.0)
-    # Estimate local tabletop z directly under the agent (within 0.50 m horizontal radius).
     dxy = (pts_s[..., :2] - ee_c[:, None, :2]).norm(dim=-1)
-    local_m = base_m & (dxy <= 0.50)
+    ee_z = ee_c[:, 2:3]
+    local_m = val_s & (dxy <= 0.50) & (z >= ee_z - 0.45) & (z <= ee_z + 0.15)
     use_local = (local_m.sum(dim=1, keepdim=True) >= 16) & has_ee[:, None]
-    z_local = _masked_quantile_1d(
-        z, torch.where(use_local, local_m, base_m), 0.15
-    ).clamp(-0.08, 0.25)
-    # Keep z=z_table on tabletop, rising smoothly with high lifts so held objects stay in +-0.20 m.
-    z_ag = torch.maximum(z_local, ee_c[:, 2] - 0.12)
+    z_local_raw = _masked_quantile_1d(z, torch.where(use_local, local_m, base_m), 0.15)
+    z_local = torch.clamp(z_local_raw, min=ee_c[:, 2] - 0.35, max=ee_c[:, 2] + 0.05)
+    z_ag = torch.maximum(z_local, ee_c[:, 2] - 0.16)
     ag_orig = torch.stack((ee_c[:, 0], ee_c[:, 1], z_ag), dim=-1)
     return torch.where(has_ee[:, None], ag_orig, scene_orig)
 
@@ -597,27 +919,37 @@ def _compute_normals_from_xyz_grid(
     xyz_w: torch.Tensor,
     valid: torch.Tensor,
     cam2world: torch.Tensor,
+    *,
+    edge_thresh_m: float = 0.04,
 ) -> torch.Tensor:
-    """Fast cross-product world normals for ``[N, H, W, 3]`` degraded grids."""
+    """Fast cross-product world normals for ``[N, H, W, 3]`` degraded grids with edge rejection."""
     n, h, w, _ = xyz_w.shape
     nrm_w = torch.zeros_like(xyz_w)
     if h < 3 or w < 3:
         return nrm_w
+    c_pt = xyz_w[:, 1:-1, 1:-1]
     dx = xyz_w[:, 1:-1, 2:] - xyz_w[:, 1:-1, :-2]
     dy = xyz_w[:, 2:, 1:-1] - xyz_w[:, :-2, 1:-1]
     cross = torch.linalg.cross(dy, dx, dim=-1)
     cn = cross.norm(dim=-1)
+    edge_ok = (
+        ((xyz_w[:, 1:-1, :-2] - c_pt).norm(dim=-1) < edge_thresh_m)
+        & ((xyz_w[:, 1:-1, 2:] - c_pt).norm(dim=-1) < edge_thresh_m)
+        & ((xyz_w[:, :-2, 1:-1] - c_pt).norm(dim=-1) < edge_thresh_m)
+        & ((xyz_w[:, 2:, 1:-1] - c_pt).norm(dim=-1) < edge_thresh_m)
+    )
     ok = (
         valid[:, 1:-1, 1:-1]
         & valid[:, 1:-1, :-2]
         & valid[:, 1:-1, 2:]
         & valid[:, :-2, 1:-1]
         & valid[:, 2:, 1:-1]
+        & edge_ok
         & (cn > 1e-8)
     )
     unit = cross / cn.clamp_min(1e-8).unsqueeze(-1)
     cam_pos = cam2world[:, :3, 3].float().view(n, 1, 1, 3)
-    to_cam = cam_pos - xyz_w[:, 1:-1, 1:-1]
+    to_cam = cam_pos - c_pt
     unit = torch.where((unit * to_cam).sum(dim=-1, keepdim=True) < 0.0, -unit, unit)
     nrm_w[:, 1:-1, 1:-1] = torch.where(ok.unsqueeze(-1), unit, 0.0)
     return nrm_w
@@ -687,7 +1019,7 @@ def _build_m1_voxel_and_coarse(
     cam_k: torch.Tensor,
     cam2world_t: torch.Tensor,
     origin_w: torch.Tensor,
-    yaw: torch.Tensor,
+    rot_w2l: torch.Tensor,
     *,
     fine_voxel_size: float = 0.005,
     max_fine_voxels: int = 2048,
@@ -695,12 +1027,12 @@ def _build_m1_voxel_and_coarse(
     coarse_grid_size: int = 48,
     coarse_half: float = 0.60,
 ) -> dict[str, torch.Tensor]:
-    """GPU Morton 5 mm voxelization + 48^3 coarse scatter + projective visibility."""
+    """GPU Morton 5 mm voxelization + 48^3 coarse scatter + active-view normalized visibility."""
     bsz, win_l, s_len, _ = pts_l.shape
     dev = pts_l.device
 
     t_oh = (
-        torch.nn.functional.one_hot(torch.arange(win_l, device=dev), num_classes=win_l)
+        F.one_hot(torch.arange(win_l, device=dev), num_classes=win_l)
         .float()
         .view(1, win_l, 1, win_l)
         .expand(bsz, win_l, s_len, win_l)
@@ -709,6 +1041,7 @@ def _build_m1_voxel_and_coarse(
     pts_flat = pts_l.reshape(bsz, win_l * s_len, 3)
     nrm_flat = nrm_l.reshape(bsz, win_l * s_len, 3)
     val_flat = valid.reshape(bsz, win_l * s_len)
+    priority_mask = pts_flat[..., 2] > 0.012
 
     vox = morton3d_sort_voxels(
         pts_flat,
@@ -717,10 +1050,11 @@ def _build_m1_voxel_and_coarse(
         max_voxels=max_fine_voxels,
         core_half=fine_core_half,
         feats=torch.cat((nrm_flat, t_oh), dim=-1),
+        priority_mask=priority_mask,
     )
     vox_centers_l = vox["voxel_centers"]
     vox_valid = vox["voxel_valid"]
-    vox_centers_w = _rotate_z(vox_centers_l, -yaw) + origin_w[:, None, :]
+    vox_centers_w = _apply_rot_inv(vox_centers_l, rot_w2l) + origin_w[:, None, :]
     v_free, v_surf, v_unk = projective_voxel_visibility_gpu(
         vox_centers_w, depth_t, cam_k, cam2world_t, margin_m=0.015
     )
@@ -731,11 +1065,12 @@ def _build_m1_voxel_and_coarse(
     v_nrm = v_nrm / v_nrm.norm(dim=-1, keepdim=True).clamp_min(1e-6)
     v_occ = (vf[..., 3 : 3 + win_l] * vox["voxel_counts"][..., None]).clamp(0.0, 1.0)
     sub_off = vox["subvoxel_offset"] / fine_voxel_size
+    # Zero absolute XY beacon: use z-height above support plane only; 3D-RoPE carries relative XYZ.
     voxel_feats = torch.cat(
-        (vox_centers_l, sub_off, v_nrm, v_vis, v_occ), dim=-1
+        (vox_centers_l[..., 2:3], sub_off, v_nrm, v_vis, v_occ), dim=-1
     ) * vox_valid.float().unsqueeze(-1)
 
-    # 48^3 coarse 25 mm grid: [occ(L=4), vis_free, vis_surf, vis_unk, log1p(count)].
+    # 48^3 coarse 25 mm grid: [occ(L=4), vis_free, vis_surf, vis_unk, log1p(count / n_active_views)].
     g = coarse_grid_size
     cell = (2.0 * coarse_half) / float(g)
     in_b = val_flat & (pts_flat.abs().amax(dim=-1) < coarse_half)
@@ -750,9 +1085,16 @@ def _build_m1_voxel_and_coarse(
     )
     occ_grid = occ_grid.clamp(0.0, 1.0)
 
+    n_active_views = (
+        (depth_t.to(dtype=torch.int32) > 200)
+        .any(dim=(-2, -1))
+        .float()
+        .sum(dim=1)
+        .clamp_min(1.0)
+    )
     cnt_grid = torch.zeros((bsz, 1, g * g * g), device=dev, dtype=torch.float32)
     cnt_grid.scatter_add_(2, lin.unsqueeze(1), in_b.float().unsqueeze(1))
-    cnt_grid = torch.log1p(cnt_grid)
+    cnt_grid = torch.log1p(cnt_grid / n_active_views[:, None, None])
 
     g_vis = g // 2 if (g >= 32 and g % 2 == 0) else g
     cell_vis = (2.0 * coarse_half) / float(g_vis)
@@ -765,7 +1107,7 @@ def _build_m1_voxel_and_coarse(
         .reshape(1, g_vis * g_vis * g_vis, 3)
         .expand(bsz, -1, -1)
     )
-    c_world = _rotate_z(c_local, -yaw) + origin_w[:, None, :]
+    c_world = _apply_rot_inv(c_local, rot_w2l) + origin_w[:, None, :]
     c_free, c_surf, c_unk = projective_voxel_visibility_gpu(
         c_world, depth_t, cam_k, cam2world_t, margin_m=0.025
     )
@@ -773,7 +1115,7 @@ def _build_m1_voxel_and_coarse(
         bsz, 3, g_vis, g_vis, g_vis
     )
     if g_vis != g:
-        vis_grid = torch.nn.functional.interpolate(
+        vis_grid = F.interpolate(
             vis_grid, size=(g, g, g), mode="trilinear", align_corners=False
         )
     coarse_grid = torch.cat(
@@ -798,22 +1140,24 @@ def _sample_queries_and_propagate_gt(
     val_t: torch.Tensor,
     seg_t: torch.Tensor,
     origin_w: torch.Tensor,
-    yaw: torch.Tensor,
+    rot_w2l: torch.Tensor,
     body_poses_t: torch.Tensor,
     body_poses_prev: torch.Tensor,
     body_poses_fut: torch.Tensor,
     body_valid: torch.Tensor,
     has_prev: torch.Tensor,
+    is_real_obs: torch.Tensor,
     *,
     num_queries: int,
     gen: torch.Generator,
     query_origin_w: torch.Tensor | None = None,
+    table_z_w: torch.Tensor | None = None,
     val_t_deg: torch.Tensor | None = None,
     depth_fut: torch.Tensor | None = None,
     cam_k: torch.Tensor | None = None,
     cam2world_fut: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Sample visible queries (ZERO ``seg_id >= 2``!) and compute exact SE(3) GT."""
+    """Sample visible queries (ZERO ``seg_id >= 2`` bias, ZERO ``SEG_IGNORE``) and SE(3) GT."""
     bsz = xyz_t_w.shape[0]
     hor = body_poses_fut.shape[1]
     m_max = body_poses_t.shape[1]
@@ -824,9 +1168,9 @@ def _sample_queries_and_propagate_gt(
     seg_f = seg_t.reshape(bsz, -1).long()
     val_deg_f = val_t_deg.reshape(bsz, -1).bool() if val_t_deg is not None else val_f
 
-    # Purely geometric local coordinates for query selection (paired across clean vs d435) — NEVER reads seg_id >= 2!
+    # Purely geometric local coordinates for query selection — NEVER reads seg_id >= 2!
     sel_orig = origin_w if query_origin_w is None else query_origin_w
-    pts_l_all = _rotate_z(pts_w - sel_orig[:, None, :], yaw)
+    pts_l_all = _apply_rot(pts_w - sel_orig[:, None, :], rot_w2l)
     in_core_xy = (pts_l_all[..., 0].abs() < 0.25) & (pts_l_all[..., 1].abs() < 0.25)
     above_core = (
         val_f & in_core_xy & (pts_l_all[..., 2] >= 0.008) & (pts_l_all[..., 2] <= 0.35)
@@ -858,16 +1202,21 @@ def _sample_queries_and_propagate_gt(
 
     # Read seg_id STRICTLY as supervision label AFTER sampling!
     q_seg = seg_f.gather(1, q_idx)
-    raw_obj = torch.where(
-        q_seg >= SEG_OBJ_START, q_seg - (SEG_OBJ_START - 1), torch.zeros_like(q_seg)
-    )
+    is_ignore_seg = q_seg == SEG_IGNORE
     is_static_seg = q_seg == SEG_STATIC
+    raw_obj = torch.where(
+        (q_seg >= SEG_OBJ_START) & (~is_ignore_seg),
+        q_seg - (SEG_OBJ_START - 1),
+        torch.zeros_like(q_seg),
+    )
     in_body_range = (raw_obj >= 1) & (raw_obj <= m_max)
     b_idx = (raw_obj - 1).clamp(0, max(m_max - 1, 0))
     body_ok = body_valid.gather(1, b_idx) & in_body_range
-    is_dyn = body_ok & (~is_static_seg)
-    q_val = q_val & (is_static_seg | is_dyn)
+    is_dyn = body_ok & (~is_static_seg) & (~is_ignore_seg)
+    q_val = q_val & (~is_ignore_seg) & (is_static_seg | is_dyn)
     q_obj = torch.where(q_val & is_dyn, raw_obj, torch.zeros_like(raw_obj))
+    q_w = torch.where(q_val[..., None], q_w, 0.0)
+    q_nrm_w = torch.where(q_val[..., None], q_nrm_w, 0.0)
 
     # Exact SE(3) rigid-body material-point propagation (ZERO next-frame NN!).
     b_idx7 = b_idx.unsqueeze(-1).expand(-1, -1, 7)
@@ -909,19 +1258,27 @@ def _sample_queries_and_propagate_gt(
     else:
         q_vis_fut = q_val_fut
 
-    # Transform to scene-anchored local frame (+ random yaw during training).
-    q_l = _rotate_z(q_w - origin_w[:, None, :], yaw) * q_val[..., None].float()
-    q_nrm_l = _rotate_z(q_nrm_w, yaw) * q_val[..., None].float()
+    # Transform to scene-anchored local frame (+ yaw / tilt during training).
+    q_l = _apply_rot(q_w - origin_w[:, None, :], rot_w2l) * q_val[..., None].float()
+    q_nrm_l = _apply_rot(q_nrm_w, rot_w2l) * q_val[..., None].float()
     q_fut_l = (
-        _rotate_z(q_fut_w - origin_w[:, None, None, :], yaw)
+        _apply_rot(q_fut_w - origin_w[:, None, None, :], rot_w2l)
         * q_val[:, :, None, None].float()
     )
-    prev_delta_l = _rotate_z(prev_delta_w, yaw) * prev_ok[..., None].float()
+    prev_delta_l = _apply_rot(prev_delta_w, rot_w2l) * prev_ok[..., None].float()
+
+    # Zero forearm poisoning on real data: mask out above-tabletop SEG_STATIC queries
+    # in both local frame and unjittered physical height above the support plane.
+    above_tbl = q_l[..., 2] > 0.015
+    if table_z_w is not None:
+        above_tbl = above_tbl | ((q_w[..., 2] - table_z_w[:, None]) > 0.015)
+    q_sup_mask = q_val & (~(is_real_obs[:, None] & is_static_seg & above_tbl))
 
     return {
         "query_pts": q_l,
         "query_normals": q_nrm_l,
         "query_valid": q_val,
+        "query_sup_mask": q_sup_mask,
         "query_pts_future": q_fut_l,
         "query_valid_future": q_val_fut,
         "query_vis_future": q_vis_fut,
@@ -933,6 +1290,57 @@ def _sample_queries_and_propagate_gt(
         "query_pts_future_world": q_fut_w,
         "query_prev_delta_world": prev_delta_w,
     }
+
+
+def _corrupt_agent_mask_gpu(
+    seg_agent_only: torch.Tensor,
+    is_real_obs: torch.Tensor,
+    gen: torch.Generator,
+) -> torch.Tensor:
+    """Randomly erode or drop a small patch of SEG_AGENT on 15% of sim samples."""
+    bsz, win_l, n_v, img_h, img_w = seg_agent_only.shape
+    dev = seg_agent_only.device
+    do_corrupt = (torch.rand((bsz,), device=dev, generator=gen) < 0.15) & (~is_real_obs)
+    is_ag = seg_agent_only == SEG_AGENT
+    use_erode = torch.rand((bsz,), device=dev, generator=gen) < 0.50
+    ag_flat = is_ag.reshape(bsz * win_l * n_v, 1, img_h, img_w).float()
+    eroded = (-F.max_pool2d(-ag_flat, kernel_size=3, stride=1, padding=1) > 0.5).view(
+        bsz, win_l, n_v, img_h, img_w
+    )
+    u_n = torch.linspace(0.0, 1.0, img_w, device=dev).view(1, 1, 1, 1, img_w)
+    v_n = torch.linspace(0.0, 1.0, img_h, device=dev).view(1, 1, 1, img_h, 1)
+    cx = torch.rand((bsz, 1, n_v, 1, 1), device=dev, generator=gen)
+    cy = torch.rand((bsz, 1, n_v, 1, 1), device=dev, generator=gen)
+    rx = 0.08 + 0.08 * torch.rand((bsz, 1, n_v, 1, 1), device=dev, generator=gen)
+    ry = 0.08 + 0.08 * torch.rand((bsz, 1, n_v, 1, 1), device=dev, generator=gen)
+    patched = is_ag & ((((u_n - cx) / rx) ** 2 + ((v_n - cy) / ry) ** 2) > 1.0)
+    corrupted = torch.where(use_erode[:, None, None, None, None], eroded, patched)
+    final_ag = torch.where(do_corrupt[:, None, None, None, None], corrupted, is_ag)
+    return torch.where(
+        final_ag,
+        torch.full_like(seg_agent_only, SEG_AGENT),
+        torch.zeros_like(seg_agent_only),
+    )
+
+
+def _jitter_extrinsics_gpu(
+    c2w_hist: torch.Tensor,
+    is_real_obs: torch.Tensor,
+    gen: torch.Generator,
+) -> torch.Tensor:
+    """Apply per-(batch, view) hand-eye calibration jitter (+-6 mm, +-1 deg) on 50% of sim."""
+    bsz, _, n_v, _, _ = c2w_hist.shape
+    dev = c2w_hist.device
+    do_jit = (torch.rand((bsz,), device=dev, generator=gen) < 0.50) & (~is_real_obs)
+    dt = (torch.rand((bsz, n_v, 3), device=dev, generator=gen) - 0.5) * 0.012
+    max_rad = math.radians(1.0)
+    dr = (torch.rand((bsz, n_v, 3), device=dev, generator=gen) - 0.5) * (2.0 * max_rad)
+    m_b = do_jit[:, None, None].float()
+    r_jit = _axis_angle_to_rotmat(dr * m_b)
+    out = c2w_hist.clone()
+    out[..., :3, :3] = torch.matmul(r_jit[:, None], c2w_hist[..., :3, :3])
+    out[..., :3, 3] = c2w_hist[..., :3, 3] + (dt * m_b)[:, None]
+    return out
 
 
 def _to_device(x: Any, device: torch.device) -> Any:
@@ -959,22 +1367,14 @@ def prepare_gpu_batch(
     fine_core_half: float = 0.20,
     coarse_grid_size: int = 48,
     coarse_half: float = 0.60,
+    query_from_clean: bool | None = None,
     rng_seed: int | None = None,
 ) -> dict[str, Any]:
     """Shared train/eval GPU batch preparation (zero ``obj_id`` input leakage!)."""
     req_deg = resolve_degradation_mode(degradation_mode)
-    if req_deg == "train_mix":
-        # Zero-sync CPU RNG: 30% clean / 20% world_only / 50% d435 per batch.
-        mix_rng = random.Random(rng_seed) if rng_seed is not None else random
-        u_mix = mix_rng.random()
-        if u_mix < 0.30:
-            deg_mode = "clean"
-        elif u_mix < 0.50:
-            deg_mode = "world_only"
-        else:
-            deg_mode = "d435"
-    else:
-        deg_mode = req_deg
+    use_clean_queries = (
+        (not training) if query_from_clean is None else bool(query_from_clean)
+    )
 
     dev = torch.device(device)
     gen = torch.Generator(device=dev)
@@ -992,13 +1392,30 @@ def prepare_gpu_batch(
         ).float()  # [B, L, V, 4, 4]
         bsz, win_l, n_v, img_h, img_w = depth_hist.shape
 
+        dt_s = (
+            _to_device(raw_batch["dt_s"], dev).float().reshape(bsz)
+            if "dt_s" in raw_batch
+            else torch.full((bsz,), DT_S, device=dev, dtype=torch.float32)
+        )
+        is_real_obs = (
+            _to_device(raw_batch["is_real_obs"], dev).bool().reshape(bsz)
+            if "is_real_obs" in raw_batch
+            else torch.zeros((bsz,), device=dev, dtype=torch.bool)
+        )
+
         cam_k_hist = cam_k[:, None].expand(bsz, win_l, n_v, 3, 3).contiguous()
         # Strictly binary agent mask for scene unprojection (NEVER exposes seg_id >= 2!).
-        seg_agent_only = torch.where(
+        seg_agent_clean = torch.where(
             seg_hist == SEG_AGENT,
             torch.full_like(seg_hist, SEG_AGENT),
             torch.zeros_like(seg_hist),
         )
+        if training:
+            seg_agent_obs = _corrupt_agent_mask_gpu(seg_agent_clean, is_real_obs, gen)
+            c2w_obs_hist = _jitter_extrinsics_gpu(c2w_hist, is_real_obs, gen)
+        else:
+            seg_agent_obs = seg_agent_clean
+            c2w_obs_hist = c2w_hist
 
         cond_mode = _to_device(raw_batch["cond_mode"], dev).long().view(bsz)
         is_passive = cond_mode == COND_PASSIVE
@@ -1014,17 +1431,49 @@ def prepare_gpu_batch(
             ee_val_hist = ee_val_hist_t
         ee_val_hist = ee_val_hist & (~is_passive)[:, None, None]
 
-        # Unproject all L history frames once; clean frame t is sliced for query sampling & GT.
-        xyz_w_all, nrm_w_all, val_all = unproject_depth_batch(
-            depth_hist, cam_k_hist, c2w_hist, seg_id=seg_agent_only
+        # Unproject observation frames; skip normals when degradation will recompute them.
+        need_clean_normals = req_deg == "clean" and not training
+        xyz_obs_all, nrm_obs_all, val_obs_all = unproject_depth_batch(
+            depth_hist,
+            cam_k_hist,
+            c2w_obs_hist,
+            seg_id=seg_agent_obs,
+            compute_normals=need_clean_normals,
         )
-        xyz_t_clean, val_t_clean = xyz_w_all[:, -1], val_all[:, -1]
-        if deg_mode == "clean":
-            depth_deg = torch.where(val_all, depth_hist.to(dtype=torch.int32), 0).to(
-                dtype=torch.uint16
+        if use_clean_queries and training:
+            xyz_t_clean, _, val_t_clean = unproject_depth_batch(
+                depth_hist[:, -1],
+                cam_k,
+                c2w_hist[:, -1],
+                seg_id=seg_agent_clean[:, -1],
+                compute_normals=False,
             )
-            xyz_deg_w, val_deg = xyz_w_all, val_all
-            nrm_deg_w = nrm_w_all
+        else:
+            xyz_t_clean, val_t_clean = xyz_obs_all[:, -1], val_obs_all[:, -1]
+
+        # Per-sample train_mix modes: sim 15/25/60 (clean/world_only/d435); real 35/65/0.
+        if req_deg == "train_mix":
+            u_mix = torch.rand((bsz,), device=dev, generator=gen)
+            sm_sim = torch.where(u_mix < 0.15, 0, torch.where(u_mix < 0.40, 1, 2))
+            sm_real = torch.where(u_mix < 0.35, 0, 1)
+            sample_modes = torch.where(is_real_obs, sm_real, sm_sim)
+        elif req_deg == "clean":
+            sample_modes = torch.zeros((bsz,), device=dev, dtype=torch.long)
+        elif req_deg == "world_only":
+            sample_modes = torch.ones((bsz,), device=dev, dtype=torch.long)
+        else:
+            sample_modes = torch.where(
+                is_real_obs,
+                torch.ones((bsz,), device=dev, dtype=torch.long),
+                torch.full((bsz,), 2, device=dev, dtype=torch.long),
+            )
+
+        if req_deg == "clean" and not training:
+            depth_deg = torch.where(
+                val_obs_all, depth_hist.to(dtype=torch.int32), 0
+            ).to(dtype=torch.uint16)
+            xyz_deg_w, val_deg = xyz_obs_all, val_obs_all
+            nrm_deg_w = nrm_obs_all
         else:
             agent_pos_hint = torch.where(
                 ee_val_hist[:, -1, :, None], ee_pts_hist_w[:, -1], 0.0
@@ -1033,8 +1482,8 @@ def prepare_gpu_batch(
             ).clamp_min(1.0)
             has_agent = ee_val_hist[:, -1].any(dim=1)
             fallback_anchor = _compute_scene_origin_gpu(
-                xyz_t_clean,
-                val_t_clean,
+                xyz_obs_all[:, -1],
+                val_obs_all[:, -1],
                 origin_mode="scene_median",
                 workspace_anchor=workspace_anchor,
             )
@@ -1048,18 +1497,22 @@ def prepare_gpu_batch(
             )
             depth_deg, xyz_deg_w, val_deg = apply_window_degradation_gpu(
                 depth_hist,
-                xyz_w_all,
-                val_all,
+                xyz_obs_all,
+                val_obs_all,
                 cam_k_hist,
-                c2w_hist,
+                c2w_obs_hist,
                 agent_pos_arg,
-                mode=deg_mode,
+                mode=req_deg,
                 rng_seed=deg_seed,
+                drop_views=True if training else None,
+                is_real_obs=is_real_obs,
+                sample_modes=sample_modes if req_deg == "train_mix" else None,
             )
             nrm_deg_w = _compute_normals_from_xyz_grid(
                 xyz_deg_w.reshape(bsz * win_l * n_v, img_h, img_w, 3),
                 val_deg.reshape(bsz * win_l * n_v, img_h, img_w),
-                c2w_hist.reshape(bsz * win_l * n_v, 4, 4),
+                c2w_obs_hist.reshape(bsz * win_l * n_v, 4, 4),
+                edge_thresh_m=0.04,
             ).view(bsz, win_l, n_v, img_h, img_w, 3)
 
         # 2x2 pixel stride for dense scene encoding (~2 mm spacing >> 5 mm voxels, 4x faster).
@@ -1071,7 +1524,7 @@ def prepare_gpu_batch(
         nrm_t_obs = nrm_deg_w[:, -1]
 
         # Compute gravity-aligned window origin STRICTLY from degraded frame-t observation + EE.
-        origin_w = _compute_scene_origin_gpu(
+        origin_w_raw = _compute_scene_origin_gpu(
             xyz_scene_w[:, -1],
             val_scene[:, -1],
             origin_mode=origin_mode,
@@ -1079,19 +1532,42 @@ def prepare_gpu_batch(
             ee_pts_t=ee_pts_hist_w[:, -1],
             ee_valid_t=ee_val_hist[:, -1],
         )
-        if augment_yaw and training:
-            yaw = torch.rand((bsz,), device=dev, generator=gen) * (2.0 * math.pi)
+        origin_w = origin_w_raw
+        if training:
+            orig_jit_xy = (torch.rand((bsz, 2), device=dev, generator=gen) - 0.5) * 0.10
+            orig_jit_z = (torch.rand((bsz, 1), device=dev, generator=gen) - 0.5) * 0.04
+            origin_w = origin_w + torch.cat((orig_jit_xy, orig_jit_z), dim=-1)
+
+            yaw = (
+                torch.rand((bsz,), device=dev, generator=gen) * (2.0 * math.pi)
+                if augment_yaw
+                else torch.zeros((bsz,), device=dev, dtype=torch.float32)
+            )
+            max_tilt = math.radians(5.0)
+            pitch = (torch.rand((bsz,), device=dev, generator=gen) - 0.5) * (
+                2.0 * max_tilt
+            )
+            roll = (torch.rand((bsz,), device=dev, generator=gen) - 0.5) * (
+                2.0 * max_tilt
+            )
+            rot_w2l = _build_rot_w2l(yaw, pitch, roll)
         else:
             yaw = torch.zeros((bsz,), device=dev, dtype=torch.float32)
+            zeros_b = torch.zeros((bsz,), device=dev, dtype=torch.float32)
+            rot_w2l = _build_rot_w2l(yaw, zeros_b, zeros_b)
 
-        pts_scene_l = _rotate_z(xyz_scene_w - origin_w[:, None, None, :], yaw)
-        nrm_scene_l = _rotate_z(nrm_scene_w, yaw)
+        pts_scene_l = _apply_rot(xyz_scene_w - origin_w[:, None, None, :], rot_w2l)
+        nrm_scene_l = _apply_rot(nrm_scene_w, rot_w2l)
 
         out: dict[str, Any] = {
             "cond_mode": cond_mode,
+            "dt_s": dt_s,
+            "is_real_obs": is_real_obs,
             "frame_origin_w": origin_w,
             "frame_yaw": yaw,
-            "effective_degradation_mode": deg_mode,
+            "frame_rot_w2l": rot_w2l,
+            "effective_degradation_mode": req_deg,
+            "sample_degradation_mode": sample_modes,
             "episode_id": _to_device(raw_batch["episode_id"], dev).long(),
             "timestep": _to_device(raw_batch["timestep"], dev).long(),
             "hidden_locked": _to_device(raw_batch["hidden_locked"], dev).bool(),
@@ -1116,9 +1592,9 @@ def prepare_gpu_batch(
                     val_scene,
                     depth_t_deg,
                     cam_k,
-                    c2w_hist[:, -1],
+                    c2w_obs_hist[:, -1],
                     origin_w,
-                    yaw,
+                    rot_w2l,
                     fine_voxel_size=fine_voxel_size,
                     max_fine_voxels=max_fine_voxels,
                     fine_core_half=fine_core_half,
@@ -1152,25 +1628,69 @@ def prepare_gpu_batch(
             else ee_obs_val_t
         ) & (~is_passive)[:, None, None]
 
+        if training:
+            # Consistent boundary point dropout (0..10 out of 32) across hist/cmd/obs.
+            n_drop_ee = torch.randint(0, 11, (bsz, 1), device=dev, generator=gen)
+            pt_rank = torch.argsort(
+                torch.rand((bsz, NUM_EE_PTS), device=dev, generator=gen), dim=1
+            )
+            ee_keep = pt_rank >= n_drop_ee  # [B, 32]
+            ee_val_hist = ee_val_hist & ee_keep[:, None, :]
+            ee_cmd_val = ee_cmd_val & ee_keep[:, None, :]
+            ee_obs_val = ee_obs_val & ee_keep[:, None, :]
+
+            # Continuous radii multiplicative jitter U(0.65, 1.55) + 20% prob constant 0.010.
+            r_scale = 0.65 + 0.90 * torch.rand((bsz, 1, 1), device=dev, generator=gen)
+            use_const_r = torch.rand((bsz, 1, 1), device=dev, generator=gen) < 0.20
+            ee_rad_hist = torch.where(
+                use_const_r,
+                torch.full_like(ee_rad_hist, 0.010),
+                (ee_rad_hist * r_scale).clamp(0.004, 0.025),
+            )
+            ee_cmd_rad = torch.where(
+                use_const_r,
+                torch.full_like(ee_cmd_rad, 0.010),
+                (ee_cmd_rad * r_scale).clamp(0.004, 0.025),
+            )
+            ee_obs_rad = torch.where(
+                use_const_r,
+                torch.full_like(ee_obs_rad, 0.010),
+                (ee_obs_rad * r_scale).clamp(0.004, 0.025),
+            )
+
         ee_pts_hist_l = (
-            _rotate_z(ee_pts_hist_w - origin_w[:, None, None, :], yaw)
+            _apply_rot(ee_pts_hist_w - origin_w[:, None, None, :], rot_w2l)
             * ee_val_hist[..., None].float()
         )
-        ee_nrm_hist_l = _rotate_z(ee_nrm_hist_w, yaw) * ee_val_hist[..., None].float()
+        if training:
+            # 50% prob 3 mm Gaussian jitter on observed boundary history inputs.
+            do_ee_jit = (torch.rand((bsz,), device=dev, generator=gen) < 0.50)[
+                :, None, None, None
+            ]
+            ee_noise = (
+                torch.randn(ee_pts_hist_l.shape, device=dev, generator=gen) * 0.003
+            )
+            ee_pts_hist_l = (
+                ee_pts_hist_l + torch.where(do_ee_jit, ee_noise, 0.0)
+            ) * ee_val_hist[..., None].float()
+
+        ee_nrm_hist_l = (
+            _apply_rot(ee_nrm_hist_w, rot_w2l) * ee_val_hist[..., None].float()
+        )
         ee_cmd_hist_l = (
-            _rotate_z(ee_cmd_hist_w - origin_w[:, None, None, :], yaw)
+            _apply_rot(ee_cmd_hist_w - origin_w[:, None, None, :], rot_w2l)
             * (ee_val_hist & is_interv[:, None, None])[..., None].float()
         )
         ee_cmd_fut_l = (
-            _rotate_z(ee_cmd_fut_w - origin_w[:, None, None, :], yaw)
+            _apply_rot(ee_cmd_fut_w - origin_w[:, None, None, :], rot_w2l)
             * ee_cmd_val[..., None].float()
         )
-        ee_cmd_nrm_l = _rotate_z(ee_cmd_nrm_w, yaw) * ee_cmd_val[..., None].float()
+        ee_cmd_nrm_l = _apply_rot(ee_cmd_nrm_w, rot_w2l) * ee_cmd_val[..., None].float()
         ee_obs_fut_l = (
-            _rotate_z(ee_obs_fut_w - origin_w[:, None, None, :], yaw)
+            _apply_rot(ee_obs_fut_w - origin_w[:, None, None, :], rot_w2l)
             * ee_obs_val[..., None].float()
         )
-        ee_obs_nrm_l = _rotate_z(ee_obs_nrm_w, yaw) * ee_obs_val[..., None].float()
+        ee_obs_nrm_l = _apply_rot(ee_obs_nrm_w, rot_w2l) * ee_obs_val[..., None].float()
 
         out.update(
             {
@@ -1212,16 +1732,24 @@ def prepare_gpu_batch(
             if "cam2world_fut" in raw_batch
             else None
         )
-        # Clean query-selection origin ensures clean vs d435 eval compares IDENTICAL physical query sets
-        # (model input coordinates STILL use strictly degraded origin_w).
-        query_select_origin_w = _compute_scene_origin_gpu(
-            xyz_t_clean,
-            val_t_clean,
-            origin_mode=origin_mode,
-            workspace_anchor=workspace_anchor,
-            ee_pts_t=ee_pts_hist_w[:, -1],
-            ee_valid_t=ee_val_hist[:, -1],
-        )
+        if use_clean_queries:
+            q_src_xyz = xyz_t_clean
+            q_src_val = val_t_clean
+            # Clean query-selection origin ensures clean vs d435 eval compares IDENTICAL query sets.
+            query_select_origin_w = _compute_scene_origin_gpu(
+                xyz_t_clean,
+                val_t_clean,
+                origin_mode=origin_mode,
+                workspace_anchor=workspace_anchor,
+                ee_pts_t=ee_pts_hist_w[:, -1],
+                ee_valid_t=ee_val_hist[:, -1],
+            )
+        else:
+            # Degraded-observation query sampling during training eliminates clean-query/noisy-scene gap.
+            q_src_xyz = xyz_deg_w[:, -1]
+            q_src_val = val_t_deg
+            query_select_origin_w = origin_w
+
         # Dedicated query RNG guarantees 100% identical query_pts_world across M0 vs M1
         # and across clean vs d435_holes (independent of scene point sampling).
         q_gen = torch.Generator(device=dev)
@@ -1231,20 +1759,22 @@ def prepare_gpu_batch(
             q_gen.seed()
         out.update(
             _sample_queries_and_propagate_gt(
-                xyz_t_clean,
+                q_src_xyz,
                 nrm_t_obs,
-                val_t_clean,
+                q_src_val,
                 seg_hist[:, -1],
                 origin_w,
-                yaw,
+                rot_w2l,
                 _to_device(raw_batch["body_poses_t"], dev).float(),
                 _to_device(raw_batch["body_poses_prev"], dev).float(),
                 _to_device(raw_batch["body_poses_fut"], dev).float(),
                 _to_device(raw_batch["body_valid"], dev).bool(),
                 _to_device(raw_batch["has_prev"], dev).bool(),
+                is_real_obs,
                 num_queries=num_queries,
                 gen=q_gen,
                 query_origin_w=query_select_origin_w,
+                table_z_w=origin_w_raw[:, 2],
                 val_t_deg=val_t_deg,
                 depth_fut=depth_fut,
                 cam_k=cam_k,

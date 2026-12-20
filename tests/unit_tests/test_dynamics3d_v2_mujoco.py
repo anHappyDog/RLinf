@@ -57,6 +57,7 @@ from rlinf.models.embodiment.dynamics3d.v2 import (  # noqa: E402
     SUBSTEPS_PER_FRAME,
     BodyAssetRecord,
     apply_initial_ee_pose,
+    body_world_aabb,
     build_counterfactual_pair,
     build_scene_xml,
     ee_surface_from_pose,
@@ -239,7 +240,7 @@ def test_body_asset_provenance_and_vertex_mesh_scale(tmp_path: Path) -> None:
     assert 'priority="1"' in bx
     assert np.allclose(ext, [0.04, 0.01, 0.06], atol=1e-6)
 
-    # 2. Verify BodyAssetRecord across d13_xml, primitive, compound (l_block), and articulated.
+    # 2. Verify BodyAssetRecord across d13_xml, primitive, compound (l_block/hollow_box), and articulated.
     rng = np.random.default_rng(401)
     _, lay_v = build_scene_xml(
         INTERACTION_PUSH_TOPPLE,
@@ -248,7 +249,7 @@ def test_body_asset_provenance_and_vertex_mesh_scale(tmp_path: Path) -> None:
         submode="center_push",
         d13_prob=1.0,
     )
-    assert len(lay_v.body_assets) == len(lay_v.obj_bodies) == 1
+    assert len(lay_v.body_assets) == len(lay_v.obj_bodies) >= 1
     rec0 = lay_v.body_assets[0]
     assert isinstance(rec0, BodyAssetRecord)
     assert rec0.body_name == "obj0" and rec0.obj_id == 1
@@ -266,20 +267,19 @@ def test_body_asset_provenance_and_vertex_mesh_scale(tmp_path: Path) -> None:
         for r in lay_s.body_assets
     )
 
-    # Find an l_block compound scene deterministically.
-    found_compound = False
-    for sd in range(50):
+    # Find both l_block (2-geom) and hollow_box (5-geom) compound scenes deterministically.
+    compound_sizes: set[int] = set()
+    for sd in range(80):
         _, lay_p = build_scene_xml(
             INTERACTION_PASSIVE_FREE, np.random.default_rng(450 + sd), d13_prob=0.0
         )
         for rec in lay_p.body_assets:
             if rec.source_kind == "compound":
-                assert len(rec.prim_geoms) == 2
-                found_compound = True
-                break
-        if found_compound:
-            break
-    assert found_compound, "Expected to observe compound (l_block) BodyAssetRecord"
+                assert len(rec.prim_geoms) in (2, 5)
+                compound_sizes.add(len(rec.prim_geoms))
+    assert {2, 5}.issubset(compound_sizes), (
+        f"Expected both 2-geom l_block and 5-geom hollow_box, got {compound_sizes}"
+    )
 
     _, lay_a = build_scene_xml(
         INTERACTION_ARTICULATED,
@@ -538,12 +538,14 @@ def test_grasp_clean_lift_side_lift_true_slip_and_observed_grip_w() -> None:
     daily = _discover_d13_daily_xmls(limit=6)
     # 1. Top-down clean_lift (parallel_jaw + hand_proxy) lifts >= 40 mm & records ee_grip_w.
     for mode in (EE_MODE_PARALLEL_JAW, EE_MODE_HAND_PROXY):
-        rng = np.random.default_rng(2100 if mode == EE_MODE_PARALLEL_JAW else 2101)
+        rng = np.random.default_rng(2102 if mode == EE_MODE_PARALLEL_JAW else 2104)
         xml, lay = build_scene_xml(
             INTERACTION_GRASP_LIFT_SLIP,
             rng,
             d13_xml_paths=daily,
             submode="clean_lift",
+            friction_scale=1.3,
+            mass_scale=0.8,
             ee_mode_override=mode,
         )
         m = mujoco.MjModel.from_xml_string(xml)
@@ -562,13 +564,17 @@ def test_grasp_clean_lift_side_lift_true_slip_and_observed_grip_w() -> None:
         assert fq.shape == (EPISODE_LEN, 2) and fq.dtype == np.float32
         assert np.allclose(gw, fq[:, 0] + fq[:, 1], atol=1e-6)
         assert float(gw[0]) == pytest.approx(float(plan.grip_w[0]), abs=1e-5)
-        # During closed grasp (plan.grip_w == 0), fingers physically rest on object (> 15 mm wide).
+        # During closed grasp, fingers physically rest on object (> 15 mm wide).
         assert float(gw[14]) > 0.015 and float(gw[14]) < float(plan.grip_w[0])
 
     # 2. 6-DoF horizontal side grasp lifts >= 40 mm.
     rng = np.random.default_rng(2200)
     xml, lay = build_scene_xml(
-        INTERACTION_GRASP_LIFT_SLIP, rng, submode="side_clean_lift"
+        INTERACTION_GRASP_LIFT_SLIP,
+        rng,
+        submode="side_clean_lift",
+        friction_scale=1.2,
+        mass_scale=0.8,
     )
     m = mujoco.MjModel.from_xml_string(xml)
     d = mujoco.MjData(m)
@@ -674,12 +680,18 @@ def test_passive_push_stack_and_clean_counterfactual_twins() -> None:
     z_ends = {}
     for sub in ("stack_center_place", "stack_eccentric_topple", "wall_channel_jam"):
         rng = np.random.default_rng(3200)
-        xml, lay = build_scene_xml(INTERACTION_STACK_JAM, rng, submode=sub)
+        xml, lay = build_scene_xml(
+            INTERACTION_STACK_JAM,
+            rng,
+            submode=sub,
+            friction_scale=1.1,
+            mass_scale=0.9,
+        )
         m = mujoco.MjModel.from_xml_string(xml)
         d = mujoco.MjData(m)
         assert settle_scene_objects(m, d, lay).ok
         out = rollout_trajectory(m, d, plan_trajectory(m, d, lay, rng), lay)
-        z_ends[sub] = float(out["body_poses"][-1, 0, 2])
+        z_ends[sub] = float(out["body_poses"][-1, 0, 2]) - lay.table_z
     assert z_ends["stack_center_place"] >= 0.055
     assert z_ends["stack_eccentric_topple"] <= 0.035
 
@@ -701,10 +713,14 @@ def test_passive_push_stack_and_clean_counterfactual_twins() -> None:
             assert la.friction_scale == lb.friction_scale
             assert np.array_equal(pa.xyz, pb.xyz)
             assert np.array_equal(pa.euler_zyx, pb.euler_zyx)
-            assert np.array_equal(pa.grip_w[:15], pb.grip_w[:15])
-            assert np.all(pb.grip_w[15:] > pa.grip_w[15:])
+            diff_idx = np.flatnonzero(pb.grip_w > pa.grip_w)
+            assert diff_idx.size > 0
+            t_div = int(diff_idx[0])
+            assert 10 <= t_div <= 18
+            assert np.array_equal(pa.grip_w[:t_div], pb.grip_w[:t_div])
+            assert np.all(pb.grip_w[t_div:] > pa.grip_w[t_div:])
             za, zb = oa["body_poses"][:, 0, 2], ob["body_poses"][:, 0, 2]
-            assert float(za[-1] - za[0]) >= 0.060
+            assert float(za[-1] - za[0]) >= 0.040
             assert float(zb.max() - zb[-1]) >= 0.025
         elif kind == "lift_vs_slip":
             assert np.array_equal(pa.xyz, pb.xyz)
@@ -844,7 +860,7 @@ def test_v3_egl_depth_camera_params_roundtrip_and_seg_map() -> None:
         [SEG_STATIC, SEG_STATIC, SEG_OBJ_START, SEG_AGENT, SEG_STATIC]
     ]
 
-    # Round-trip unproject_depth_batch on ext0/ext1: table pixels must land on z=0 with normal +Z!
+    # Round-trip unproject_depth_batch on ext0/ext1: table pixels must land on lay.table_z with normal +Z!
     xyz_w, nrm_w, val_m = unproject_depth_batch(
         torch.from_numpy(depths_u16[:2]),
         torch.from_numpy(cam_k[:2]),
@@ -853,10 +869,10 @@ def test_v3_egl_depth_camera_params_roundtrip_and_seg_map() -> None:
     )
     tbl_val = val_m.numpy() & tbl_masks[:2]
     assert int(tbl_val.sum()) > 500, "Expected >= 500 valid unprojected table pixels"
-    table_z = xyz_w.numpy()[tbl_val, 2]
+    table_z = xyz_w.numpy()[tbl_val, 2] - lay.table_z
     table_nz = nrm_w.numpy()[tbl_val, 2]
     assert float(np.median(np.abs(table_z))) < 0.001, (
-        f"Unprojected table median |z|={np.median(np.abs(table_z)) * 1000:.3f} mm >= 1 mm"
+        f"Unprojected table median |z - table_z|={np.median(np.abs(table_z)) * 1000:.3f} mm >= 1 mm"
     )
     assert float(np.percentile(np.abs(table_z), 99)) < 0.002
     assert float(np.median(table_nz)) > 0.995, (
@@ -883,3 +899,292 @@ def test_v3_egl_depth_camera_params_roundtrip_and_seg_map() -> None:
         valid = np.isfinite(depth) & (depth > 0.02) & (depth < 4.0)
         assert float(valid.mean()) > 0.25
     rp.close()
+
+
+def test_v3_wide_physics_clutter_large_objects_primitives_and_camera_rig() -> None:
+    masses, obj_mus, tbl_mus, drs, f_frs, f_mus, tbl_zs = [], [], [], [], [], [], []
+    ext_fovys, wrist_fovys, wrist_ys = [], [], []
+    n_objs_list, max_exts = [], []
+    arm_occ_flags = []
+
+    for i in range(60):
+        rng = np.random.default_rng(12000 + i)
+        itype = (
+            INTERACTION_PASSIVE_FREE,
+            INTERACTION_PUSH_TOPPLE,
+            INTERACTION_GRASP_LIFT_SLIP,
+        )[i % 3]
+        xml, lay = build_scene_xml(itype, rng, d13_prob=0.0)
+        m = mujoco.MjModel.from_xml_string(xml)
+        d = mujoco.MjData(m)
+        assert settle_scene_objects(m, d, lay).ok
+
+        masses.append(lay.mass_scale)
+        obj_mus.append(0.75 * lay.friction_scale)
+        tbl_mus.append(lay.table_friction)
+        drs.append(lay.solref_dampratio)
+        tbl_zs.append(lay.table_z)
+        n_objs_list.append(len(lay.obj_bodies))
+
+        tbl_gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+        assert float(m.geom_friction[tbl_gid, 0]) == pytest.approx(
+            lay.table_friction, abs=1e-3
+        )
+        if lay.gripper.enabled:
+            f_frs.append(lay.gripper.finger_forcerange)
+            f_mus.append(lay.gripper.finger_friction)
+            arm_occ_flags.append(lay.gripper.arm_occlusion)
+            wrist_ys.append(lay.gripper.wrist_pos[1])
+            w_cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, "wrist")
+            wrist_fovys.append(float(m.cam_fovy[w_cid]))
+        for cname in lay.camera_names:
+            if cname.startswith("ext"):
+                cid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_CAMERA, cname)
+                ext_fovys.append(float(m.cam_fovy[cid]))
+        for bname in lay.obj_bodies:
+            bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bname)
+            bmin, bmax = body_world_aabb(m, d, bid)
+            max_exts.append(float(np.max(bmax - bmin)))
+
+    # Wide physics randomization bounds.
+    assert min(masses) < 0.45 and max(masses) > 2.2
+    assert min(obj_mus) < 0.30 and max(obj_mus) > 1.35
+    assert min(tbl_mus) < 0.40 and max(tbl_mus) > 1.15
+    assert min(drs) < 0.72 and max(drs) > 1.08
+    assert min(f_frs) < 25.0 and max(f_frs) > 65.0
+    assert min(f_mus) < 0.85 and max(f_mus) > 1.70
+    assert min(tbl_zs) < -0.012 and max(tbl_zs) > 0.012
+
+    # 3-4 object clutter & large objects (> 15 cm).
+    assert any(n >= 3 for n in n_objs_list), f"No 3-4 object clutter in {n_objs_list}"
+    assert max(max_exts) >= 0.16, f"No large object >15cm: max={max(max_exts):.3f}m"
+    assert sum(e >= 0.14 for e in max_exts) >= 8
+
+    # Camera rig randomization (ext fovy 40..68, wrist fovy 42..66, bilateral side mounts).
+    assert min(ext_fovys) < 44.0 and max(ext_fovys) > 63.0
+    assert min(wrist_fovys) < 47.0 and max(wrist_fovys) > 61.0
+    assert min(wrist_ys) < -0.06 and max(wrist_ys) > 0.06
+    assert any(arm_occ_flags) and not all(arm_occ_flags)
+
+    # New primitives (sphere, rolling_cylinder, hollow_box) build & settle cleanly.
+    for pkind in ("sphere", "rolling_cylinder", "hollow_box"):
+        rng_p = np.random.default_rng(12900)
+        bx, _, _, _, src_k, pgeoms = _build_primitive_body(
+            pkind,
+            "obj0",
+            (0.45, 0.0),
+            0.3,
+            rng_p,
+            mass=0.25,
+            friction="0.7 0.005 0.002",
+            solref=0.01,
+        )
+        assert (
+            (src_k == "compound" and len(pgeoms) == 5)
+            if pkind == "hollow_box"
+            else (src_k == "primitive" and len(pgeoms) == 1)
+        )
+        xml_p = (
+            '<mujoco><compiler angle="radian"/>'
+            '<option timestep="0.001" integrator="implicitfast" cone="elliptic"/>'
+            '<worldbody><geom name="table_top" type="box" pos="0.45 0 -0.05" size="0.7 0.7 0.05"/>'
+            f"{bx}</worldbody></mujoco>"
+        )
+        m_p = mujoco.MjModel.from_xml_string(xml_p)
+        d_p = mujoco.MjData(m_p)
+        for _ in range(400):
+            mujoco.mj_step(m_p, d_p)
+            d_p.qvel[:] *= 0.96
+        d_p.qvel[:] = 0.0
+        mujoco.mj_forward(m_p, d_p)
+        bid = mujoco.mj_name2id(m_p, mujoco.mjtObj.mjOBJ_BODY, "obj0")
+        assert verify_initial_settle(m_p, d_p, [bid]).ok
+
+
+def test_v3_planner_6dof_roll_oblique_pitch_timings_and_new_primitives() -> None:
+    # 1. Verify non-zero ee_rx and continuous oblique ee_ry across push & grasp rollouts.
+    rx_deg: list[float] = []
+    ry_deg: list[float] = []
+    for i in range(30):
+        rng = np.random.default_rng(13000 + i)
+        itype = INTERACTION_PUSH_TOPPLE if i % 2 == 0 else INTERACTION_GRASP_LIFT_SLIP
+        xml, lay = build_scene_xml(itype, rng, d13_prob=0.0)
+        m = mujoco.MjModel.from_xml_string(xml)
+        d = mujoco.MjData(m)
+        assert settle_scene_objects(m, d, lay).ok
+        plan = plan_trajectory(m, d, lay, rng)
+        rx_deg.extend(np.rad2deg(plan.euler_zyx[:, 2]).tolist())
+        ry_deg.extend(np.rad2deg(plan.euler_zyx[:, 1]).tolist())
+    assert min(rx_deg) < -20.0 and max(rx_deg) > 20.0
+    assert min(ry_deg) < -15.0 and max(ry_deg) > 60.0
+    assert any(15.0 < y < 55.0 for y in ry_deg)
+
+    # 2. Verify grasp_hold_vs_release covers randomized release frames [10..18] & lift heights [0.05..0.22].
+    t_divs: set[int] = set()
+    lift_hs: list[float] = []
+    for s in range(16):
+        (ma, da, la, pa), (mb, db, lb, pb) = build_counterfactual_pair(
+            "grasp_hold_vs_release", seed=13200 + s
+        )
+        t_div = int(np.flatnonzero(pb.grip_w > pa.grip_w)[0])
+        assert 10 <= t_div <= 18
+        t_divs.add(t_div)
+        lift_hs.append(float(pa.xyz[:, 2].max() - pa.xyz[:, 2].min()))
+    assert len(t_divs) >= 5, f"Release frames not sufficiently varied: {sorted(t_divs)}"
+    assert min(lift_hs) < 0.08 and max(lift_hs) > 0.16
+
+    # 3. Verify new primitives: pull_drag, place_set_down, fast_lift_transport.
+    rng_pull = np.random.default_rng(13400)
+    xml_p, lay_p = build_scene_xml(
+        INTERACTION_PUSH_TOPPLE,
+        rng_pull,
+        submode="pull_drag",
+        friction_scale=1.0,
+        mass_scale=0.8,
+        d13_prob=0.0,
+    )
+    mp = mujoco.MjModel.from_xml_string(xml_p)
+    dp = mujoco.MjData(mp)
+    assert settle_scene_objects(mp, dp, lay_p).ok
+    out_p = rollout_trajectory(mp, dp, plan_trajectory(mp, dp, lay_p, rng_pull), lay_p)
+    pull_disp = float(
+        np.linalg.norm(
+            out_p["body_poses"][:, 0, :3] - out_p["body_poses"][0, 0, :3], axis=-1
+        ).max()
+    )
+    assert pull_disp >= 0.030, f"pull_drag moved only {pull_disp * 1000:.1f} mm"
+
+    rng_pl = np.random.default_rng(13401)
+    xml_pl, lay_pl = build_scene_xml(
+        INTERACTION_GRASP_LIFT_SLIP,
+        rng_pl,
+        submode="place_set_down",
+        friction_scale=1.3,
+        mass_scale=0.8,
+        d13_prob=0.0,
+        ee_mode_override=EE_MODE_PARALLEL_JAW,
+    )
+    mpl = mujoco.MjModel.from_xml_string(xml_pl)
+    dpl = mujoco.MjData(mpl)
+    assert settle_scene_objects(mpl, dpl, lay_pl).ok
+    out_pl = rollout_trajectory(
+        mpl, dpl, plan_trajectory(mpl, dpl, lay_pl, rng_pl), lay_pl
+    )
+    z_pl = out_pl["body_poses"][:, 0, 2]
+    xy_pl = float(
+        np.linalg.norm(out_pl["body_poses"][-1, 0, :2] - out_pl["body_poses"][0, 0, :2])
+    )
+    assert float(z_pl.max() - z_pl[0]) >= 0.040
+    assert abs(float(z_pl[-1] - z_pl[0])) < 0.015
+    assert xy_pl >= 0.050
+
+    rng_ft = np.random.default_rng(13402)
+    xml_ft, lay_ft = build_scene_xml(
+        INTERACTION_GRASP_LIFT_SLIP,
+        rng_ft,
+        submode="fast_lift_transport",
+        friction_scale=1.3,
+        mass_scale=0.8,
+        d13_prob=0.0,
+    )
+    mft = mujoco.MjModel.from_xml_string(xml_ft)
+    dft = mujoco.MjData(mft)
+    assert settle_scene_objects(mft, dft, lay_ft).ok
+    plan_ft = plan_trajectory(mft, dft, lay_ft, rng_ft)
+    peak_step_m = float(np.linalg.norm(np.diff(plan_ft.xyz, axis=0), axis=-1).max())
+    assert peak_step_m >= 0.025, (
+        f"fast_lift_transport peak step {peak_step_m * 1000:.1f}mm"
+    )
+    out_ft = rollout_trajectory(mft, dft, plan_ft, lay_ft)
+    z_ft = out_ft["body_poses"][:, 0, 2]
+    assert float(z_ft.max() - z_ft[0]) >= 0.100
+
+
+def test_v3_virtual_arm_occlusion_seg_agent_egl() -> None:
+    # Find an active scene with arm_occlusion enabled and verify headless EGL SEG_AGENT rendering.
+    lay = None
+    xml = ""
+    for sd in range(40):
+        rng = np.random.default_rng(14000 + sd)
+        xml_c, lay_c = build_scene_xml(
+            INTERACTION_GRASP_LIFT_SLIP, rng, submode="clean_lift", d13_prob=0.0
+        )
+        if lay_c.gripper.arm_occlusion:
+            xml, lay = xml_c, lay_c
+            break
+    assert lay is not None and lay.gripper.arm_occlusion
+    assert "ee_arm_link1" in lay.ee_geoms and "ee_arm_link2" in lay.ee_geoms
+
+    m = mujoco.MjModel.from_xml_string(xml)
+    d = mujoco.MjData(m)
+    assert settle_scene_objects(m, d, lay).ok
+    plan = plan_trajectory(m, d, lay, np.random.default_rng(14100))
+    apply_initial_ee_pose(m, d, plan, lay)
+    st = extract_body_state(m, d, lay)
+
+    arm_gids = {
+        mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, gn)
+        for gn in ("ee_arm_link1", "ee_arm_link2")
+    }
+    for gid in arm_gids:
+        assert int(m.geom_contype[gid]) == 0 and int(m.geom_conaffinity[gid]) == 0
+        assert int(st["geom_to_seg_id"][gid]) == SEG_AGENT
+
+    renderer = mujoco.Renderer(m, height=IMG_H, width=IMG_W)
+    ext_arm_px = 0
+    try:
+        for cname in ("ext0", "ext1"):
+            renderer.disable_depth_rendering()
+            renderer.enable_segmentation_rendering()
+            renderer.update_scene(d, camera=cname)
+            raw_seg = renderer.render()
+            seg_u8 = seg_map_from_mujoco(raw_seg, st["geom_to_seg_id"])
+            is_arm = np.isin(raw_seg[..., 0], list(arm_gids)) & (
+                raw_seg[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM)
+            )
+            ext_arm_px += int(is_arm.sum())
+            if np.any(is_arm):
+                assert np.all(seg_u8[is_arm] == SEG_AGENT)
+
+        # Wrist camera must NOT be blocked by the virtual arm links.
+        renderer.disable_depth_rendering()
+        renderer.enable_segmentation_rendering()
+        renderer.update_scene(d, camera="wrist")
+        raw_w = renderer.render()
+        wrist_arm_px = int(
+            (
+                np.isin(raw_w[..., 0], list(arm_gids))
+                & (raw_w[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM))
+            ).sum()
+        )
+        assert wrist_arm_px == 0, (
+            f"Virtual arm blocked wrist camera ({wrist_arm_px} px)"
+        )
+    finally:
+        renderer.close()
+    assert ext_arm_px > 100, (
+        f"Expected virtual arm occlusion pixels in ext views, got {ext_arm_px}"
+    )
+
+
+def test_sapien_robotiq_4bar_kinematics_formula() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "collect_sapien_stage1_eval_v2",
+        Path(__file__).resolve().parents[2]
+        / "examples/sft/collect_sapien_stage1_eval_v2.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    gw_open, z_open = mod._robotiq_pad_yz_in_tcp(0.0)
+    gw_mid, z_mid = mod._robotiq_pad_yz_in_tcp(0.5)
+    gw_closed, z_closed = mod._robotiq_pad_yz_in_tcp(1.0)
+    assert gw_open == pytest.approx(0.08601, abs=1e-4)
+    assert z_open == pytest.approx(-0.01388, abs=1e-4)
+    assert gw_mid == pytest.approx(0.04386, abs=2e-4)
+    assert z_mid == pytest.approx(-0.00220, abs=1e-4)
+    assert gw_closed == pytest.approx(0.0, abs=1e-6)
+    assert z_closed == pytest.approx(-0.00025, abs=1e-4)

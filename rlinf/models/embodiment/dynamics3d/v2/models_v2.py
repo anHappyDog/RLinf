@@ -29,6 +29,7 @@ from .raw_schema import (
     COND_INTERVENTIONAL,
     COND_OBSERVATIONAL,
     COND_PASSIVE,
+    DT_S,
     NUM_EE_PTS,
 )
 
@@ -151,20 +152,25 @@ class Stage1V2Config:
     fine_voxel_size: float = 0.005
     fine_core_half: float = 0.20
     max_fine_voxels: int = 2048
+    num_register_tokens: int = 4
     coarse_grid_size: int = 48
     coarse_half: float = 0.60
     coarse_in_dim: int | None = None
     coarse_base_channels: int = 48
     coarse_out_dim: int = 64
+    coarse_full_res: bool = True
 
     # x1-CFM & Motion-Slot (M2) parameters.
     disp_scale: float = 20.0
-    cfm_noise_alpha: float = 0.80
+    cfm_noise_alpha: float = 0.0
     default_nfe: int = 4
     num_motion_slots: int = 8
     slot_residual_scale: float = 0.25
+    slot_residual_cap_m: float = 0.015
 
-    # Loss weights.
+    # Loss weights & real-OBS boundary jitter.
+    huber_beta: float = 0.6
+    real_gt_bnd_noise_m: float = 0.003
     mover_thresh_m: float = 0.005
     mover_weight: float = 4.0
     static_obj_weight: float = 1.0
@@ -210,8 +216,8 @@ class Stage1V2Config:
 
     @property
     def fine_in_dim(self) -> int:
-        """Feature width per Morton 5 mm voxel: center(3)+offset(3)+normal(3)+vis(3)+occ(L)."""
-        return 12 + self.hist_len
+        """Feature width per Morton 5 mm voxel: z(1)+offset(3)+normal(3)+vis(3)+occ(L)."""
+        return 10 + self.hist_len
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON-compatible dictionary."""
@@ -300,6 +306,24 @@ def _local_disp_to_world(
     return disp_local
 
 
+def _extract_dt_feat(
+    batch: dict[str, Any], bsz: int, device: torch.device
+) -> torch.Tensor:
+    """Compute well-conditioned 4D frame-interval features (monotonic + phase-diverse)."""
+    raw = batch.get("dt_s")
+    if raw is None:
+        dt = torch.full((bsz,), DT_S, device=device, dtype=torch.float32)
+    else:
+        dt = torch.as_tensor(raw, device=device, dtype=torch.float32).reshape(-1)
+        dt = dt.expand(bsz) if dt.numel() == 1 else dt.reshape(bsz)
+    dt = dt.clamp_min(1e-4)
+    log_r = torch.log(dt / DT_S)
+    lin_r = (dt - DT_S) / DT_S
+    return torch.stack(
+        (log_r, lin_r, torch.sin(2.0 * log_r), torch.cos(2.0 * log_r)), dim=-1
+    )
+
+
 def _sinusoidal_t_embed(t: torch.Tensor, dim: int) -> torch.Tensor:
     """Sinusoidal embedding for continuous flow time ``t in [0, 1]``."""
     half = dim // 2
@@ -359,16 +383,19 @@ def sample_correlated_noise(
     query_valid: torch.Tensor,
     horizon: int,
     *,
-    alpha: float = 0.80,
+    alpha: float = 0.0,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Sample structured low-rank rigid + IID Gaussian CFM noise (zero ``obj_id``).
+    """Sample CFM noise; defaults to pure non-leaking IID Gaussian (``alpha=0.0``).
 
-    Computes ``eps = alpha * eps_global_rigid + sqrt(1 - alpha^2) * eps_iid`` with
-    unit marginal variance per coordinate around the valid query centroid.
+    When ``alpha > 0``, blends global rigid + IID noise with unit marginal variance.
     """
     bsz, nq, _ = query_pts.shape
     dev = query_pts.device
+    if alpha <= 0.0:
+        return torch.randn(
+            (bsz, nq, horizon, 3), device=dev, dtype=torch.float32, generator=generator
+        )
     with torch.amp.autocast(dev.type, enabled=False):
         qv_bool = query_valid.to(dtype=torch.bool)
         pts = torch.where(qv_bool.unsqueeze(-1), query_pts.float(), 0.0)
@@ -583,31 +610,45 @@ class ResBlock3D(nn.Module):
 
 
 class CoarseConv3dUNet(nn.Module):
-    """Global 25 mm (48^3 -> 24^3 -> 12^3 -> 24^3) lightweight 3D U-Net branch."""
+    """Global 25 mm (48^3 -> 24^3 -> 12^3 -> 24^3 -> 48^3) lightweight 3D U-Net branch."""
 
     def __init__(self, config: Stage1V2Config) -> None:
         super().__init__()
         c1 = config.coarse_base_channels
+        c0 = max(8, c1 // 2)
         c2 = 2 * c1
         c_out = config.coarse_out_dim
+        g0 = 8 if c0 % 8 == 0 else (4 if c0 % 4 == 0 else 1)
+        g_out = 8 if c_out % 8 == 0 else (4 if c_out % 4 == 0 else 1)
         assert config.coarse_in_dim is not None
-        self.stem = nn.Conv3d(
-            config.coarse_in_dim, c1, kernel_size=2, stride=2, padding=0, bias=False
+        self.coarse_full_res = bool(config.coarse_full_res)
+        self.stem48 = nn.Sequential(
+            nn.Conv3d(config.coarse_in_dim, c0, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(g0, c0),
+            nn.SiLU(),
         )
+        self.stem = nn.Conv3d(c0, c1, kernel_size=2, stride=2, padding=0, bias=False)
         self.enc24 = nn.Sequential(ResBlock3D(c1), ResBlock3D(c1))
         self.down12 = nn.Conv3d(c1, c2, kernel_size=2, stride=2, padding=0, bias=False)
         self.mid12 = nn.Sequential(ResBlock3D(c2), ResBlock3D(c2))
         self.fuse24 = nn.Sequential(
             nn.Conv3d(c1 + c2, c_out, kernel_size=3, padding=1, bias=False),
             ResBlock3D(c_out),
-            nn.GroupNorm(8 if c_out % 8 == 0 else 4, c_out),
+            nn.GroupNorm(g_out, c_out),
             nn.SiLU(),
         )
+        if self.coarse_full_res:
+            self.fuse48 = nn.Sequential(
+                nn.Conv3d(c0 + c_out, c_out, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(g_out, c_out),
+                nn.SiLU(),
+            )
         self.global_proj = _mlp(2 * c2, config.dim)
 
     def forward(self, coarse_grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode `[B, C_in, 48, 48, 48]` into `(coarse_vol [B, C_out, 24, 24, 24], global [B, D])`."""
-        x24 = self.enc24(self.stem(coarse_grid))
+        """Encode `[B, C_in, G, G, G]` into `(coarse_vol [B, C_out, G, G, G], global [B, D])`."""
+        d0 = self.stem48(coarse_grid)
+        x24 = self.enc24(self.stem(d0))
         x12 = self.mid12(self.down12(x24))
         g_avg = x12.mean(dim=(2, 3, 4))
         g_max = x12.amax(dim=(2, 3, 4))
@@ -616,6 +657,11 @@ class CoarseConv3dUNet(nn.Module):
             x12, size=x24.shape[-3:], mode="trilinear", align_corners=False
         )
         vol24 = self.fuse24(torch.cat((x24, up24), dim=1))
+        if self.coarse_full_res:
+            up48 = F.interpolate(
+                vol24, size=d0.shape[-3:], mode="trilinear", align_corners=False
+            )
+            return self.fuse48(torch.cat((d0, up48), dim=1)), global_feat
         return vol24, global_feat
 
 
@@ -666,13 +712,13 @@ def _extract_scene_point_history(
 
 
 class PointFlowEncoder(nn.Module):
-    """M0: Multi-frame (L=4) 3D-RoPE spatiotemporal point Transformer encoder."""
+    """M0: Multi-frame (L=4) 3D-RoPE spatiotemporal point Transformer encoder (zero XY beacon)."""
 
     def __init__(self, config: Stage1V2Config) -> None:
         super().__init__()
         self.config = config
         self.rope = RoPE3D(config.dim // config.heads)
-        self.pt_mlp = _mlp(11, config.dim)
+        self.pt_mlp = _mlp(5, config.dim)
         self.time_emb = nn.Embedding(config.hist_len, config.dim)
         self.reg_tokens = nn.Parameter(
             torch.randn(1, config.num_registers, config.dim) * 0.02
@@ -684,6 +730,7 @@ class PointFlowEncoder(nn.Module):
             ]
         )
         self.out_norm = nn.RMSNorm(config.dim, eps=1e-6)
+        self.dt_mlp = _mlp(4, config.dim)
 
     def forward(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Encode multi-frame stratified local points into reusable ``scene_mem``."""
@@ -698,17 +745,11 @@ class PointFlowEncoder(nn.Module):
             p_safe = torch.where(val[..., None], pts, 0.0)
             n_safe = torch.where(val[..., None], nrm, 0.0)
             pt_in = torch.cat(
-                (
-                    p_safe,
-                    bounded_rel_vec(p_safe, 0.05),
-                    n_safe,
-                    val.float().unsqueeze(-1),
-                ),
-                dim=-1,
-            )
-            pt_in = pt_in.reshape(bsz, seq, 11)
+                (p_safe[..., 2:3], n_safe, val.float().unsqueeze(-1)), dim=-1
+            ).reshape(bsz, seq, 5)
             pos_pts = p_safe.reshape(bsz, seq, 3)
             val_flat = val.reshape(bsz, seq)
+            dt_feat = _extract_dt_feat(batch, bsz, dev)
 
         w_dtype = self.pt_mlp[0].weight.dtype
         toks = self.pt_mlp(pt_in.to(w_dtype))
@@ -745,17 +786,77 @@ class PointFlowEncoder(nn.Module):
         x = self.out_norm(x)
         scene_tokens = x[:, :seq] * val_flat[..., None].to(x.dtype)
         reg_out = x[:, seq:]
+        dt_emb = self.dt_mlp(dt_feat.to(w_dtype)).to(x.dtype)
         return {
             "scene_tokens": scene_tokens,
             "scene_pos": pos_pts,
             "scene_valid": val_flat,
-            "global_latent": reg_out.mean(dim=1),
+            "global_latent": reg_out.mean(dim=1) + dt_emb,
             "coarse_vol": None,
         }
 
 
+class RegisterBridge(nn.Module):
+    """O(M * R) bidirectional voxel <-> global register attention bridging Morton cliffs."""
+
+    def __init__(self, dim: int, heads: int) -> None:
+        super().__init__()
+        self.r_heads = max(1, min(2, heads))
+        hdim_r = max(8, (dim // 4) // self.r_heads)
+        self.mid_dim = self.r_heads * hdim_r
+        self.hdim_r = hdim_r
+
+        self.n_r1 = nn.RMSNorm(dim, eps=1e-6)
+        self.n_x1 = nn.RMSNorm(dim, eps=1e-6)
+        self.r_q = nn.Linear(dim, self.mid_dim)
+        self.x_kv = nn.Linear(dim, 2 * self.mid_dim)
+        self.r_proj = nn.Linear(self.mid_dim, dim)
+
+        self.n_x2 = nn.RMSNorm(dim, eps=1e-6)
+        self.n_r2 = nn.RMSNorm(dim, eps=1e-6)
+        self.x_q = nn.Linear(dim, self.mid_dim)
+        self.r_kv = nn.Linear(dim, 2 * self.mid_dim)
+        self.x_proj = nn.Linear(self.mid_dim, dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        r: torch.Tensor,
+        vox_valid: torch.Tensor,
+        vox_key_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather voxels -> registers, then broadcast updated registers -> voxels."""
+        bsz, mvox, _ = x.shape
+        n_reg = r.shape[1]
+        nh, hd = self.r_heads, self.hdim_r
+
+        # 1) Gather: R registers attend to all M voxels.
+        rq = self.r_q(self.n_r1(r)).view(bsz, n_reg, nh, hd)
+        xk, xv = self.x_kv(self.n_x1(x)).view(bsz, mvox, 2, nh, hd).unbind(2)
+        rq = F.rms_norm(rq, (hd,), eps=1e-6).transpose(1, 2)
+        xk = F.rms_norm(xk, (hd,), eps=1e-6).transpose(1, 2)
+        xv = xv.transpose(1, 2)
+        r_upd = F.scaled_dot_product_attention(rq, xk, xv, attn_mask=vox_key_mask)
+        has_vox = vox_valid.any(dim=1, keepdim=True).unsqueeze(-1).to(r.dtype)
+        r = r + has_vox * self.r_proj(
+            r_upd.transpose(1, 2).reshape(bsz, n_reg, self.mid_dim)
+        )
+
+        # 2) Broadcast: all M voxels attend to R updated registers.
+        xq = self.x_q(self.n_x2(x)).view(bsz, mvox, nh, hd)
+        rk, rv = self.r_kv(self.n_r2(r)).view(bsz, n_reg, 2, nh, hd).unbind(2)
+        xq = F.rms_norm(xq, (hd,), eps=1e-6).transpose(1, 2)
+        rk = F.rms_norm(rk, (hd,), eps=1e-6).transpose(1, 2)
+        rv = rv.transpose(1, 2)
+        x_upd = F.scaled_dot_product_attention(xq, rk, rv)
+        x = x + vox_valid.unsqueeze(-1).to(x.dtype) * self.x_proj(
+            x_upd.transpose(1, 2).reshape(bsz, mvox, self.mid_dim)
+        )
+        return x, r
+
+
 class SparseVoxelEncoder(nn.Module):
-    """M1: Fine 5 mm Morton shifted-window FlashAttention + coarse 25 mm 3D U-Net."""
+    """M1: Fine 5 mm Morton shifted-window + global registers + 48^3 coarse 3D U-Net."""
 
     def __init__(self, config: Stage1V2Config) -> None:
         super().__init__()
@@ -769,8 +870,23 @@ class SparseVoxelEncoder(nn.Module):
                 for _ in range(config.enc_layers)
             ]
         )
+        self.num_register_tokens = int(config.num_register_tokens)
+        if self.num_register_tokens > 0:
+            self.reg_tokens = nn.Parameter(
+                torch.randn(1, self.num_register_tokens, config.dim) * 0.02
+            )
+            self.reg_bridges = nn.ModuleList(
+                [
+                    RegisterBridge(config.dim, config.heads)
+                    for _ in range(config.enc_layers)
+                ]
+            )
+            self.reg_norm = nn.RMSNorm(config.dim, eps=1e-6)
+            self.global_fuse = _mlp(3 * config.dim, config.dim)
+        else:
+            self.global_fuse = _mlp(2 * config.dim, config.dim)
         self.out_norm = nn.RMSNorm(config.dim, eps=1e-6)
-        self.global_fuse = _mlp(2 * config.dim, config.dim)
+        self.dt_mlp = _mlp(4, config.dim)
 
     def _build_coarse_grid_from_pts(
         self,
@@ -872,6 +988,7 @@ class SparseVoxelEncoder(nn.Module):
         with torch.amp.autocast(dev.type, enabled=False):
             pts_safe = torch.where(val[..., None], pts, 0.0)
             nrm_safe = torch.where(val[..., None], nrm, 0.0)
+            pts_flat = pts_safe.reshape(bsz, win_l * npts, 3)
             val_flat = val.reshape(bsz, win_l * npts)
             t_oh = (
                 F.one_hot(torch.arange(win_l, device=dev), num_classes=win_l)
@@ -893,12 +1010,13 @@ class SparseVoxelEncoder(nn.Module):
                 (nrm_safe.reshape(bsz, win_l * npts, 3), vis_flat, t_oh), dim=-1
             )
             vox = morton3d_sort_voxels(
-                pts_safe.reshape(bsz, win_l * npts, 3),
+                pts_flat,
                 val_flat,
                 voxel_size=cfg.fine_voxel_size,
                 max_voxels=cfg.max_fine_voxels,
                 core_half=cfg.fine_core_half,
                 feats=feats_in,
+                priority_mask=(pts_flat[..., 2] > 0.012),
             )
             vf = vox["voxel_feats"]
             v_nrm = vf[..., :3]
@@ -914,7 +1032,9 @@ class SparseVoxelEncoder(nn.Module):
             )
             vox_feats = torch.where(
                 vox_valid[..., None],
-                torch.cat((vox_centers, sub_off, v_nrm, v_vis, v_occ), dim=-1),
+                torch.cat(
+                    (vox_centers[..., 2:3], sub_off, v_nrm, v_vis, v_occ), dim=-1
+                ),
                 0.0,
             )
             coarse_grid = (
@@ -975,11 +1095,14 @@ class SparseVoxelEncoder(nn.Module):
         return y[:, pad_left : pad_left + mvox]
 
     def forward(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Encode Morton 5 mm fine voxels + 25 mm coarse 3D U-Net into ``scene_mem``."""
+        """Encode Morton 5 mm fine voxels + registers + 48^3 coarse 3D U-Net."""
         cfg = self.config
         vox_feats, vox_centers, vox_valid, coarse_grid = (
             self._extract_voxels_and_coarse(batch)
         )
+        bsz = vox_centers.shape[0]
+        dev = vox_centers.device
+        dt_feat = _extract_dt_feat(batch, bsz, dev)
         w_dtype = self.fine_mlp[0].weight.dtype
         coarse_vol, coarse_global = self.coarse_unet(coarse_grid.to(w_dtype))
         coarse_at_vox = _sample_coarse_vol(coarse_vol, vox_centers, cfg.coarse_half)
@@ -997,16 +1120,35 @@ class SparseVoxelEncoder(nn.Module):
             if len(self.blocks) > 1
             else even_tables
         )
-        for idx, blk in enumerate(self.blocks):
-            x = self._window_block(
-                blk, x, odd_tables if (idx % 2 == 1) else even_tables
-            )
+        if self.num_register_tokens > 0:
+            r = self.reg_tokens.to(x.dtype).expand(bsz, -1, -1)
+            vox_key_mask = _safe_key_mask(vox_valid)[:, None, None, :]
+            for idx, (blk, bridge) in enumerate(zip(self.blocks, self.reg_bridges)):
+                x = self._window_block(
+                    blk, x, odd_tables if (idx % 2 == 1) else even_tables
+                )
+                x, r = bridge(x, r, vox_valid, vox_key_mask)
+            r = self.reg_norm(r)
+        else:
+            r = None
+            for idx, blk in enumerate(self.blocks):
+                x = self._window_block(
+                    blk, x, odd_tables if (idx % 2 == 1) else even_tables
+                )
         x = self.out_norm(x) * vox_valid.unsqueeze(-1).to(x.dtype)
 
         vf = vox_valid.float().unsqueeze(-1).to(x.dtype)
         fine_pool = (x * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
-        global_latent = self.global_fuse(
-            torch.cat((coarse_global.to(x.dtype), fine_pool), dim=-1)
+        if r is not None:
+            global_latent = self.global_fuse(
+                torch.cat((coarse_global.to(x.dtype), fine_pool, r.mean(dim=1)), dim=-1)
+            )
+        else:
+            global_latent = self.global_fuse(
+                torch.cat((coarse_global.to(x.dtype), fine_pool), dim=-1)
+            )
+        global_latent = global_latent + self.dt_mlp(dt_feat.to(w_dtype)).to(
+            global_latent.dtype
         )
         return {
             "scene_tokens": x,
@@ -1067,14 +1209,15 @@ class BoundaryDynamics(nn.Module):
         self.config = config
         dim = config.dim
         self.rope = RoPE3D(dim // config.heads)
-        # Per-point history input: pts(3)+rel(4)+nrm(3)+rad(1)+hist_rel(4L)+cmd_err(4L)+val(L).
-        hist_pt_dim = 11 + 9 * config.hist_len
+        # Per-point history input (zero absolute XY): z(1)+nrm(3)+rad(1)+hist_rel(4L)+cmd_err(4L)+val(L).
+        hist_pt_dim = 5 + 9 * config.hist_len
         self.hist_enc = BoundaryPrimitiveEncoder(
             hist_pt_dim, dim, config.heads, config.mlp_ratio
         )
         self.cmd_fut_mlp = _mlp(12, dim)
         self.horizon_emb = nn.Embedding(config.horizon, dim)
         self.mode_emb = nn.Embedding(3, dim)
+        self.dt_mlp = _mlp(4, dim)
         self.cond_fuse = _mlp(3 * dim, dim)
         self.blocks = nn.ModuleList(
             [
@@ -1084,6 +1227,9 @@ class BoundaryDynamics(nn.Module):
         )
         self.out_norm = nn.RMSNorm(dim, eps=1e-6)
         self.delta_head = _mlp(dim, 3)
+        # Zero-init residual head so initial predictions start right at the physics anchor.
+        nn.init.zeros_(self.delta_head[-1].weight)
+        nn.init.zeros_(self.delta_head[-1].bias)
         self.sat_head = _mlp(2 * dim, 4, hidden_dim=dim // 2)
 
     @staticmethod
@@ -1225,10 +1371,14 @@ class BoundaryDynamics(nn.Module):
             cmd_err = torch.where(
                 cmd_h_val[..., None], bounded_rel_vec(cmd_diff, 0.08), 0.0
             )
+            if self.training:
+                # 40% random cmd_err dropout prevents overfitting MuJoCo PD stiffness.
+                drop_cerr = torch.rand((bsz, 1, 1, 1), device=dev) < 0.40
+                cmd_err = torch.where(drop_cerr, torch.zeros_like(cmd_err), cmd_err)
+
             hist_pt_in = torch.cat(
                 (
-                    pts_cur_m,
-                    bounded_rel_vec(pts_cur_m, 0.05),
+                    pts_cur_m[..., 2:3],
                     nrm_cur_m,
                     rad_cur_m.unsqueeze(-1),
                     hist_rel.permute(0, 2, 1, 3).reshape(bsz, n_p, 4 * cfg.hist_len),
@@ -1261,8 +1411,24 @@ class BoundaryDynamics(nn.Module):
                 ),
                 dim=-1,
             )
-            # Always anchor boundary residual to continuous current pts_cur_m (never lagging cmd_pts_f_m).
-            base_pos = pts_cur_m[:, None, :, :].expand(bsz, hor, n_p, 3)
+            # Physics anchor: commanded future pose on INT; damped constant-vel B1 on OBS.
+            if pts_h_m.shape[1] >= 2:
+                v_ok = (val_h_m[:, -1] & val_h_m[:, -2])[..., None]
+                v_ee = torch.where(
+                    v_ok, (pts_h_m[:, -1] - pts_h_m[:, -2]).clamp(-0.06, 0.06), 0.0
+                )
+            else:
+                v_ee = torch.zeros_like(pts_cur_m)
+            h_mult = torch.arange(1, hor + 1, device=dev, dtype=torch.float32).view(
+                1, hor, 1, 1
+            )
+            obs_anchor = pts_cur_m[:, None, :, :] + h_mult * v_ee[:, None, :, :]
+            base_pos = torch.where(
+                bnd_val_fut[..., None],
+                torch.where(u_mask4, cmd_pts_f_m, obs_anchor),
+                0.0,
+            )
+            dt_feat = _extract_dt_feat(batch, bsz, dev)
 
         p_hist, g_hist = self.hist_enc(hist_pt_in, pts_cur_m, val_cur_m)
         w_dtype = self.cmd_fut_mlp[0].weight.dtype
@@ -1295,10 +1461,11 @@ class BoundaryDynamics(nn.Module):
                 ),
                 dim=-1,
             )
-        )
+        ) + self.dt_mlp(dt_feat.to(w_dtype)).to(q_hp.dtype)
 
         seq_hp = hor * n_p
         x = q_hp.reshape(bsz, seq_hp, cfg.dim)
+        # Target-pose 3D-RoPE queries scene obstacles AT predicted/commanded future contact pose.
         pos_hp = base_pos.reshape(bsz, seq_hp, 3)
         val_hp = bnd_val_fut.reshape(bsz, seq_hp)
         attn_dtype = resolve_attn_dtype(x)
@@ -1341,13 +1508,16 @@ class BoundaryDynamics(nn.Module):
             "bnd_normals_future": cmd_nrm_m,
             "bnd_radii_future": cmd_rad_m,
             "pts_cur": pts_cur_m,
+            "nrm_cur": nrm_cur_m,
+            "rad_cur": rad_cur_m,
+            "val_cur": val_cur_m,
             "cmd_dropped": cmd_dropped,
             "eff_mode": eff_mode,
         }
 
 
 class MotionSlotHead(nn.Module):
-    """M2: K=8 learned motion slots predicting shared se(3) twists + soft weights + residual."""
+    """M2: K=8 competitive Slot-Attention motion slots (2 iters) + capped residual."""
 
     def __init__(self, config: Stage1V2Config) -> None:
         super().__init__()
@@ -1361,7 +1531,8 @@ class MotionSlotHead(nn.Module):
         self.slot_q = nn.Linear(dim, dim)
         self.slot_k = nn.Linear(dim, dim)
         self.slot_v = nn.Linear(dim, dim)
-        self.slot_out = _mlp(dim, dim)
+        self.slot_out = _mlp(2 * dim, dim)
+        self.slot_final_norm = nn.RMSNorm(dim, eps=1e-6)
         self.twist_head = _mlp(dim, 6 * config.horizon)
         self.assign_q = nn.Linear(dim, dim)
         self.assign_k = nn.Linear(dim, dim)
@@ -1373,24 +1544,26 @@ class MotionSlotHead(nn.Module):
         query_pts: torch.Tensor,
         query_valid: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
-        """Decompose predicted motion into shared slot SE(3) twists around slot centroids + residual."""
+        """Decompose predicted motion via competitive 2-iter Slot Attention + capped residual."""
         cfg = self.config
         bsz, nq, dim = h_q.shape
         hor = cfg.horizon
         k_s = self.k_slots
         scale = 1.0 / math.sqrt(float(dim))
 
-        # 1) Slots attend to decoded query features (zero obj_id used).
-        sq = self.slot_q(
-            self.slot_n_q(self.slot_queries.to(h_q.dtype).expand(bsz, -1, -1))
-        )
-        sk = self.slot_k(self.slot_n_k(h_q))
-        sv = self.slot_v(h_q)
-        logits_kq = torch.bmm(sq, sk.transpose(1, 2)) * scale  # [B, K, Q]
-        q_mask = _safe_key_mask(query_valid)
-        logits_kq = logits_kq.masked_fill(~q_mask.unsqueeze(1), -1e4)
-        attn_kq = torch.softmax(logits_kq.float(), dim=-1).to(sv.dtype)
-        s_lat = self.slot_out(torch.bmm(attn_kq, sv) + sq)  # [B, K, D]
+        # 1) Competitive Slot Attention along dim=1 (slots), 2 iterations (zero obj_id used).
+        sk = self.slot_k(self.slot_n_k(h_q))  # [B, Q, D]
+        sv = self.slot_v(h_q)  # [B, Q, D]
+        q_mask_f = query_valid.to(dtype=torch.bool).float().unsqueeze(1)  # [B, 1, Q]
+        slots = self.slot_queries.to(h_q.dtype).expand(bsz, -1, -1)  # [B, K, D]
+        for _ in range(2):
+            sq = self.slot_q(self.slot_n_q(slots))  # [B, K, D]
+            logits = torch.bmm(sq, sk.transpose(1, 2)) * scale  # [B, K, Q]
+            attn_k = torch.softmax(logits.float(), dim=1) * q_mask_f
+            attn_norm = attn_k / attn_k.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            updates = torch.bmm(attn_norm.to(sv.dtype), sv)  # [B, K, D]
+            slots = slots + self.slot_out(torch.cat((slots, updates), dim=-1))
+        s_lat = self.slot_final_norm(slots)
 
         # 2) Soft point-to-slot assignment weights w_ik: [B, Q, K].
         w_logits = (
@@ -1421,8 +1594,8 @@ class MotionSlotHead(nn.Module):
             disp_rigid_k = (rot_rel - rel[:, :, :, None, :]) + trans[:, None, :, :, :]
             disp_rigid = torch.einsum("bqk,bqkhd->bqhd", w_ik, disp_rigid_k)
 
-            # 5) Small per-point residual eps_i.
-            eps_i = res_raw * (cfg.slot_residual_scale / cfg.disp_scale)
+            # 5) Capped per-point residual eps_i (|eps_i| <= slot_residual_cap_m = 15 mm).
+            eps_i = cfg.slot_residual_cap_m * torch.tanh(res_raw)
             pred_m = (disp_rigid + eps_i) * query_valid.float()[:, :, None, None]
 
         return {
@@ -1436,7 +1609,7 @@ class MotionSlotHead(nn.Module):
 
 
 class QueryDynamicsDecoder(nn.Module):
-    """Coupled 4-layer 3D-RoPE decoder with scene/boundary KV caching for fast rollouts."""
+    """Coupled 4-layer 3D-RoPE decoder (ZERO mode_emb, ZERO sat_proj, ZERO XY beacon)."""
 
     def __init__(self, config: Stage1V2Config) -> None:
         super().__init__()
@@ -1444,15 +1617,16 @@ class QueryDynamicsDecoder(nn.Module):
         dim = config.dim
         self.rope = RoPE3D(dim // config.heads)
 
-        q_in_dim = 10 + (3 * config.horizon if config.objective == "cfm" else 0)
+        # Query input: z-height(1) + normal(3) [+ x_t(3H) for CFM] [+ coarse_out_dim for M1].
+        q_in_dim = 4 + (3 * config.horizon if config.objective == "cfm" else 0)
         if config.encoder_type == "m1_sparse_voxel":
             q_in_dim += config.coarse_out_dim
         self.q_in_mlp = _mlp(q_in_dim, dim)
 
         self.bnd_tok_mlp = _mlp(12, dim)
-        self.horizon_emb = nn.Embedding(config.horizon, dim)
-        self.mode_emb = nn.Embedding(3, dim)
-        self.sat_proj = _mlp(4 * config.horizon, dim)
+        # horizon + 1 slots: h=0 current frame t, h=1..H future frames t+1..t+H.
+        self.horizon_emb = nn.Embedding(config.horizon + 1, dim)
+        self.dt_mlp = _mlp(4, dim)
         if config.objective == "cfm":
             self.t_mlp = _mlp(dim, dim)
         self.cond_fuse = _mlp(3 * dim, dim)
@@ -1484,37 +1658,62 @@ class QueryDynamicsDecoder(nn.Module):
         bnd_rad_fut: torch.Tensor,
         bnd_val_fut: torch.Tensor,
         pts_cur: torch.Tensor,
+        nrm_cur: torch.Tensor | None = None,
+        rad_cur: torch.Tensor | None = None,
+        val_cur: torch.Tensor | None = None,
     ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], torch.Tensor, torch.Tensor]:
-        """Encode future boundary tokens and project their KV once across NFE steps."""
+        """Encode current ``t=0`` + future ``t+1..t+H`` boundary tokens once across NFE steps."""
         cfg = self.config
         bsz, hor, n_p, _ = bnd_pts_fut.shape
         dev = bnd_pts_fut.device
         with torch.amp.autocast(dev.type, enabled=False):
-            vm = bnd_val_fut.bool()
-            delta = torch.where(
-                vm[..., None], bnd_pts_fut.float() - pts_cur.float()[:, None], 0.0
+            p0 = pts_cur.float()
+            n0 = (
+                torch.zeros_like(p0)
+                if nrm_cur is None
+                else nrm_cur.to(device=dev, dtype=torch.float32)
             )
+            r0 = (
+                torch.full((bsz, n_p), 0.01, device=dev, dtype=torch.float32)
+                if rad_cur is None
+                else rad_cur.to(device=dev, dtype=torch.float32)
+            )
+            v0 = (
+                bnd_val_fut[:, 0].bool()
+                if val_cur is None
+                else val_cur.to(device=dev, dtype=torch.bool)
+            )
+
+            all_pts = torch.cat((p0[:, None], bnd_pts_fut.float()), dim=1)
+            all_nrm = torch.cat((n0[:, None], bnd_nrm_fut.float()), dim=1)
+            all_rad = torch.cat((r0[:, None], bnd_rad_fut.float()), dim=1)
+            all_val = torch.cat((v0[:, None], bnd_val_fut.bool()), dim=1)
+            hor_tot = hor + 1
+
+            delta = torch.where(all_val[..., None], all_pts - p0[:, None], 0.0)
             b_in = torch.cat(
                 (
                     delta,
                     bounded_rel_vec(delta, 0.05),
-                    torch.where(vm[..., None], bnd_nrm_fut.float(), 0.0),
-                    torch.where(vm, bnd_rad_fut.float(), 0.0).unsqueeze(-1),
-                    vm.float().unsqueeze(-1),
+                    torch.where(all_val[..., None], all_nrm, 0.0),
+                    torch.where(all_val, all_rad, 0.0).unsqueeze(-1),
+                    all_val.float().unsqueeze(-1),
                 ),
                 dim=-1,
             )
-            b_pos = torch.where(vm[..., None], bnd_pts_fut.float(), 0.0).reshape(
-                bsz, hor * n_p, 3
+            b_pos = torch.where(all_val[..., None], all_pts, 0.0).reshape(
+                bsz, hor_tot * n_p, 3
             )
-            b_val = vm.reshape(bsz, hor * n_p)
+            b_val = all_val.reshape(bsz, hor_tot * n_p)
 
         w_dtype = self.bnd_tok_mlp[0].weight.dtype
-        h_ids = torch.arange(hor, device=dev)
+        h_ids = torch.arange(hor_tot, device=dev)
         b_tok = self.bnd_tok_mlp(b_in.to(w_dtype)) + self.horizon_emb(h_ids)[
             None, :, None, :
         ].to(w_dtype)
-        b_tok = (b_tok * vm[..., None].to(b_tok.dtype)).reshape(bsz, hor * n_p, cfg.dim)
+        b_tok = (b_tok * all_val[..., None].to(b_tok.dtype)).reshape(
+            bsz, hor_tot * n_p, cfg.dim
+        )
 
         cos, sin = self.rope.cos_sin(
             b_pos, b_val, cfg.dim // cfg.heads, resolve_attn_dtype(b_tok)
@@ -1533,8 +1732,7 @@ class QueryDynamicsDecoder(nn.Module):
         bnd_kvs: list[tuple[torch.Tensor, torch.Tensor]],
         bnd_val_flat: torch.Tensor,
         bnd_pool: torch.Tensor,
-        eff_mode: torch.Tensor,
-        sat_witness: torch.Tensor,
+        dt_feat: torch.Tensor,
         *,
         scene_kv_cache: list[tuple[torch.Tensor, torch.Tensor]],
         coarse_q_feat: torch.Tensor | None = None,
@@ -1550,7 +1748,7 @@ class QueryDynamicsDecoder(nn.Module):
         with torch.amp.autocast(dev.type, enabled=False):
             qp = torch.where(qv[..., None], query_pts.float(), 0.0)
             qn = torch.where(qv[..., None], query_normals.float(), 0.0)
-            parts = [qp, bounded_rel_vec(qp, 0.05), qn]
+            parts = [qp[..., 2:3], qn]
             if cfg.objective == "cfm":
                 if x_t is None:
                     raise ValueError("CFM decoder requires noisy trajectory x_t")
@@ -1582,20 +1780,10 @@ class QueryDynamicsDecoder(nn.Module):
         sc_val = _repeat_batch(scene_mem["scene_valid"], reps_sc)
         b_val = _repeat_batch(bnd_val_flat, reps_b)
         b_pool_r = _repeat_batch(bnd_pool, reps_b).to(q_tok.dtype)
-        mode_r = _repeat_batch(eff_mode, reps_b)
-        sat_r = _repeat_batch(sat_witness, reps_b).reshape(bsz, 4 * cfg.horizon)
+        dt_r = _repeat_batch(dt_feat, reps_b)
+        dt_emb = self.dt_mlp(dt_r.to(w_dtype)).to(q_tok.dtype)
 
-        cond = self.cond_fuse(
-            torch.cat(
-                (
-                    glob_sc,
-                    b_pool_r,
-                    self.mode_emb(mode_r).to(q_tok.dtype)
-                    + self.sat_proj(sat_r.to(w_dtype)).to(q_tok.dtype),
-                ),
-                dim=-1,
-            )
-        )
+        cond = self.cond_fuse(torch.cat((glob_sc, b_pool_r, dt_emb), dim=-1))
         if cfg.objective == "cfm":
             if t_cfm is None:
                 raise ValueError("CFM decoder requires flow time t_cfm")
@@ -1644,7 +1832,7 @@ class QueryDynamicsDecoder(nn.Module):
 
 
 class Stage1V2Dynamics(nn.Module):
-    """Unified Stage 1 V2 3D world-dynamics model with joint boundary/scene decomposition."""
+    """Unified Stage 1 V2/V3 3D world-dynamics model with joint boundary/scene decomposition."""
 
     def __init__(self, config: Stage1V2Config) -> None:
         super().__init__()
@@ -1705,6 +1893,8 @@ class Stage1V2Dynamics(nn.Module):
         batch: dict[str, Any],
         *,
         gt_boundary_mix_prob: float | None = None,
+        is_real_obs: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Apply joint decomposition & 2-level oracle ladder for ``B_future_cond``."""
         cfg = self.config
@@ -1730,17 +1920,57 @@ class Stage1V2Dynamics(nn.Module):
             if gt_boundary_mix_prob is None
             else float(gt_boundary_mix_prob)
         )
-        if (not self.training) or ("ee_pts_obs_future" not in batch) or mix_p <= 0.0:
+        real_b = (
+            is_real_obs.to(device=dev, dtype=torch.bool).reshape(bsz)
+            if (is_real_obs is not None and self.training)
+            else torch.zeros((bsz,), device=dev, dtype=torch.bool)
+        )
+        if (not self.training) or ("ee_pts_obs_future" not in batch):
+            return pred_pts, nrm_f, rad_f, val_f
+        if mix_p <= 0.0 and is_real_obs is None:
             return pred_pts, nrm_f, rad_f, val_f
 
         gt_pts, gt_nrm, gt_rad, gt_val = self._extract_gt_boundary(
             batch, nrm_f, rad_f, val_f
         )
-        use_gt = torch.rand((bsz,), device=dev) < mix_p
-        pts_cond = torch.where(use_gt[:, None, None, None], gt_pts, pred_pts)
-        nrm_cond = torch.where(use_gt[:, None, None, None], gt_nrm, nrm_f)
-        rad_cond = torch.where(use_gt[:, None, None], gt_rad, rad_f)
-        val_cond = torch.where(use_gt[:, None, None], gt_val, val_f)
+        with torch.amp.autocast(dev.type, enabled=False):
+            if cfg.real_gt_bnd_noise_m > 0.0:
+                p_noise = (
+                    torch.randn(
+                        gt_pts.shape,
+                        device=dev,
+                        dtype=torch.float32,
+                        generator=generator,
+                    )
+                    * cfg.real_gt_bnd_noise_m
+                )
+                n_noise = (
+                    torch.randn(
+                        gt_nrm.shape,
+                        device=dev,
+                        dtype=torch.float32,
+                        generator=generator,
+                    )
+                    * 0.05
+                )
+                gt_pts_real = gt_pts + p_noise
+                gt_nrm_real = F.normalize(gt_nrm + n_noise, dim=-1, eps=1e-6)
+            else:
+                gt_pts_real = gt_pts
+                gt_nrm_real = gt_nrm
+
+            gt_pts_eff = torch.where(real_b[:, None, None, None], gt_pts_real, gt_pts)
+            gt_nrm_eff = torch.where(real_b[:, None, None, None], gt_nrm_real, gt_nrm)
+            rand_gt = (
+                (torch.rand((bsz,), device=dev, generator=generator) < mix_p)
+                if mix_p > 0.0
+                else torch.zeros((bsz,), device=dev, dtype=torch.bool)
+            )
+            use_gt = rand_gt | real_b
+            pts_cond = torch.where(use_gt[:, None, None, None], gt_pts_eff, pred_pts)
+            nrm_cond = torch.where(use_gt[:, None, None, None], gt_nrm_eff, nrm_f)
+            rad_cond = torch.where(use_gt[:, None, None], gt_rad, rad_f)
+            val_cond = torch.where(use_gt[:, None, None], gt_val, val_f)
         return (
             torch.where(val_cond[..., None], pts_cond, 0.0),
             nrm_cond,
@@ -1778,8 +2008,7 @@ class Stage1V2Dynamics(nn.Module):
         bnd_kvs: list[tuple[torch.Tensor, torch.Tensor]],
         bnd_val_flat: torch.Tensor,
         bnd_pool: torch.Tensor,
-        eff_mode: torch.Tensor,
-        sat_witness: torch.Tensor,
+        dt_feat: torch.Tensor,
         *,
         scene_kv_cache: list[tuple[torch.Tensor, torch.Tensor]],
         coarse_q_feat: torch.Tensor | None,
@@ -1787,7 +2016,7 @@ class Stage1V2Dynamics(nn.Module):
         nfe: int,
         generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Euler-integrate x1-CFM from correlated noise over `nfe` steps."""
+        """Euler-integrate x1-CFM from non-leaking IID Gaussian noise over `nfe` steps."""
         if nfe < 1:
             raise ValueError(f"nfe must be >= 1, got {nfe}")
         cfg = self.config
@@ -1820,8 +2049,7 @@ class Stage1V2Dynamics(nn.Module):
                 bnd_kvs,
                 bnd_val_flat,
                 bnd_pool,
-                eff_mode,
-                sat_witness,
+                dt_feat,
                 scene_kv_cache=scene_kv_cache,
                 coarse_q_feat=cq_k,
                 x_t=x,
@@ -1854,10 +2082,18 @@ class Stage1V2Dynamics(nn.Module):
         bnd_out = self.boundary_dynamics(scene_mem, batch, apply_cmd_dropout=False)
         b_pts, b_nrm, b_rad, b_val = self._select_future_boundary(bnd_out, batch)
         q_pts, q_nrm, q_val = self._query_inputs(batch)
+        dt_feat = _extract_dt_feat(batch, q_pts.shape[0], q_pts.device)
 
         scene_kv = self.decoder.prepare_scene_kv(scene_mem)
         bnd_kvs, bnd_val_flat, bnd_pool = self.decoder.prepare_boundary_kv(
-            b_pts, b_nrm, b_rad, b_val, bnd_out["pts_cur"]
+            b_pts,
+            b_nrm,
+            b_rad,
+            b_val,
+            bnd_out["pts_cur"],
+            bnd_out["nrm_cur"],
+            bnd_out["rad_cur"],
+            bnd_out["val_cur"],
         )
         coarse_q = self._sample_coarse_query(scene_mem, q_pts)
 
@@ -1870,8 +2106,7 @@ class Stage1V2Dynamics(nn.Module):
                 bnd_kvs,
                 bnd_val_flat,
                 bnd_pool,
-                bnd_out["eff_mode"],
-                bnd_out["saturation_witness"],
+                dt_feat,
                 scene_kv_cache=scene_kv,
                 coarse_q_feat=coarse_q,
                 num_samples=num_samples,
@@ -1887,8 +2122,7 @@ class Stage1V2Dynamics(nn.Module):
                 bnd_kvs,
                 bnd_val_flat,
                 bnd_pool,
-                bnd_out["eff_mode"],
-                bnd_out["saturation_witness"],
+                dt_feat,
                 scene_kv_cache=scene_kv,
                 coarse_q_feat=coarse_q,
             )
@@ -1940,6 +2174,8 @@ class Stage1V2Dynamics(nn.Module):
         bsz, n_cand, hor, n_p, _ = candidate_ee_cmd_future.shape
         bc = bsz * n_cand
         q_pts, q_nrm, q_val = self._query_inputs(batch)
+        dt_feat_b = _extract_dt_feat(batch, bsz, q_pts.device)
+        dt_feat_bc = _repeat_batch(dt_feat_b, n_cand)
 
         # Precompute scene-only tensors ONCE at batch size B!
         bnd_scene_kv = self.boundary_dynamics.prepare_scene_kv(scene_mem)
@@ -1956,6 +2192,13 @@ class Stage1V2Dynamics(nn.Module):
             "ee_radii_hist": _repeat_batch(hist["rad_hist"], n_cand),
             "ee_valid_hist": _repeat_batch(hist["val_hist"], n_cand),
         }
+        if "dt_s" in batch:
+            dt_t = torch.as_tensor(
+                batch["dt_s"], device=q_pts.device, dtype=torch.float32
+            ).reshape(-1)
+            dt_t = dt_t.expand(bsz) if dt_t.numel() == 1 else dt_t.reshape(bsz)
+            cand_batch["dt_s"] = _repeat_batch(dt_t, n_cand)
+
         cmd_override: dict[str, torch.Tensor] = {
             "ee_pts_cmd_future": candidate_ee_cmd_future.reshape(bc, hor, n_p, 3)
         }
@@ -1985,6 +2228,9 @@ class Stage1V2Dynamics(nn.Module):
             bnd_out["bnd_radii_future"],
             bnd_out["bnd_valid_future"],
             bnd_out["pts_cur"],
+            bnd_out["nrm_cur"],
+            bnd_out["rad_cur"],
+            bnd_out["val_cur"],
         )
 
         qp_bc = _repeat_batch(q_pts, n_cand)
@@ -2001,8 +2247,7 @@ class Stage1V2Dynamics(nn.Module):
                 bnd_kvs,
                 bnd_val_flat,
                 bnd_pool,
-                bnd_out["eff_mode"],
-                bnd_out["saturation_witness"],
+                dt_feat_bc,
                 scene_kv_cache=dec_scene_kv,
                 coarse_q_feat=cq_bc,
                 num_samples=num_samples,
@@ -2018,8 +2263,7 @@ class Stage1V2Dynamics(nn.Module):
                 bnd_kvs,
                 bnd_val_flat,
                 bnd_pool,
-                bnd_out["eff_mode"],
-                bnd_out["saturation_witness"],
+                dt_feat_bc,
                 scene_kv_cache=dec_scene_kv,
                 coarse_q_feat=cq_bc,
             )
@@ -2051,8 +2295,10 @@ class Stage1V2Dynamics(nn.Module):
         t_cfm: torch.Tensor | None = None,
         nfe: int | None = None,
         gt_boundary_mix_prob: float | None = None,
+        _is_real_obs_train: torch.Tensor | None = None,
+        _generator: torch.Generator | None = None,
     ) -> dict[str, Any]:
-        """Run full forward pass (never reads ``obj_id`` or ``seg_id >= 2``)."""
+        """Run full forward pass (never reads ``obj_id``, ``seg_id >= 2``, or ``is_real_obs``)."""
         cfg = self.config
         if cfg.objective == "cfm" and x_t is None:
             res = self.sample_flow(batch, scene_mem=scene_mem, num_samples=1, nfe=nfe)
@@ -2064,13 +2310,25 @@ class Stage1V2Dynamics(nn.Module):
             scene_mem = self.encode_scene(batch)
         bnd_out = self.boundary_dynamics(scene_mem, batch)
         b_pts, b_nrm, b_rad, b_val = self._select_future_boundary(
-            bnd_out, batch, gt_boundary_mix_prob=gt_boundary_mix_prob
+            bnd_out,
+            batch,
+            gt_boundary_mix_prob=gt_boundary_mix_prob,
+            is_real_obs=_is_real_obs_train,
+            generator=_generator,
         )
         q_pts, q_nrm, q_val = self._query_inputs(batch)
+        dt_feat = _extract_dt_feat(batch, q_pts.shape[0], q_pts.device)
 
         scene_kv = self.decoder.prepare_scene_kv(scene_mem)
         bnd_kvs, bnd_val_flat, bnd_pool = self.decoder.prepare_boundary_kv(
-            b_pts, b_nrm, b_rad, b_val, bnd_out["pts_cur"]
+            b_pts,
+            b_nrm,
+            b_rad,
+            b_val,
+            bnd_out["pts_cur"],
+            bnd_out["nrm_cur"],
+            bnd_out["rad_cur"],
+            bnd_out["val_cur"],
         )
         coarse_q = self._sample_coarse_query(scene_mem, q_pts)
 
@@ -2082,8 +2340,7 @@ class Stage1V2Dynamics(nn.Module):
             bnd_kvs,
             bnd_val_flat,
             bnd_pool,
-            bnd_out["eff_mode"],
-            bnd_out["saturation_witness"],
+            dt_feat,
             scene_kv_cache=scene_kv,
             coarse_q_feat=coarse_q,
             x_t=x_t,
@@ -2150,7 +2407,7 @@ class Stage1V2Dynamics(nn.Module):
         generator: torch.Generator | None = None,
         gt_boundary_mix_prob: float | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-        """Compute full Stage 1 V2 multi-branch loss with ZERO CPU-GPU syncs."""
+        """Compute full Stage 1 V3 multi-branch loss with ZERO CPU-GPU syncs."""
         cfg = self.config
         q_pts_raw = batch["query_pts"].float()
         bsz = q_pts_raw.shape[0]
@@ -2158,6 +2415,7 @@ class Stage1V2Dynamics(nn.Module):
         q_val = batch.get(
             "query_valid", torch.ones(q_pts_raw.shape[:2], device=dev)
         ).bool()
+        q_sup = batch.get("query_sup_mask", q_val).to(device=dev, dtype=torch.bool)
         q_pts = torch.where(q_val[..., None], q_pts_raw, 0.0)
         q_fut_raw = batch["query_pts_future"].float()
         fut_val = batch.get(
@@ -2167,9 +2425,17 @@ class Stage1V2Dynamics(nn.Module):
                 torch.ones(q_fut_raw.shape[:3], device=dev, dtype=torch.bool),
             ),
         ).bool()
-        sup_mask = q_val[:, :, None] & fut_val
+        sup_mask = q_val[:, :, None] & q_sup[:, :, None] & fut_val
         q_fut = torch.where(sup_mask[..., None], q_fut_raw, 0.0)
         gt_disp = torch.where(sup_mask[..., None], q_fut - q_pts[:, :, None, :], 0.0)
+
+        raw_real = batch.get("is_real_obs")
+        if raw_real is not None:
+            real_b = torch.as_tensor(raw_real, device=dev, dtype=torch.bool).reshape(
+                bsz
+            )
+        else:
+            real_b = torch.zeros((bsz,), device=dev, dtype=torch.bool)
 
         x_t: torch.Tensor | None = None
         t_cfm: torch.Tensor | None = None
@@ -2192,49 +2458,56 @@ class Stage1V2Dynamics(nn.Module):
             x_t=x_t,
             t_cfm=t_cfm,
             gt_boundary_mix_prob=gt_boundary_mix_prob,
+            _is_real_obs_train=real_b if raw_real is not None else None,
+            _generator=generator,
         )
 
         with torch.amp.autocast(dev.type, enabled=False):
             zero = torch.zeros((), device=dev, dtype=torch.float32)
 
-            # 1) Stratum-weighted motion flow loss (movers upweighted, static obj & env 0.3x).
+            # 1) Continuous mover-weighted motion flow loss (exact 0 grad on ~query_sup_mask).
             gt_norm = gt_disp.norm(dim=-1)
-            is_mover = gt_norm > cfg.mover_thresh_m
+            mover_w = 1.0 + 3.0 * (gt_norm / 0.03).clamp(0.0, 1.0)
             if "query_obj_id" in batch:
                 is_env = (batch["query_obj_id"].to(device=dev, dtype=torch.long) == 0)[
                     :, :, None
                 ]
                 w_flow = torch.where(
-                    (~is_env) & is_mover,
-                    torch.full_like(gt_norm, cfg.mover_weight),
-                    torch.where(
-                        is_env,
-                        torch.full_like(gt_norm, cfg.static_env_weight),
-                        torch.full_like(gt_norm, cfg.static_obj_weight),
-                    ),
+                    is_env,
+                    torch.full_like(gt_norm, cfg.static_env_weight),
+                    mover_w,
                 )
             else:
-                w_flow = torch.where(
-                    is_mover,
-                    torch.full_like(gt_norm, cfg.mover_weight),
-                    torch.full_like(gt_norm, cfg.static_obj_weight),
-                )
+                w_flow = mover_w
             w_flow = w_flow * sup_mask.float()
 
             elem_flow = F.smooth_l1_loss(
                 out["pred_disp"].float() * cfg.disp_scale,
                 gt_disp * cfg.disp_scale,
-                beta=0.2,
+                beta=cfg.huber_beta,
                 reduction="none",
             ).mean(dim=-1)
             loss_flow = (elem_flow * w_flow).sum() / w_flow.sum().clamp_min(1.0)
 
-            # 2) Boundary dynamics loss (INTERVENTIONAL | OBSERVATIONAL) & saturation witness
-            #    (strictly INTERVENTIONAL & ~cmd_dropped).
+            sim_m = (~real_b)[:, None, None].float()
+            real_m = real_b[:, None, None].float()
+            w_flow_sim = w_flow * sim_m
+            w_flow_real = w_flow * real_m
+            loss_flow_sim = (elem_flow * w_flow_sim).sum() / w_flow_sim.sum().clamp_min(
+                1.0
+            )
+            loss_flow_real = (
+                elem_flow * w_flow_real
+            ).sum() / w_flow_real.sum().clamp_min(1.0)
+
+            # 2) Boundary dynamics loss (Sim INT | Sim OBS; strictly masked to 0 on is_real_obs)
+            #    & saturation witness (strictly Sim INT & ~cmd_dropped).
             mode = batch["cond_mode"].to(device=dev, dtype=torch.long).reshape(bsz)
             is_active = mode != COND_PASSIVE
             is_interv = mode == COND_INTERVENTIONAL
             loss_bnd = zero
+            loss_bnd_sim = zero
+            loss_bnd_real = zero
             loss_sat = zero
             if "ee_pts_obs_future" in batch:
                 ee_gt_raw = batch["ee_pts_obs_future"].to(
@@ -2247,6 +2520,7 @@ class Stage1V2Dynamics(nn.Module):
                     )
                     & out["bnd_valid_future"]
                     & is_active[:, None, None]
+                    & (~real_b)[:, None, None]
                 )
                 ee_gt = torch.where(ee_val[..., None], ee_gt_raw, 0.0)
                 bf = ee_val.float()
@@ -2257,6 +2531,9 @@ class Stage1V2Dynamics(nn.Module):
                     reduction="none",
                 ).mean(dim=-1)
                 loss_bnd = (elem_b * bf).sum() / bf.sum().clamp_min(1.0)
+                loss_bnd_sim = loss_bnd
+                bf_real = (ee_val & real_b[:, None, None]).float()
+                loss_bnd_real = (elem_b * bf_real).sum() / bf_real.sum().clamp_min(1.0)
 
                 ee_val_sat = ee_val & (is_interv & (~out["cmd_dropped"]))[:, None, None]
                 sat_bf = ee_val_sat.float()
@@ -2293,7 +2570,7 @@ class Stage1V2Dynamics(nn.Module):
                     ).mean(dim=-1)
                     loss_sat = (elem_s * sat_mask).sum() / sat_mask.sum().clamp_min(1.0)
 
-            # 3) Optional intra-link relative rigid strain loss (strictly link_id >= 1).
+            # 3) Optional intra-link relative rigid strain loss (strictly link_id >= 1 & sup_mask).
             if cfg.strain_loss_weight > 0.0 and (
                 "query_link_id" in batch or "query_obj_id" in batch
             ):
@@ -2310,6 +2587,10 @@ class Stage1V2Dynamics(nn.Module):
                 + cfg.saturation_loss_weight * loss_sat
                 + cfg.strain_loss_weight * loss_strain
             )
+            real_frac = real_b.float().mean()
+            sup_real_num = (sup_mask.any(dim=-1) & real_b[:, None]).float().sum()
+            sup_real_den = (q_val & real_b[:, None]).float().sum().clamp_min(1.0)
+            sup_valid_frac_real = sup_real_num / sup_real_den
 
         losses = {
             "loss": total,
@@ -2317,5 +2598,11 @@ class Stage1V2Dynamics(nn.Module):
             "loss_boundary": loss_bnd,
             "loss_saturation": loss_sat,
             "loss_strain": loss_strain,
+            "loss_flow_sim": loss_flow_sim.detach(),
+            "loss_flow_real": loss_flow_real.detach(),
+            "loss_boundary_sim": loss_bnd_sim.detach(),
+            "loss_boundary_real": loss_bnd_real.detach(),
+            "real_frac": real_frac.detach(),
+            "sup_valid_frac_real": sup_valid_frac_real.detach(),
         }
         return losses, out

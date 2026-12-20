@@ -195,7 +195,9 @@ def _load_episode_geometries(
         return geoms
 
     if kind == "dexycb":
-        models_dir = Path(contract["source_dataset"]) / "models"
+        models_dir = Path(
+            contract.get("models_dir") or (Path(contract["source_dataset"]) / "models")
+        )
         for ref in ep["body_asset_refs"]:
             ref_s = str(ref)
             key = ("dexycb", ref_s)
@@ -223,12 +225,25 @@ def _gate1_sdf_closure(
     sdf_cache_dir: Path,
 ) -> dict[str, Any]:
     """Gate 1: Depth -> gpu_ops -> AssetGeometry object-pixel median |SDF| closure."""
-    thresholds = {"mujoco": 2.0, "sapien": 2.0, "dexycb": 5.0}
+    thresholds = {
+        "mujoco": 2.0,
+        "sapien": 2.0,
+        "dexycb": 5.0,
+        "ho3d": 5.0,
+        "hoi4d": 5.0,
+    }
     results: dict[str, Any] = {}
     all_ok = True
     rng = np.random.default_rng(101)
 
     for kind, (ds_dir, _, contract, paths) in datasets.items():
+        if kind in ("ho3d", "hoi4d"):
+            results[kind] = {
+                "passed": True,
+                "skipped": "no_cad_mesh_contract",
+                "threshold_mm": thresholds[kind],
+            }
+            continue
         abs_errs: list[np.ndarray] = []
         check_paths = paths[: min(len(paths), 64)]
         for rel in check_paths:
@@ -512,11 +527,86 @@ def _gate3_pre_contact_zero_leakage(
     }
 
 
+def _check_forearm_poisoning_episode(
+    ep: dict[str, np.ndarray], device: torch.device
+) -> tuple[int, int, int, int]:
+    """Return ``(motion_px, motion_denom, near_wrist_px, above_static_px)`` for real-obs NPZ."""
+    d_m = (
+        torch.from_numpy(ep["depth_0p1mm"].astype(np.int32)).to(
+            device=device, dtype=torch.float32
+        )
+        * rs.DEPTH_SCALE_M
+    )  # [T, V, H, W]
+    seg_t = torch.from_numpy(ep["seg_id"]).to(device=device)
+    cam_k = torch.from_numpy(ep["cam_K"]).to(device=device, dtype=torch.float32)
+    c2w = torch.from_numpy(ep["cam2world"]).to(device=device, dtype=torch.float32)
+    t_len, n_v, h, w = d_m.shape
+    val = (d_m > 0.05) & (d_m < 2.5) & torch.isfinite(d_m)
+
+    u = torch.arange(w, device=device, dtype=torch.float32).view(1, 1, 1, w)
+    v = torch.arange(h, device=device, dtype=torch.float32).view(1, 1, h, 1)
+    fx = cam_k[:, 0, 0].clamp_min(1e-6).view(1, n_v, 1, 1)
+    fy = cam_k[:, 1, 1].clamp_min(1e-6).view(1, n_v, 1, 1)
+    cx = cam_k[:, 0, 2].view(1, n_v, 1, 1)
+    cy = cam_k[:, 1, 2].view(1, n_v, 1, 1)
+    pc = torch.stack(((u - cx) * d_m / fx, (v - cy) * d_m / fy, d_m), dim=-1)
+    xyz_w = (
+        torch.einsum("tvij,tvhwj->tvhwi", c2w[..., :3, :3], pc)
+        + c2w[..., :3, 3][:, :, None, None, :]
+    )
+
+    st_above = (seg_t == rs.SEG_STATIC) & val & (xyz_w[..., 2] > 0.015)
+    above_px = int(st_above.sum().item())
+    near_wrist_px = 0
+    if "ee_valid_obs" in ep and "ee_pose_obs" in ep and bool(ep["ee_valid_obs"].any()):
+        ev = torch.from_numpy(ep["ee_valid_obs"]).to(device=device, dtype=torch.bool)
+        wp = torch.from_numpy(ep["ee_pose_obs"][:, :3]).to(
+            device=device, dtype=torch.float32
+        )
+        dist = (xyz_w - wp[:, None, None, None, :]).norm(dim=-1)
+        near_wrist_px = int(
+            (st_above & ev[:, None, None, None] & (dist <= 0.35)).sum().item()
+        )
+
+    motion_px, motion_denom = 0, 0
+    if t_len > 1:
+        is_static_cam = bool((c2w[1:] - c2w[:-1]).abs().max().item() < 1e-4)
+        if is_static_cam:
+            both = st_above[1:] & st_above[:-1]
+            motion_denom = int(both.sum().item())
+            motion_px = int((both & ((d_m[1:] - d_m[:-1]).abs() > 0.015)).sum().item())
+        else:
+            for t in range(t_len - 1):
+                for vi in range(n_v):
+                    m = st_above[t, vi]
+                    if not bool(m.any().item()):
+                        continue
+                    pts = xyz_w[t, vi][m]
+                    p_nxt = (pts - c2w[t + 1, vi, :3, 3]) @ c2w[t + 1, vi, :3, :3]
+                    zn = p_nxt[:, 2]
+                    un = torch.round(
+                        cam_k[vi, 0, 0] * p_nxt[:, 0] / zn.clamp_min(1e-4)
+                        + cam_k[vi, 0, 2]
+                    ).long()
+                    vn = torch.round(
+                        cam_k[vi, 1, 1] * p_nxt[:, 1] / zn.clamp_min(1e-4)
+                        + cam_k[vi, 1, 2]
+                    ).long()
+                    ib = (zn > 0.05) & (un >= 0) & (un < w) & (vn >= 0) & (vn < h)
+                    if not bool(ib.any().item()):
+                        continue
+                    dn = d_m[t + 1, vi, vn[ib], un[ib]]
+                    ok = (dn > 0.05) & (dn < 2.5)
+                    motion_denom += int(ok.sum().item())
+                    motion_px += int((ok & ((zn[ib] - dn).abs() > 0.015)).sum().item())
+    return motion_px, motion_denom, near_wrist_px, above_px
+
+
 def _gate4_cross_domain_contract(
     datasets: dict[str, tuple[Path, dict[str, Any], dict[str, Any], list[str]]],
     device: torch.device,
 ) -> dict[str, Any]:
-    """Gate 4: 0 NaNs, 0 underground wrist pts, wrist cam z > 0.03, grip_obs, seg_id, w >= 0."""
+    """Gate 4: 0 NaNs, views in {1,2,3}, SEG_IGNORE(255), is_real_obs & forearm check."""
     results: dict[str, Any] = {}
     all_ok = True
 
@@ -526,8 +616,15 @@ def _gate4_cross_domain_contract(
         wrist_cam_min_z = float("inf")
         grip_min, grip_max = float("inf"), float("-inf")
         seg_oob = 0
+        bad_view_eps = 0
+        bad_real_obs_eps = 0
         neg_w_count = 0
         wrist_eps = 0
+        real_obs_eps = 0
+        fp_motion_px = 0
+        fp_motion_denom = 0
+        fp_wrist_px = 0
+        fp_above_px = 0
 
         for rel in paths:
             with np.load(ds_dir / rel) as npz:
@@ -537,6 +634,23 @@ def _gate4_cross_domain_contract(
                 if np.issubdtype(v.dtype, np.floating):
                     nan_or_inf += int((~np.isfinite(v)).sum())
 
+            n_v = int(ep["depth_0p1mm"].shape[1])
+            if (
+                n_v not in (1, 2, 3)
+                or int(ep["seg_id"].shape[1]) != n_v
+                or int(ep["cam_K"].shape[0]) != n_v
+                or int(ep["cam2world"].shape[1]) != n_v
+            ):
+                bad_view_eps += 1
+
+            is_real = False
+            if "is_real_obs" in ep:
+                ro = ep["is_real_obs"]
+                if ro.ndim != 0 or ro.dtype != np.bool_:
+                    bad_real_obs_eps += 1
+                else:
+                    is_real = bool(ro)
+
             g = ep["grip_obs"].astype(np.float64)
             grip_min = min(grip_min, float(g.min()))
             grip_max = max(grip_max, float(g.max()))
@@ -544,8 +658,17 @@ def _gate4_cross_domain_contract(
             m_obj = int(ep["body_poses"].shape[1])
             max_valid_seg = rs.SEG_OBJ_START + m_obj - 1
             seg = ep["seg_id"]
-            if seg.dtype != np.uint8 or int(seg.max()) > max_valid_seg:
+            valid_seg = (seg <= max_valid_seg) | (seg == rs.SEG_IGNORE)
+            if seg.dtype != np.uint8 or not bool(valid_seg.all()):
                 seg_oob += 1
+
+            if is_real:
+                real_obs_eps += 1
+                m_px, m_den, w_px, a_px = _check_forearm_poisoning_episode(ep, device)
+                fp_motion_px += m_px
+                fp_motion_denom += m_den
+                fp_wrist_px += w_px
+                fp_above_px += a_px
 
             for qk in ("body_poses", "ee_pose_obs", "ee_pose_cmd"):
                 if qk in ep:
@@ -584,6 +707,11 @@ def _gate4_cross_domain_contract(
                     (val_w & (xyz_w[..., 2] < -0.05)).sum().item()
                 )
 
+        fp_motion_ratio = fp_motion_px / max(fp_motion_denom, 1)
+        fp_wrist_ratio = fp_wrist_px / max(fp_above_px, 1)
+        forearm_ok = (real_obs_eps == 0) or (
+            fp_motion_ratio < 0.01 and fp_wrist_ratio < 0.01
+        )
         wrist_z_ok = (wrist_eps == 0) or (wrist_cam_min_z > 0.03)
         grip_ok = (grip_min >= -1e-6) and (grip_max <= 0.15 + 1e-6)
         ok = (
@@ -592,7 +720,10 @@ def _gate4_cross_domain_contract(
             and wrist_z_ok
             and grip_ok
             and seg_oob == 0
+            and bad_view_eps == 0
+            and bad_real_obs_eps == 0
             and neg_w_count == 0
+            and forearm_ok
         )
         results[kind] = {
             "passed": ok,
@@ -603,7 +734,19 @@ def _gate4_cross_domain_contract(
             "wrist_cam_min_z_m": None if wrist_eps == 0 else round(wrist_cam_min_z, 4),
             "grip_obs_range_m": [round(grip_min, 4), round(grip_max, 4)],
             "seg_id_oob_episodes": seg_oob,
+            "bad_view_count_episodes": bad_view_eps,
+            "bad_real_obs_flag_episodes": bad_real_obs_eps,
             "negative_quat_w_count": neg_w_count,
+            "forearm_poisoning": {
+                "passed": forearm_ok,
+                "real_obs_episodes": real_obs_eps,
+                "above_static_motion_ratio": round(fp_motion_ratio, 6),
+                "above_static_near_wrist_ratio": round(fp_wrist_ratio, 6),
+                "threshold_ratio": 0.01,
+                "motion_px": fp_motion_px,
+                "checked_px": fp_motion_denom,
+                "near_wrist_px": fp_wrist_px,
+            },
         }
         all_ok &= ok
 
@@ -1144,6 +1287,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--mujoco-dir", type=Path, default=None)
     ap.add_argument("--sapien-dir", type=Path, default=None)
     ap.add_argument("--dexycb-dir", type=Path, default=None)
+    ap.add_argument("--ho3d-dir", type=Path, default=None)
+    ap.add_argument("--hoi4d-dir", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, default=None)
     ap.add_argument("--max-eps", type=int, default=256)
     ap.add_argument("--gpu-id", type=int, default=1)
@@ -1156,6 +1301,8 @@ def main(argv: list[str] | None = None) -> None:
         ("mujoco", args.mujoco_dir),
         ("sapien", args.sapien_dir),
         ("dexycb", args.dexycb_dir),
+        ("ho3d", args.ho3d_dir),
+        ("hoi4d", args.hoi4d_dir),
     ):
         if dpath is None:
             continue
@@ -1168,7 +1315,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if not datasets:
         raise ValueError(
-            "Provide at least one of --mujoco-dir, --sapien-dir, or --dexycb-dir"
+            "Provide at least one of --mujoco-dir, --sapien-dir, --dexycb-dir, "
+            "--ho3d-dir, or --hoi4d-dir"
         )
 
     sdf_cache_dir = Path("/tmp/stage1_v2_sdf_cache")

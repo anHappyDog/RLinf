@@ -41,6 +41,9 @@ COND_INTERVENTIONAL: int = 2
 SEG_STATIC: int = 0
 SEG_AGENT: int = 1
 SEG_OBJ_START: int = 2
+SEG_IGNORE: int = (
+    255  # Unsupervised unknown/unmasked foreground (e.g. human arm/torso).
+)
 
 # Stage 1 V2 physical interaction types.
 INTERACTION_PASSIVE_FREE: int = 0

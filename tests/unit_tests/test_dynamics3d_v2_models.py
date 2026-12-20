@@ -163,9 +163,9 @@ def _make_batch(
         vox_c = (
             torch.rand((bsz, max_voxels, 3), device=device, generator=gen) - 0.5
         ) * 0.36
+        f_dim = Stage1V2Config(hist_len=hist_len).fine_in_dim
         vox_f = (
-            torch.randn((bsz, max_voxels, 12 + hist_len), device=device, generator=gen)
-            * 0.1
+            torch.randn((bsz, max_voxels, f_dim), device=device, generator=gen) * 0.1
         )
         vox_v = torch.ones((bsz, max_voxels), device=device, dtype=torch.bool)
         vox_v[:, -8:] = False
@@ -232,17 +232,26 @@ def test_four_orthogonal_configs_forward_backward_all_grads(
         gt_boundary_mix_prob=0.0,
     )
     model = Stage1V2Dynamics(cfg).to(DEVICE)
+    assert not hasattr(model.decoder, "mode_emb")
+    assert not hasattr(model.decoder, "sat_proj")
+    assert (model.boundary_dynamics.delta_head[-1].weight == 0.0).all()
+    assert (model.boundary_dynamics.delta_head[-1].bias == 0.0).all()
+
     batch = _make_batch(
         bsz=3, include_precomputed_voxels=(encoder_type == "m1_sparse_voxel")
     )
-    losses, out = model.compute_loss(batch)
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    # Step 1 updates zero-initialized delta_head[-1]; step 2 must produce non-zero grads everywhere.
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        losses, out = model.compute_loss(batch)
+        assert torch.isfinite(losses["loss"])
+        assert out["pred_disp"].shape == (3, 24, 4, 3)
+        assert out["ee_pts_pred_future"].shape == (3, 4, NUM_EE_PTS, 3)
+        assert out["saturation_witness"].shape == (3, 4, 4)
+        losses["loss"].backward()
+        opt.step()
 
-    assert torch.isfinite(losses["loss"])
-    assert out["pred_disp"].shape == (3, 24, 4, 3)
-    assert out["ee_pts_pred_future"].shape == (3, 4, NUM_EE_PTS, 3)
-    assert out["saturation_witness"].shape == (3, 4, 4)
-
-    losses["loss"].backward()
     missing = []
     zero_grad = []
     for name, param in model.named_parameters():
@@ -259,13 +268,13 @@ def test_four_orthogonal_configs_forward_backward_all_grads(
 
 
 def test_m1_raw_points_morton_path() -> None:
-    """Verify m1_sparse_voxel works with raw scene_pts_hist (GPU Morton)."""
+    """Verify m1_sparse_voxel works with raw scene_pts_hist (GPU Morton) & 48^3 full-res coarse."""
     cfg = _small_cfg(encoder_type="m1_sparse_voxel", objective="det")
     model = Stage1V2Dynamics(cfg).to(DEVICE)
     batch_raw = _make_batch(bsz=2, cond_modes=[COND_INTERVENTIONAL, COND_OBSERVATIONAL])
     losses, out = model.compute_loss(batch_raw)
     assert torch.isfinite(losses["loss"])
-    assert out["scene_mem"]["coarse_vol"].shape == (2, cfg.coarse_out_dim, 8, 8, 8)
+    assert out["scene_mem"]["coarse_vol"].shape == (2, cfg.coarse_out_dim, 16, 16, 16)
     losses["loss"].backward()
 
 
@@ -304,11 +313,15 @@ def test_motion_slots_m2_no_self_pivot_and_all_grads(objective: str) -> None:
     )
     model = Stage1V2Dynamics(cfg).to(DEVICE)
     batch = _make_batch(bsz=3, include_precomputed_voxels=True)
-    losses, out = model.compute_loss(batch)
-    assert torch.isfinite(losses["loss"])
-    assert out["slot_weights"].shape == (3, 24, cfg.num_motion_slots)
-    assert out["slot_omega"].shape == (3, cfg.num_motion_slots, 4, 3)
-    losses["loss"].backward()
+    opt = torch.optim.SGD(model.parameters(), lr=1e-2)
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        losses, out = model.compute_loss(batch)
+        assert torch.isfinite(losses["loss"])
+        assert out["slot_weights"].shape == (3, 24, cfg.num_motion_slots)
+        assert out["slot_omega"].shape == (3, cfg.num_motion_slots, 4, 3)
+        losses["loss"].backward()
+        opt.step()
     for name, p in model.named_parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all(), name
         assert p.grad.abs().sum() > 0, f"Zero grad in {name}"

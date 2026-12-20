@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -29,12 +30,25 @@ from rlinf.models.embodiment.dynamics3d.v2 import raw_schema as rs  # noqa: E402
 ROBOT_UID = "fr3_robotiq_2f85_wristcam"
 CUBE_HALF_M = 0.020
 MAX_GRIP_OPEN_M = 0.086
+DEFAULT_BASE_FOVY_DEG = 45.0
 _MIN_DEPTH_M = 0.05
 _MAX_DEPTH_M = 2.50
+_WRIST_MAX_DEPTH_M = 1.20
+# Robotiq 2F-85 constants from fr3_robotiq_agent.py (exact 4-bar parallelogram linkage).
+_ROBOTIQ_TCP_Z = 0.1442
 # Offset along SAPIEN TCP +Z from pad center to physical distal Robotiq finger-pad tip.
 _PAD_TIP_OFFSET_M = 0.01875
 # Rotate SAPIEN TCP (+Z down, palm at -Z) by R_x(pi) to raw_schema EE frame (+Z toward palm).
 _TCP_TO_EE_ROT = np.diag([1.0, -1.0, -1.0])
+
+
+def _robotiq_pad_yz_in_tcp(grip_closedness: float) -> tuple[float, float]:
+    """Return exact Robotiq 2F-85 ``(aperture_m, pad_center_z_in_tcp_m)`` from 4-bar kinematics."""
+    theta = 0.85 * float(np.clip(grip_closedness, 0.0, 1.0))
+    c, s = math.cos(theta), math.sin(theta)
+    y_pad = 0.0054058 + 0.0376 * c - 0.043 * s
+    z_pad_in_tcp = (0.087324 + 0.0376 * s + 0.043 * c) - _ROBOTIQ_TCP_Z
+    return max(0.0, 2.0 * y_pad), z_pad_in_tcp
 
 
 def _rot_to_quat_wxyz(rot: np.ndarray) -> np.ndarray:
@@ -47,6 +61,8 @@ def _capture_camera(
     sensor: Any,
     actor_seg_map: dict[int, int],
     robot_segs: set[int],
+    *,
+    max_depth_m: float = _MAX_DEPTH_M,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     sensor.capture()
     out = sensor.get_obs(rgb=False, depth=True, segmentation=True, position=False)
@@ -60,7 +76,7 @@ def _capture_camera(
     cam_k[0, 2] -= 0.5
     cam_k[1, 2] -= 0.5
 
-    valid_d = (dm > _MIN_DEPTH_M) & (dm < _MAX_DEPTH_M) & np.isfinite(dm)
+    valid_d = (dm > _MIN_DEPTH_M) & (dm < max_depth_m) & np.isfinite(dm)
     depth_0p1mm = np.round(np.where(valid_d, dm, 0.0) / rs.DEPTH_SCALE_M).astype(
         np.uint16
     )
@@ -76,6 +92,7 @@ def _plan(
     task: str,
     mode: str,
     p0: np.ndarray,
+    q0_wxyz: np.ndarray,
     p1: np.ndarray | None,
     t_len: int,
     rng: np.random.Generator,
@@ -115,25 +132,58 @@ def _plan(
             )
         return xyz, yaw, grip
 
-    hi = np.array([p0[0], p0[1], 0.085])
-    gr = np.array([p0[0], p0[1], 0.022])
-    lf = np.array([p0[0], p0[1], 0.125])
-    dst = np.array([p1[0], p1[1], 0.125 if mode == "grasp_stack" else 0.045])
-    gv = 0.45 if mode == "slip_drop" else 1.0
+    # Align gripper yaw with cubeA faces modulo pi/2 (wrapped to [-pi/4, pi/4]).
+    cube_yaw = float(
+        Rotation.from_quat([q0_wxyz[1], q0_wxyz[2], q0_wxyz[3], q0_wxyz[0]]).as_euler(
+            "zyx"
+        )[0]
+    )
+    grasp_yaw = float(((cube_yaw + 0.25 * math.pi) % (0.5 * math.pi)) - 0.25 * math.pi)
+    yaw[:] = grasp_yaw
+
+    # Varied grasp heights covering deep center grasps through shallow top-edge grasps,
+    # with t=0..6 open descent+settle so lagging/low-kp controllers reach z_grasp before close.
+    z_grasp = float(rng.uniform(0.021, 0.036))
+    z_hi = z_grasp + float(rng.uniform(0.036, 0.050))
+    z_lf = float(rng.uniform(0.110, 0.148))
+    hi = np.array([p0[0], p0[1], z_hi])
+    gr = np.array([p0[0], p0[1], z_grasp])
+    lf = np.array([p0[0], p0[1], z_lf])
+    dst_hi = np.array([p1[0], p1[1], z_lf])
+    dst_place = np.array([p1[0], p1[1], 0.068])
+
+    if mode == "slip_drop":
+        t_rel = int(rng.integers(14, 18))
+        for t in range(t_len):
+            if t <= 4:
+                xyz[t], grip[t] = hi + (gr - hi) * (t / 4.0), 0.0
+            elif t <= 6:
+                xyz[t], grip[t] = gr, 0.0
+            elif t <= 9:
+                xyz[t], grip[t] = gr, 1.0
+            elif t <= t_rel:
+                xyz[t] = gr + (lf - gr) * ((t - 9) / max(t_rel - 9, 1))
+                grip[t] = 1.0
+            else:
+                xyz[t] = lf + (dst_hi - lf) * ((t - t_rel) / max(t_len - 1 - t_rel, 1))
+                grip[t] = 0.35
+        return xyz, yaw, grip
+
     for t in range(t_len):
         if t <= 4:
             xyz[t], grip[t] = hi + (gr - hi) * (t / 4.0), 0.0
-        elif t <= 7:
-            xyz[t], grip[t] = gr, gv
-        elif t <= 13:
-            xyz[t], grip[t] = gr + (lf - gr) * ((t - 7) / 6.0), gv
+        elif t <= 6:
+            xyz[t], grip[t] = gr, 0.0
+        elif t <= 9:
+            xyz[t], grip[t] = gr, 1.0
+        elif t <= 15:
+            xyz[t], grip[t] = gr + (lf - gr) * ((t - 9) / 6.0), 1.0
         elif t <= 19:
-            xyz[t], grip[t] = lf + (dst - lf) * ((t - 13) / 6.0), gv
+            xyz[t], grip[t] = lf + (dst_hi - lf) * ((t - 15) / 4.0), 1.0
+        elif t <= 21:
+            xyz[t], grip[t] = dst_hi + (dst_place - dst_hi) * ((t - 19) / 2.0), 1.0
         else:
-            xyz[t] = dst + np.array(
-                [0.0, 0.0, -0.055 if mode == "grasp_stack" else 0.0]
-            )
-            grip[t] = 0.0 if mode == "grasp_stack" else gv
+            xyz[t], grip[t] = dst_place, 0.0
     return xyz, yaw, grip
 
 
@@ -158,6 +208,7 @@ def _run_episode(
         for i, a in enumerate(actors)
     }
     p0 = actors[0].pose.p[0].detach().cpu().numpy().astype(np.float64)
+    q0_wxyz = actors[0].pose.q[0].detach().cpu().numpy().astype(np.float64)
     p1 = (
         actors[1].pose.p[0].detach().cpu().numpy().astype(np.float64)
         if len(actors) > 1
@@ -176,17 +227,22 @@ def _run_episode(
     kpx, kpy, kpz = (float(kpb * rng.uniform(0.65, 1.35)) for _ in range(3))
     lag = int(rng.choice([0, 1, 2]))
     cxy, cz = float(rng.uniform(0.010, 0.022)), float(rng.uniform(0.014, 0.028))
-    c_xyz, c_yaw, c_grp = _plan(eid, mode_name, p0, p1, t_len, rng)
+    c_xyz, c_yaw, c_grp = _plan(eid, mode_name, p0, q0_wxyz, p1, t_len, rng)
 
-    # Warmup to t=0 pose with obs_mode="none", aligned to FR3 reset orientation rc_0.
+    # Warmup to t=0 pose with obs_mode="none", aligned to FR3 reset orientation + c_yaw[0].
     om = getattr(eu, "_obs_mode", "depth+segmentation")
     eu._obs_mode = "none"
     pc, rc_0, _, _, rpw, rrw = ms._get_ms_state(env)
+    rot_0 = Rotation.from_euler("z", float(c_yaw[0])).as_matrix() @ rc_0
     for s in range(14):
-        p_step = pc + (c_xyz[0] - pc) * ((s + 1) / 14.0)
-        env.step(ms._world_pose_to_ms_action(p_step, rc_0, float(c_grp[0]), rpw, rrw))
+        frac = (s + 1) / 14.0
+        p_step = pc + (c_xyz[0] - pc) * frac
+        r_step = Rotation.from_euler("z", float(c_yaw[0]) * frac).as_matrix() @ rc_0
+        env.step(ms._world_pose_to_ms_action(p_step, r_step, float(c_grp[0]), rpw, rrw))
     for _ in range(4):
-        env.step(ms._world_pose_to_ms_action(c_xyz[0], rc_0, float(c_grp[0]), rpw, rrw))
+        env.step(
+            ms._world_pose_to_ms_action(c_xyz[0], rot_0, float(c_grp[0]), rpw, rrw)
+        )
     eu._obs_mode = om
     # Bug 1 fix: force render scene sync BEFORE capturing t=0 sensors.
     eu.scene.update_render()
@@ -234,10 +290,18 @@ def _run_episode(
         po, ro, _, gw, _, _ = ms._get_ms_state(env)
         qo_ee = _rot_to_quat_wxyz(ro @ _TCP_TO_EE_ROT)
         gw_m = float(np.clip(gw, 0.0, MAX_GRIP_OPEN_M))
-        ee_pose_obs[t] = np.array([*po, *qo_ee], dtype=np.float32)
+        # Use exact live Robotiq 2F-85 pad link poses so 4-bar Z-retraction is exact at every aperture.
+        p_pad_l = (
+            eu.agent.finger1_link.pose.p[0].detach().cpu().numpy().astype(np.float64)
+        )
+        p_pad_r = (
+            eu.agent.finger2_link.pose.p[0].detach().cpu().numpy().astype(np.float64)
+        )
+        tip_pos_obs = 0.5 * (p_pad_l + p_pad_r) + ro[:, 2] * _PAD_TIP_OFFSET_M
+        ee_pose_obs[t] = np.array([*tip_pos_obs, *qo_ee], dtype=np.float32)
         grip_obs[t] = np.float32(gw_m)
         ee_pts_obs[t], ee_nrm_obs[t], ee_rad_obs[t] = rs.ee_surface_from_pose(
-            po + ro[:, 2] * _PAD_TIP_OFFSET_M,
+            tip_pos_obs,
             qo_ee,
             gw_m,
             ee_mode=rs.EE_MODE_PARALLEL_JAW,
@@ -245,11 +309,12 @@ def _run_episode(
         if is_int:
             rot_cmd = Rotation.from_euler("z", float(c_yaw[t])).as_matrix() @ rd
             qc_ee = _rot_to_quat_wxyz(rot_cmd @ _TCP_TO_EE_ROT)
-            gw_cmd = float(MAX_GRIP_OPEN_M * (1.0 - np.clip(c_grp[t], 0.0, 1.0)))
-            ee_pose_cmd[t] = np.array([*c_xyz[t], *qc_ee], dtype=np.float32)
+            gw_cmd, pad_z_cmd = _robotiq_pad_yz_in_tcp(float(c_grp[t]))
+            tip_pos_cmd = c_xyz[t] + rot_cmd[:, 2] * (pad_z_cmd + _PAD_TIP_OFFSET_M)
+            ee_pose_cmd[t] = np.array([*tip_pos_cmd, *qc_ee], dtype=np.float32)
             grip_cmd[t] = np.float32(gw_cmd)
             ee_pts_cmd[t], ee_nrm_cmd[t], ee_rad_cmd[t] = rs.ee_surface_from_pose(
-                c_xyz[t] + rot_cmd[:, 2] * _PAD_TIP_OFFSET_M,
+                tip_pos_cmd,
                 qc_ee,
                 gw_cmd,
                 ee_mode=rs.EE_MODE_PARALLEL_JAW,
@@ -267,7 +332,12 @@ def _run_episode(
 
         for v_i, cname in enumerate(("base_camera", "hand_camera")):
             d16, s8, ck, c2w = _capture_camera(
-                eu._sensors[cname], actor_seg_map, robot_segs
+                eu._sensors[cname],
+                actor_seg_map,
+                robot_segs,
+                max_depth_m=_WRIST_MAX_DEPTH_M
+                if cname == "hand_camera"
+                else _MAX_DEPTH_M,
             )
             depth_0p1mm[t, v_i] = d16
             seg_id[t, v_i] = s8
@@ -353,6 +423,7 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--num-per-task", type=int, default=60)
     ap.add_argument("--episode-len", type=int, default=rs.EPISODE_LEN)
+    ap.add_argument("--base-fovy", type=float, default=DEFAULT_BASE_FOVY_DEG)
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument(
         "--output-dir",
@@ -366,7 +437,11 @@ def main(argv: list[str] | None = None) -> None:
 
     rng, t0, recs = np.random.default_rng(args.seed), time.perf_counter(), []
     scfg = {
-        "base_camera": {"width": rs.IMG_W, "height": rs.IMG_H},
+        "base_camera": {
+            "width": rs.IMG_W,
+            "height": rs.IMG_H,
+            "fov": float(np.deg2rad(args.base_fovy)),
+        },
         "hand_camera": {"width": rs.IMG_W, "height": rs.IMG_H},
     }
     for ti, eid in enumerate(("PushCube-v1", "StackCube-v1")):
@@ -429,6 +504,13 @@ def main(argv: list[str] | None = None) -> None:
                     if is_int
                     else None
                 )
+                obj0_max_dz_mm = float(
+                    (ep["body_poses"][:, 0, 2] - ep["body_poses"][0, 0, 2]).max()
+                    * 1000.0
+                )
+                base_obj0_px = int(
+                    (ep["seg_id"][:, 0] == rs.SEG_OBJ_START).sum() // args.episode_len
+                )
                 recs.append(
                     {
                         "path": rel,
@@ -450,6 +532,8 @@ def main(argv: list[str] | None = None) -> None:
                         if t0_pos_mm is not None
                         else None,
                         "contact_ee_frames": int(ep["contact_ee"].sum()),
+                        "obj0_max_dz_mm": round(obj0_max_dz_mm, 2),
+                        "base_obj0_px_mean": base_obj0_px,
                     }
                 )
         finally:
@@ -459,9 +543,20 @@ def main(argv: list[str] | None = None) -> None:
     pos_errs = [
         r["t0_ee_pos_err_mm"] for r in recs if r["t0_ee_pos_err_mm"] is not None
     ]
+    gs_recs = [r for r in recs if r["mode"] == "grasp_stack"]
+    gs_lift_rate = (
+        round(sum(1 for r in gs_recs if r["obj0_max_dz_mm"] >= 40.0) / len(gs_recs), 4)
+        if gs_recs
+        else None
+    )
     stats = {
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "episodes": len(recs),
+        "base_fovy_deg": float(args.base_fovy),
+        "grasp_stack_lift_rate": gs_lift_rate,
+        "base_obj0_px_median": int(np.median([r["base_obj0_px_mean"] for r in recs]))
+        if recs
+        else 0,
         "total_bytes": sum(r["bytes"] for r in recs),
         "nan_count": sum(r["nan_count"] for r in recs),
         "wrist_underground_t0_total": sum(r["wrist_underground_t0"] for r in recs),

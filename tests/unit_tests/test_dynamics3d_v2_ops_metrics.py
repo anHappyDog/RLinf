@@ -297,25 +297,17 @@ def test_projective_voxel_visibility_gpu() -> None:
     h, w = 64, 80
     cam_k = _make_cam_k(h, w, fx=200.0, fy=200.0).to(_DEV)
     c2w = torch.eye(4, device=_DEV)
-    # View 0: depth 1.0 m everywhere; View 1: depth 1.0 m everywhere; View 2: empty hole (0).
-    d = torch.zeros((1, 3, h, w), device=_DEV, dtype=torch.uint16)
-    d[:, :2] = 10000  # 1.0 m
+    # 1) Active-view normalization: an entirely zeroed view 2 is inactive -> matches native V=2.
+    d_drop = torch.zeros((1, 3, h, w), device=_DEV, dtype=torch.uint16)
+    d_drop[:, :2] = 10000  # 1.0 m in views 0, 1; view 2 completely inactive (0)
     k_b = cam_k.view(1, 1, 3, 3).expand(1, 3, 3, 3).contiguous()
     c2w_b = c2w.view(1, 1, 4, 4).expand(1, 3, 4, 4).contiguous()
 
     voxels = torch.tensor(
         [
             [
-                [
-                    0.0,
-                    0.0,
-                    0.50,
-                ],  # FREE in views 0,1; UNKNOWN in view 2 -> (2/3, 0, 1/3)
-                [
-                    0.0,
-                    0.0,
-                    1.005,
-                ],  # SURFACE in views 0,1; UNKNOWN in view 2 -> (0, 2/3, 1/3)
+                [0.0, 0.0, 0.50],  # FREE in active views 0,1
+                [0.0, 0.0, 1.005],  # SURFACE in active views 0,1
                 [0.0, 0.0, 1.50],  # BEHIND surface -> (0, 0, 1)
                 [5.0, 0.0, 1.00],  # Outside FOV -> (0, 0, 1)
                 [0.0, 0.0, -0.30],  # Behind camera -> (0, 0, 1)
@@ -324,18 +316,127 @@ def test_projective_voxel_visibility_gpu() -> None:
         device=_DEV,
     )
     free_f, surf_f, unk_f = projective_voxel_visibility_gpu(
-        voxels, d, k_b, c2w_b, margin_m=0.015
+        voxels, d_drop, k_b, c2w_b, margin_m=0.015
     )
     assert torch.allclose(free_f + surf_f + unk_f, torch.ones_like(free_f), atol=1e-6)
     assert torch.allclose(
-        free_f[0], torch.tensor([2 / 3, 0.0, 0.0, 0.0, 0.0], device=_DEV), atol=1e-5
+        free_f[0], torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0], device=_DEV), atol=1e-5
     )
     assert torch.allclose(
-        surf_f[0], torch.tensor([0.0, 2 / 3, 0.0, 0.0, 0.0], device=_DEV), atol=1e-5
+        surf_f[0], torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0], device=_DEV), atol=1e-5
     )
     assert torch.allclose(
-        unk_f[0], torch.tensor([1 / 3, 1 / 3, 1.0, 1.0, 1.0], device=_DEV), atol=1e-5
+        unk_f[0], torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0], device=_DEV), atol=1e-5
     )
+    # Dropping views 1 & 2 in V=3 matches native V=1 to < 1e-6.
+    d_v1_pad = torch.zeros((1, 3, h, w), device=_DEV, dtype=torch.uint16)
+    d_v1_pad[:, 0] = 10000
+    f_pad, s_pad, u_pad = projective_voxel_visibility_gpu(
+        voxels, d_v1_pad, k_b, c2w_b, margin_m=0.015
+    )
+    f_nat, s_nat, u_nat = projective_voxel_visibility_gpu(
+        voxels, d_v1_pad[:, :1], k_b[:, :1], c2w_b[:, :1], margin_m=0.015
+    )
+    assert torch.allclose(f_pad, f_nat, atol=1e-6)
+    assert torch.allclose(s_pad, s_nat, atol=1e-6)
+    assert torch.allclose(u_pad, u_nat, atol=1e-6)
+
+    # 2) Partial hole in an ACTIVE view 2 -> (2/3, 0, 1/3) and (0, 2/3, 1/3).
+    d_part = d_drop.clone()
+    d_part[:, 2, :10, :10] = 10000  # View 2 active on corner, hole at center
+    fp, sp, up = projective_voxel_visibility_gpu(
+        voxels, d_part, k_b, c2w_b, margin_m=0.015
+    )
+    assert torch.allclose(fp + sp + up, torch.ones_like(fp), atol=1e-6)
+    assert torch.allclose(
+        fp[0], torch.tensor([2 / 3, 0.0, 0.0, 0.0, 0.0], device=_DEV), atol=1e-5
+    )
+    assert torch.allclose(
+        sp[0], torch.tensor([0.0, 2 / 3, 0.0, 0.0, 0.0], device=_DEV), atol=1e-5
+    )
+    assert torch.allclose(
+        up[0], torch.tensor([1 / 3, 1 / 3, 1.0, 1.0, 1.0], device=_DEV), atol=1e-5
+    )
+
+
+def test_degradation_moving_cam_no_sync_ghost_and_real_obs_skip_d435() -> None:
+    """Moving cameras skip sync_jitter; is_real_obs skips synthetic D435 sensor noise."""
+    bsz, win_l, n_v, h, w = 4, 4, 2, 48, 64
+    z_levels = torch.tensor([0.60, 0.80, 1.00, 1.20], device=_DEV)
+    d = (
+        (z_levels / DEPTH_SCALE_M)
+        .round()
+        .to(torch.uint16)
+        .view(1, win_l, 1, 1, 1)
+        .expand(bsz, win_l, n_v, h, w)
+        .contiguous()
+    )
+    k = _make_cam_k(h, w).view(1, 1, 1, 3, 3).expand(bsz, win_l, n_v, 3, 3).to(_DEV)
+    # View 0 moves across L; view 1 stays static.
+    c2w = (
+        torch.eye(4, device=_DEV)
+        .view(1, 1, 1, 4, 4)
+        .expand(bsz, win_l, n_v, 4, 4)
+        .clone()
+    )
+    for li in range(win_l):
+        c2w[:, li, 0, 0, 3] = 0.05 * li
+    xyz, _, val = unproject_depth_batch(d, k, c2w, None)
+
+    d_jit, _, v_jit = apply_window_degradation_gpu(
+        d,
+        xyz,
+        val,
+        k,
+        c2w,
+        None,
+        mode="sensor_only",
+        rng_seed=19,
+        sync_jitter=True,
+        drop_views=False,
+    )
+    z_jit = d_jit.to(torch.float32) * DEPTH_SCALE_M
+    # Moving view 0 must NEVER shift frame index (median stays within 2 cm of own frame).
+    for b in range(bsz):
+        for li in range(win_l):
+            m = v_jit[b, li, 0]
+            assert m.any()
+            assert (
+                abs(
+                    float(z_jit[b, li, 0][m].median().item())
+                    - float(z_levels[li].item())
+                )
+                < 0.02
+            )
+
+    # is_real_obs=[True, False, True, False]: real samples retain exact original depth values
+    # on surviving pixels (no synthetic ripple/z^2/quantization) while sim gets 1 mm D435 noise.
+    is_real = torch.tensor([True, False, True, False], device=_DEV)
+    d_mix, _, v_mix = apply_window_degradation_gpu(
+        d,
+        xyz,
+        val,
+        k,
+        c2w,
+        None,
+        mode="d435",
+        rng_seed=23,
+        sync_jitter=False,
+        drop_views=False,
+        is_real_obs=is_real,
+    )
+    d_mix_i32 = d_mix.to(torch.int32)
+    d_i32 = d.to(torch.int32)
+    for b in (0, 2):
+        surv = v_mix[b]
+        assert surv.any()
+        assert torch.equal(d_mix_i32[b][surv], d_i32[b][surv])
+    for b in (1, 3):
+        surv = v_mix[b]
+        assert surv.any()
+        # 1 mm quantization -> every surviving sim pixel is a multiple of 10 * 0.1 mm.
+        assert ((d_mix_i32[b][surv] % 10) == 0).all()
+        assert not torch.equal(d_mix_i32[b][surv], d_i32[b][surv])
 
 
 def test_morton3d_sort_voxels_subvoxel_offset_and_overflow() -> None:

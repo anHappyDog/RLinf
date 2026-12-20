@@ -110,12 +110,17 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _load_model_from_ckpt(
-    ckpt_path: Path, device: torch.device
+    ckpt_path: Path, device: torch.device, *, use_ema: bool = True
 ) -> tuple[Stage1V2Dynamics, Stage1V2Config, dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = Stage1V2Config.from_dict(ckpt["config"])
     model = Stage1V2Dynamics(cfg)
-    raw_sd = ckpt["model"] if "model" in ckpt else ckpt
+    used_ema = bool(use_ema and ckpt.get("ema_state_dict"))
+    raw_sd = (
+        ckpt["ema_state_dict"]
+        if used_ema
+        else (ckpt["model"] if "model" in ckpt else ckpt)
+    )
     cleaned: dict[str, torch.Tensor] = {}
     for k, v in raw_sd.items():
         name = k
@@ -130,7 +135,9 @@ def _load_model_from_ckpt(
     model.load_state_dict(cleaned, strict=True)
     model.to(device)
     model.eval()
-    return model, cfg, dict(ckpt.get("train_meta", {}))
+    train_meta = dict(ckpt.get("train_meta", {}))
+    train_meta["used_ema"] = used_ema
+    return model, cfg, train_meta
 
 
 def _resolve_splits(data_dir: Path, splits_arg: str) -> list[str]:
@@ -152,6 +159,12 @@ def _resolve_splits(data_dir: Path, splits_arg: str) -> list[str]:
 
 def _build_world_metrics_batch(gpu_batch: dict[str, Any]) -> dict[str, Any]:
     """Assemble world-coordinate batch dict expected by ``SplitMetricsTrackerV2``."""
+    q_val_f = gpu_batch["query_valid_future"]
+    q_vis_f = gpu_batch["query_vis_future"]
+    q_sup = gpu_batch.get("query_sup_mask")
+    if q_sup is not None:
+        q_val_f = q_val_f & q_sup[:, :, None]
+        q_vis_f = q_vis_f & q_sup[:, :, None]
     return {
         "cond_mode": gpu_batch["cond_mode"],
         "query_pts": gpu_batch["query_pts_world"],
@@ -159,8 +172,8 @@ def _build_world_metrics_batch(gpu_batch: dict[str, Any]) -> dict[str, Any]:
         "query_obj_id": gpu_batch["query_obj_id"],
         "query_link_id": gpu_batch["query_link_id"],
         "query_valid": gpu_batch["query_valid"],
-        "query_valid_future": gpu_batch["query_valid_future"],
-        "query_vis_future": gpu_batch["query_vis_future"],
+        "query_valid_future": q_val_f,
+        "query_vis_future": q_vis_f,
         "query_prev_delta": gpu_batch["query_prev_delta_world"],
         "query_prev_valid": gpu_batch["query_prev_valid"],
         "ee_pts_obs": gpu_batch["ee_pts_obs_world"],
@@ -393,6 +406,8 @@ def _evaluate_paired_counterfactuals(
                     ep_a["ee_valid_obs"][fut_idx]
                 ),
                 "cond_mode": np.int64(ep_a["cond_mode"]),
+                "dt_s": np.float32(ep_a["dt_s"]),
+                "is_real_obs": np.bool_(ep_a["is_real_obs"]),
                 "episode_id": np.int64(pid),
                 "timestep": np.int64(t),
                 "hidden_locked": np.bool_(ep_a["hidden_locked"]),
@@ -489,6 +504,7 @@ def _evaluate_paired_counterfactuals(
                 fine_core_half=cfg.fine_core_half,
                 coarse_grid_size=cfg.coarse_grid_size,
                 coarse_half=cfg.coarse_half,
+                query_from_clean=True,
                 rng_seed=seed + 7919 + start,
             )
 
@@ -936,6 +952,7 @@ def _evaluate_split_arm(
                 fine_core_half=cfg.fine_core_half,
                 coarse_grid_size=cfg.coarse_grid_size,
                 coarse_half=cfg.coarse_half,
+                query_from_clean=True,
                 rng_seed=seed + b_idx * 97,
             )
             model_batch = strip_supervision_keys(gpu_batch, oracle_mode)
@@ -1089,6 +1106,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--num-queries", type=int, default=0)
     ap.add_argument("--num-scene-pts", type=int, default=0)
     ap.add_argument("--n-bootstrap", type=int, default=500)
+    ap.add_argument(
+        "--use-ema",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Load ema_state_dict when present in checkpoint.",
+    )
     ap.add_argument("--out-json", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=0)
@@ -1104,7 +1127,9 @@ def main(argv: list[str] | None = None) -> None:
         torch.backends.cudnn.allow_tf32 = True
         torch.set_float32_matmul_precision("high")
 
-    model, cfg, train_meta = _load_model_from_ckpt(args.ckpt.resolve(), device)
+    model, cfg, train_meta = _load_model_from_ckpt(
+        args.ckpt.resolve(), device, use_ema=args.use_ema
+    )
     origin_mode = args.origin_mode or str(
         train_meta.get("origin_mode", "agent_anchored")
     )
@@ -1225,6 +1250,7 @@ def main(argv: list[str] | None = None) -> None:
             "workspace_anchor": list(ws_anchor),
             "num_queries": num_queries,
             "num_scene_pts": num_scene_pts,
+            "used_ema": bool(train_meta.get("used_ema", False)),
             "seed": args.seed,
         },
         "elapsed_s": round(time.perf_counter() - t_all, 2),

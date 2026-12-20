@@ -64,7 +64,25 @@ _PRIMITIVE_BOX_DIMS: dict[
     "slender_rod": ((0.068, 0.092), (0.012, 0.015), (0.012, 0.016)),
     "thin_slab": ((0.044, 0.060), (0.036, 0.048), (0.009, 0.012)),
     "grasp_block": ((0.020, 0.025), (0.020, 0.025), (0.022, 0.032)),
+    "large_box": ((0.072, 0.128), (0.036, 0.092), (0.032, 0.082)),
+    "large_grasp_box": ((0.072, 0.125), (0.018, 0.028), (0.024, 0.046)),
 }
+
+_STANDARD_PRIMITIVES: tuple[str, ...] = (
+    "tall_bottle",
+    "slender_rod",
+    "thin_slab",
+    "l_block",
+    "sphere",
+    "rolling_cylinder",
+    "hollow_box",
+)
+_LARGE_PRIMITIVES: tuple[str, ...] = (
+    "large_box",
+    "large_cylinder",
+    "large_hollow_box",
+    "large_sphere",
+)
 
 
 @dataclass(frozen=True)
@@ -89,6 +107,14 @@ class GripperConfig:
     kp_xyz: tuple[float, float, float]
     forcerange: float
     solref_timeconst: float
+    solref_dampratio: float = 1.0
+    finger_forcerange: float = 45.0
+    finger_friction: float = 1.5
+    arm_occlusion: bool = False
+    wrist_fovy: float = 58.0
+    wrist_pos: tuple[float, float, float] = (-0.055, 0.0, 0.149)
+    wrist_lookat: tuple[float, float, float] = (0.0, 0.0, -0.01)
+    wrist_roll_rad: float = 0.0
 
     @property
     def poker_mode(self) -> bool:
@@ -144,6 +170,10 @@ class SceneLayout:
     friction_scale: float
     passive_drop: bool
     body_assets: tuple[BodyAssetRecord, ...] = ()
+    table_z: float = 0.0
+    table_friction: float = 0.75
+    solref_obj_timeconst: float = 0.010
+    solref_dampratio: float = 1.0
 
 
 def _parse_scale3(raw: str) -> np.ndarray:
@@ -270,20 +300,26 @@ def _embed_d13_asset_full(
     mass: float,
     friction: str,
     solref: float,
+    solref_dampratio: float = 1.0,
+    table_z: float = 0.0,
     z_offset: float = 0.0002,
     tilt_rad: float = 0.0,
     max_width: float | None = None,
+    target_max_extent: float | None = None,
     ref_y_sep: tuple[float, float, float, float] | None = None,
 ) -> tuple[str, str, list[str], np.ndarray, np.ndarray, float]:
     """Build zero-RGB D13 XML plus rotated local AABB ``(rmin, rmax)`` and ``scale_mult``."""
     asset = parse_d13_asset(str(Path(xml_path).resolve()))
     ext = asset.bbox_max - asset.bbox_min
     s_mult = 1.0
+    if target_max_extent is not None:
+        max_dim = max(float(np.max(ext)), 1e-4)
+        s_mult = float(target_max_extent) / max_dim
     if max_width is not None:
         # Use median dimension so object remains graspable even if it tips flat during settle.
-        grasp_ref = float(np.sort(ext)[1])
+        grasp_ref = float(np.sort(ext * s_mult)[1])
         if grasp_ref > max_width:
-            s_mult = max_width / grasp_ref
+            s_mult *= max_width / grasp_ref
     bmin, bmax = asset.bbox_min * s_mult, asset.bbox_max * s_mult
     rmin, rmax = _rotated_aabb(bmin, bmax, tilt_rad, yaw_rad)
     px, py = float(pos_xy[0]), float(pos_xy[1])
@@ -293,7 +329,7 @@ def _embed_d13_asset_full(
             py = cy_ref + ref_edge - float(rmin[1]) + gap_y
         else:
             py = cy_ref + ref_edge - float(rmax[1]) - gap_y
-    pz, sr = -float(rmin[2]) + z_offset, f"{solref:.4f} 1"
+    pz, sr = table_z - float(rmin[2]) + z_offset, f"{solref:.4f} {solref_dampratio:.3f}"
     assets_xml, geoms_xml, gnames = [], [], []
     per_m = max(mass / max(len(asset.geoms), 1), 0.01)
 
@@ -364,6 +400,52 @@ def embed_d13_asset(
     return ax, bx, gnames, (rmax - rmin)
 
 
+def _hollow_box_geoms(
+    bname: str,
+    hx: float,
+    hy: float,
+    hz: float,
+    wt: float,
+    mass: float,
+    friction: str,
+    sr: str,
+) -> tuple[str, list[str], tuple[dict[str, Any], ...]]:
+    """Build 5 non-overlapping axis-aligned box geoms forming an open-top cup/container."""
+    wh = round(0.5 * wt, 4)
+    wall_hz = round(hz - wh, 4)
+    wall_z = round(wh, 4)
+    inner_hx = round(max(hx - wt, 0.004), 4)
+    specs = (
+        (f"{bname}_g0", (0.0, 0.0, round(-hz + wh, 4)), (hx, hy, wh), 0.28),
+        (f"{bname}_g1", (round(hx - wh, 4), 0.0, wall_z), (wh, hy, wall_hz), 0.18),
+        (f"{bname}_g2", (round(-(hx - wh), 4), 0.0, wall_z), (wh, hy, wall_hz), 0.18),
+        (
+            f"{bname}_g3",
+            (0.0, round(hy - wh, 4), wall_z),
+            (inner_hx, wh, wall_hz),
+            0.18,
+        ),
+        (
+            f"{bname}_g4",
+            (0.0, round(-(hy - wh), 4), wall_z),
+            (inner_hx, wh, wall_hz),
+            0.18,
+        ),
+    )
+    parts: list[str] = []
+    gnames: list[str] = []
+    pgeoms: list[dict[str, Any]] = []
+    for gn, pos, sz, mf in specs:
+        gnames.append(gn)
+        parts.append(
+            f'<geom name="{gn}" type="box" pos="{pos[0]:.4f} {pos[1]:.4f} {pos[2]:.4f}" '
+            f'size="{sz[0]:.4f} {sz[1]:.4f} {sz[2]:.4f}" condim="6" priority="1" '
+            f'mass="{max(mass * mf, 0.008):.4f}" friction="{friction}" solref="{sr}"/>'
+        )
+        pgeoms.append({"name": gn, "type": "box", "pos": pos, "size": sz})
+    return "".join(parts), gnames, tuple(pgeoms)
+
+
 def _build_primitive_body(
     kind: str,
     bname: str,
@@ -374,14 +456,33 @@ def _build_primitive_body(
     mass: float,
     friction: str,
     solref: float,
+    solref_dampratio: float = 1.0,
+    table_z: float = 0.0,
     z_offset: float = 0.0002,
     tilt_rad: float = 0.0,
     ref_y_sep: tuple[float, float, float, float] | None = None,
 ) -> tuple[str, list[str], np.ndarray, np.ndarray, str, tuple[dict[str, Any], ...]]:
-    sr = f"{solref:.4f} 1"
-    if kind == "tall_bottle":
-        r = round(float(rng.uniform(0.017, 0.023)), 4)
-        hz = round(float(rng.uniform(0.056, 0.080)), 4)
+    sr = f"{solref:.4f} {solref_dampratio:.3f}"
+    eff_tilt = tilt_rad
+    if kind in (
+        "tall_bottle",
+        "rolling_cylinder",
+        "large_cylinder",
+        "large_grasp_bottle",
+    ):
+        if kind == "tall_bottle":
+            r = round(float(rng.uniform(0.017, 0.023)), 4)
+            hz = round(float(rng.uniform(0.056, 0.080)), 4)
+        elif kind == "rolling_cylinder":
+            r = round(float(rng.uniform(0.018, 0.032)), 4)
+            hz = round(float(rng.uniform(0.036, 0.068)), 4)
+            eff_tilt = tilt_rad + 0.5 * math.pi
+        elif kind == "large_grasp_bottle":
+            r = round(float(rng.uniform(0.018, 0.026)), 4)
+            hz = round(float(rng.uniform(0.075, 0.125)), 4)
+        else:  # large_cylinder
+            r = round(float(rng.uniform(0.028, 0.058)), 4)
+            hz = round(float(rng.uniform(0.072, 0.128)), 4)
         gs = (
             f'<geom name="{bname}_g0" type="cylinder" size="{r:.4f} {hz:.4f}" '
             f'condim="6" priority="1" mass="{mass:.4f}" friction="{friction}" solref="{sr}"/>'
@@ -397,6 +498,46 @@ def _build_primitive_body(
                 "size": (r, hz),
             },
         )
+    elif kind in ("sphere", "large_sphere"):
+        r = round(
+            float(
+                rng.uniform(0.072, 0.112)
+                if kind == "large_sphere"
+                else rng.uniform(0.018, 0.036)
+            ),
+            4,
+        )
+        gs = (
+            f'<geom name="{bname}_g0" type="sphere" size="{r:.4f}" '
+            f'condim="6" priority="1" mass="{mass:.4f}" friction="{friction}" solref="{sr}"/>'
+        )
+        gnames = [f"{bname}_g0"]
+        bmin, bmax = np.array([-r, -r, -r]), np.array([r, r, r])
+        src_kind = "primitive"
+        prim_geoms = (
+            {
+                "name": f"{bname}_g0",
+                "type": "sphere",
+                "pos": (0.0, 0.0, 0.0),
+                "size": (r,),
+            },
+        )
+    elif kind in ("hollow_box", "large_hollow_box"):
+        if kind == "large_hollow_box":
+            hx = round(float(rng.uniform(0.072, 0.124)), 4)
+            hy = round(float(rng.uniform(0.050, 0.094)), 4)
+            hz = round(float(rng.uniform(0.036, 0.080)), 4)
+            wt = round(float(rng.uniform(0.007, 0.010)), 4)
+        else:
+            hx = round(float(rng.uniform(0.028, 0.048)), 4)
+            hy = round(float(rng.uniform(0.028, 0.048)), 4)
+            hz = round(float(rng.uniform(0.026, 0.054)), 4)
+            wt = round(float(rng.uniform(0.006, 0.009)), 4)
+        gs, gnames, prim_geoms = _hollow_box_geoms(
+            bname, hx, hy, hz, wt, mass, friction, sr
+        )
+        bmin, bmax = np.array([-hx, -hy, -hz]), np.array([hx, hy, hz])
+        src_kind = "compound"
     elif kind == "l_block":
         hz = round(float(rng.uniform(0.020, 0.026)), 4)
         gs = (
@@ -444,7 +585,7 @@ def _build_primitive_body(
     else:
         raise ValueError(f"Unknown primitive kind: {kind!r}")
 
-    rmin, rmax = _rotated_aabb(bmin, bmax, tilt_rad, yaw_rad)
+    rmin, rmax = _rotated_aabb(bmin, bmax, eff_tilt, yaw_rad)
     px, py = float(xy[0]), float(xy[1])
     if ref_y_sep is not None:
         cy_ref, ref_edge, sgn_y, gap_y = ref_y_sep
@@ -452,10 +593,10 @@ def _build_primitive_body(
             py = cy_ref + ref_edge - float(rmin[1]) + gap_y
         else:
             py = cy_ref + ref_edge - float(rmax[1]) - gap_y
-    pz = -float(rmin[2]) + z_offset
+    pz = table_z - float(rmin[2]) + z_offset
     xml = (
         f'<body name="{bname}" pos="{px:.4f} {py:.4f} {pz:.5f}" '
-        f'euler="{tilt_rad:.4f} 0 {yaw_rad:.4f}"><freejoint name="{bname}_fj"/>{gs}</body>'
+        f'euler="{eff_tilt:.4f} 0 {yaw_rad:.4f}"><freejoint name="{bname}_fj"/>{gs}</body>'
     )
     return xml, gnames, rmin, rmax, src_kind, prim_geoms
 
@@ -494,6 +635,8 @@ def _build_articulated(
     m_sc: float,
     fr: str,
     solref: float,
+    solref_dampratio: float = 1.0,
+    table_z: float = 0.0,
 ) -> tuple[
     str,
     list[str],
@@ -505,7 +648,11 @@ def _build_articulated(
     az_rad = math.radians(float(rng.uniform(-120.0, 120.0)))
     ca, sa = math.cos(az_rad), math.sin(az_rad)
     rz = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    sr, h_tot, wt = f"{solref:.4f} 1", float(rng.uniform(0.09, 0.32)), 0.010
+    sr, h_tot, wt = (
+        f"{solref:.4f} {solref_dampratio:.3f}",
+        float(rng.uniform(0.09, 0.32)),
+        0.010,
+    )
 
     if subtype == ART_SLIDE_DRAWER:
         clr = 0.007  # >= 6 mm clearance to back and side walls
@@ -547,7 +694,7 @@ def _build_articulated(
             else (0.014, 0.015, round(min(0.016, 0.75 * dhz), 4))
         )
         xml = (
-            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {hz:.4f}" euler="0 0 {az_rad:.5f}">{walls}'
+            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {table_z + hz:.4f}" euler="0 0 {az_rad:.5f}">{walls}'
             f'<body name="drawer" pos="0 0 0">'
             f'<joint name="art_jnt" type="slide" axis="-1 0 0" range="{j_rng}" stiffness="{stiff}" damping="{damp}" frictionloss="{floss}"/>'
             f'<geom name="drw_body" type="box" pos="{dcx:.4f} 0 {dcz:.4f}" size="{dhx:.4f} {dhy:.4f} {dhz:.4f}" mass="{0.45 * m_sc:.3f}" friction="{fr}" solref="{sr}"/>'
@@ -557,7 +704,7 @@ def _build_articulated(
         anchor = ArticulatedAnchor(
             subtype,
             "art_jnt",
-            np.array([cx, cy, hz]) + rz @ h_loc,
+            np.array([cx, cy, table_z + hz]) + rz @ h_loc,
             rz @ np.array([-1.0, 0.0, 0.0]),
             None,
             None,
@@ -600,14 +747,14 @@ def _build_articulated(
         h_sz_z = round(min(0.018, 0.65 * door_hz), 4)
         hinge_loc = np.array([-hx, hy - wt / 2.0, 0.0])
         xml = (
-            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {hz:.4f}" euler="0 0 {az_rad:.5f}">{walls}'
+            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {table_z + hz:.4f}" euler="0 0 {az_rad:.5f}">{walls}'
             f'<body name="door" pos="{hinge_loc[0]:.4f} {hinge_loc[1]:.4f} 0">'
             f'<joint name="art_jnt" type="hinge" pos="0 0 0" axis="0 0 -1" range="{j_rng}" stiffness="{stiff}" damping="{damp}" frictionloss="{floss}"/>'
             f'<geom name="door_panel" type="box" pos="{x_d:.4f} {y_d:.4f} 0" size="{p_sx:.4f} {p_sy:.4f} {door_hz:.4f}" mass="{0.25 * m_sc:.3f}" friction="{fr}" solref="{sr}"/>'
             f'<geom name="door_hdl" type="box" pos="{h_loc[0]:.4f} {h_loc[1]:.4f} 0" size="0.014 0.015 {h_sz_z:.4f}" mass="0.05" condim="4" priority="2" friction="1.6 0.005 0.0001" solref="{sr}"/>'
             f"</body></body>"
         )
-        hinge_w = np.array([cx, cy, hz]) + rz @ hinge_loc
+        hinge_w = np.array([cx, cy, table_z + hz]) + rz @ hinge_loc
         anchor = ArticulatedAnchor(
             subtype,
             "art_jnt",
@@ -654,7 +801,7 @@ def _build_articulated(
         )
         h_sz_z = round(0.5 * hdl_h, 4)
         xml = (
-            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {0.5 * base_h:.4f}" euler="0 0 {az_rad:.5f}">'
+            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {table_z + 0.5 * base_h:.4f}" euler="0 0 {az_rad:.5f}">'
             f'<geom name="lid_base" type="box" size="{hx:.4f} {hy:.4f} {0.5 * base_h:.4f}" friction="{fr}" solref="{sr}"/>'
             f'<body name="lid" pos="{hinge_loc[0]:.4f} 0 {hinge_loc[2]:.4f}">'
             f'<joint name="art_jnt" type="hinge" pos="0 0 0" axis="0 1 0" range="{j_rng}" stiffness="{stiff}" damping="{damp}" frictionloss="{floss}" solreflimit="0.002 1" solimplimit="0.995 0.999 0.0001"/>'
@@ -662,7 +809,7 @@ def _build_articulated(
             f'<geom name="lid_hdl" type="box" pos="{h_loc[0]:.4f} 0 {h_loc[2]:.4f}" size="0.014 0.015 {h_sz_z:.4f}" mass="0.04" condim="4" priority="2" friction="1.6 0.005 0.0001" solref="{sr}"/>'
             f"</body></body>"
         )
-        hinge_w = np.array([cx, cy, 0.5 * base_h]) + rz @ hinge_loc
+        hinge_w = np.array([cx, cy, table_z + 0.5 * base_h]) + rz @ hinge_loc
         anchor = ArticulatedAnchor(
             subtype,
             "art_jnt",
@@ -711,7 +858,7 @@ def _build_articulated(
         h_loc = np.array([round(-(hx + clr + door_t + 0.014), 4), y_d, 0.0])
         h_sz_z = round(min(0.018, 0.65 * door_hz), 4)
         xml = (
-            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {hz:.4f}" euler="0 0 {az_rad:.5f}">{walls}'
+            f'<body name="cabinet" pos="{cx:.4f} {cy:.4f} {table_z + hz:.4f}" euler="0 0 {az_rad:.5f}">{walls}'
             f'<body name="tslide" pos="0 0 0">'
             f'<joint name="art_jnt" type="slide" axis="0 -1 0" range="{j_rng}" stiffness="{stiff}" damping="{damp}" frictionloss="{floss}"/>'
             f'<geom name="tslide_panel" type="box" pos="{x_d:.4f} {y_d:.4f} 0" size="{p_sx:.4f} {dhy:.4f} {door_hz:.4f}" mass="{0.28 * m_sc:.3f}" friction="{fr}" solref="{sr}"/>'
@@ -721,7 +868,7 @@ def _build_articulated(
         anchor = ArticulatedAnchor(
             ART_TRANSVERSE_SLIDE,
             "art_jnt",
-            np.array([cx, cy, hz]) + rz @ h_loc,
+            np.array([cx, cy, table_z + hz]) + rz @ h_loc,
             rz @ np.array([0.0, -1.0, 0.0]),
             None,
             None,
@@ -755,7 +902,7 @@ def _build_articulated(
     raise ValueError(f"Unknown articulated subtype: {subtype!r}")
 
 
-def _lookat_xyaxes(pos: np.ndarray, target: np.ndarray) -> str:
+def _lookat_xyaxes(pos: np.ndarray, target: np.ndarray, roll_rad: float = 0.0) -> str:
     fwd = target - pos
     fwd /= max(float(np.linalg.norm(fwd)), 1e-8)
     up = (
@@ -766,6 +913,9 @@ def _lookat_xyaxes(pos: np.ndarray, target: np.ndarray) -> str:
     x_cam = np.cross(fwd, up)
     x_cam /= max(float(np.linalg.norm(x_cam)), 1e-8)
     y_cam = np.cross(-fwd, x_cam)
+    if roll_rad != 0.0:
+        cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+        x_cam, y_cam = cr * x_cam + sr * y_cam, -sr * x_cam + cr * y_cam
     return f"{x_cam[0]:.5f} {x_cam[1]:.5f} {x_cam[2]:.5f} {y_cam[0]:.5f} {y_cam[1]:.5f} {y_cam[2]:.5f}"
 
 
@@ -793,25 +943,51 @@ def _sample_gripper_config(
             mode = EE_MODE_POKER
         else:
             mode = EE_MODE_PARALLEL_JAW
+    fl = float(rng.uniform(0.056, 0.074))
+    w_pos = (
+        float(rng.uniform(-0.07, 0.02)),
+        float(rng.uniform(-0.11, 0.11)),
+        float(rng.uniform(fl + 0.06, fl + 0.13)),
+    )
+    w_look = (
+        float(rng.uniform(-0.015, 0.015)),
+        float(rng.uniform(-0.015, 0.015)),
+        float(rng.uniform(-0.02, 0.01)),
+    )
     return GripperConfig(
         enabled=enabled,
         ee_mode=mode,
-        finger_len=float(rng.uniform(0.056, 0.074)),
+        finger_len=fl,
         palm_half_z=0.014,
         max_open=float(rng.uniform(0.06, 0.10)),
         kp_xyz=kp_xyz,  # type: ignore[arg-type]
         forcerange=float(rng.uniform(25.0, 80.0)),
-        solref_timeconst=float(rng.uniform(0.008, 0.030)),
+        solref_timeconst=float(rng.uniform(0.004, 0.025)),
+        solref_dampratio=float(rng.uniform(0.6, 1.2)),
+        finger_forcerange=float(rng.uniform(15.0, 75.0)),
+        finger_friction=float(rng.uniform(0.6, 2.0)),
+        arm_occlusion=bool(enabled and rng.random() < 0.50),
+        wrist_fovy=float(rng.uniform(42.0, 66.0)),
+        wrist_pos=w_pos,
+        wrist_lookat=w_look,
+        wrist_roll_rad=math.radians(float(rng.uniform(-8.0, 8.0))),
     )
 
 
-def _build_gripper_xml(cfg: GripperConfig) -> tuple[str, str, tuple[str, ...]]:
+def _build_gripper_xml(
+    cfg: GripperConfig, rng: np.random.Generator | None = None
+) -> tuple[str, str, tuple[str, ...]]:
     if not cfg.enabled:
         return "", "", ()
     fl, phz, half_open = cfg.finger_len, cfg.palm_half_z, 0.5 * cfg.max_open
-    sr = f"{cfg.solref_timeconst:.4f} 1"
-    w_pos = np.array([-0.055, 0.0, fl + 0.085])
-    w_cam = f'<camera name="wrist" pos="{w_pos[0]:.4f} 0 {w_pos[2]:.4f}" xyaxes="{_lookat_xyaxes(w_pos, np.array([0.0, 0.0, -0.01]))}" fovy="58"/>'
+    sr = f"{cfg.solref_timeconst:.4f} {cfg.solref_dampratio:.3f}"
+    w_pos = np.asarray(cfg.wrist_pos, dtype=np.float64)
+    w_look = np.asarray(cfg.wrist_lookat, dtype=np.float64)
+    w_cam = (
+        f'<camera name="wrist" pos="{w_pos[0]:.4f} {w_pos[1]:.4f} {w_pos[2]:.4f}" '
+        f'xyaxes="{_lookat_xyaxes(w_pos, w_look, cfg.wrist_roll_rad)}" '
+        f'fovy="{cfg.wrist_fovy:.2f}"/>'
+    )
     joints = (
         '<joint name="ee_x" type="slide" axis="1 0 0" range="-0.8 1.2" damping="0" armature="0.02"/>'
         '<joint name="ee_y" type="slide" axis="0 1 0" range="-0.8 0.8" damping="0" armature="0.02"/>'
@@ -823,10 +999,41 @@ def _build_gripper_xml(cfg: GripperConfig) -> tuple[str, str, tuple[str, ...]]:
     py = HAND_PALM_HALF_Y if cfg.ee_mode == EE_MODE_HAND_PROXY else PALM_HALF_Y
     palm = (
         f'<geom name="ee_palm" type="box" pos="0 0 {fl + phz:.4f}" '
-        f'size="{PALM_HALF_X:.4f} {py:.4f} {phz:.4f}" mass="0.80" friction="0.8 0.005 0.0001" solref="{sr}"/>'
+        f'size="{PALM_HALF_X:.4f} {py:.4f} {phz:.4f}" mass="0.80" '
+        f'friction="0.8 0.005 0.0001" solref="{sr}"/>'
     )
+    arm_xml = ""
+    arm_geoms: tuple[str, ...] = ()
+    if cfg.arm_occlusion:
+        # Place visual-only forearm links strictly above wrist camera plane so wrist view is never blocked.
+        z0 = max(fl + 2.0 * phz + 0.015, float(w_pos[2]) + 0.025)
+        l1 = float(rng.uniform(0.14, 0.22)) if rng is not None else 0.18
+        l2 = float(rng.uniform(0.24, 0.36)) if rng is not None else 0.30
+        r1 = float(rng.uniform(0.032, 0.044)) if rng is not None else 0.038
+        r2 = float(rng.uniform(0.040, 0.054)) if rng is not None else 0.046
+        az = float(rng.uniform(-0.7, 0.7)) if rng is not None else 0.0
+        tilt1 = float(rng.uniform(0.08, 0.32)) if rng is not None else 0.18
+        tilt2 = float(rng.uniform(0.55, 1.10)) if rng is not None else 0.80
+        x1 = -l1 * math.sin(tilt1) * math.cos(az)
+        y1 = l1 * math.sin(tilt1) * math.sin(az)
+        z1 = z0 + l1 * math.cos(tilt1)
+        x2 = x1 - l2 * math.sin(tilt2) * math.cos(az)
+        y2 = y1 + l2 * math.sin(tilt2) * math.sin(az)
+        z2 = z1 + l2 * math.cos(tilt2)
+        arm_xml = (
+            f'<geom name="ee_arm_link1" type="capsule" group="0" contype="0" conaffinity="0" '
+            f'mass="0.001" fromto="0 0 {z0:.4f} {x1:.4f} {y1:.4f} {z1:.4f}" size="{r1:.4f}"/>'
+            f'<geom name="ee_arm_link2" type="capsule" group="0" contype="0" conaffinity="0" '
+            f'mass="0.001" fromto="{x1:.4f} {y1:.4f} {z1:.4f} {x2:.4f} {y2:.4f} {z2:.4f}" size="{r2:.4f}"/>'
+        )
+        arm_geoms = ("ee_arm_link1", "ee_arm_link2")
+
     kpx, kpy, kpz = cfg.kp_xyz
     fr = cfg.forcerange
+    f_fr = cfg.finger_forcerange
+    f_kp = round(9.0 * f_fr, 1)
+    f_kv = round(1.5 * math.sqrt(f_kp), 1)
+    f_mu = f"{cfg.finger_friction:.3f} 0.005 0.0001"
     acts = [
         f'<position name="act_x" joint="ee_x" kp="{kpx:.1f}" kv="{2 * math.sqrt(kpx):.1f}" forcerange="{-fr:.1f} {fr:.1f}"/>',
         f'<position name="act_y" joint="ee_y" kp="{kpy:.1f}" kv="{2 * math.sqrt(kpy):.1f}" forcerange="{-fr:.1f} {fr:.1f}"/>',
@@ -837,47 +1044,47 @@ def _build_gripper_xml(cfg: GripperConfig) -> tuple[str, str, tuple[str, ...]]:
     ]
     if cfg.ee_mode == EE_MODE_POKER:
         inner = (
-            f'{joints}{w_cam}{palm}<geom name="ee_poker" type="cylinder" pos="0 0 {0.5 * fl:.4f}" '
-            f'size="{POKER_RADIUS:.4f} {0.5 * fl:.4f}" mass="0.12" condim="4" friction="1.1 0.005 0.0001" solref="{sr}"/>'
+            f'{joints}{w_cam}{palm}{arm_xml}<geom name="ee_poker" type="cylinder" pos="0 0 {0.5 * fl:.4f}" '
+            f'size="{POKER_RADIUS:.4f} {0.5 * fl:.4f}" mass="0.12" condim="4" friction="{f_mu}" solref="{sr}"/>'
         )
-        ee_geoms: tuple[str, ...] = ("ee_palm", "ee_poker")
+        ee_geoms: tuple[str, ...] = ("ee_palm", "ee_poker", *arm_geoms)
     elif cfg.ee_mode == EE_MODE_HAND_PROXY:
         # 3-digit hand-like contact proxy: 2 fingers on +Y (x=+-0.016) + 1 opposing thumb on -Y.
         inner = (
-            f"{joints}{w_cam}{palm}"
+            f"{joints}{w_cam}{palm}{arm_xml}"
             f'<body name="ee_fl" pos="0 0.008 {0.5 * fl:.4f}" gravcomp="1">'
             f'<joint name="finger_l" type="slide" axis="0 1 0" range="0.0 {half_open:.4f}" damping="4.0" armature="0.01"/>'
-            f'<geom name="ee_fl1_g" type="cylinder" pos="0.016 0 0" size="0.008 {0.5 * fl:.4f}" mass="0.06" condim="4" friction="1.5 0.005 0.0001" solref="{sr}"/>'
-            f'<geom name="ee_fl2_g" type="cylinder" pos="-0.016 0 0" size="0.008 {0.5 * fl:.4f}" mass="0.06" condim="4" friction="1.5 0.005 0.0001" solref="{sr}"/></body>'
+            f'<geom name="ee_fl1_g" type="cylinder" pos="0.016 0 0" size="0.008 {0.5 * fl:.4f}" mass="0.06" condim="4" friction="{f_mu}" solref="{sr}"/>'
+            f'<geom name="ee_fl2_g" type="cylinder" pos="-0.016 0 0" size="0.008 {0.5 * fl:.4f}" mass="0.06" condim="4" friction="{f_mu}" solref="{sr}"/></body>'
             f'<body name="ee_fr" pos="0 -0.009 {0.5 * fl:.4f}" gravcomp="1">'
             f'<joint name="finger_r" type="slide" axis="0 -1 0" range="0.0 {half_open:.4f}" damping="4.0" armature="0.01"/>'
-            f'<geom name="ee_fr_g" type="cylinder" pos="0 0 0" size="0.009 {0.5 * fl:.4f}" mass="0.08" condim="4" friction="1.5 0.005 0.0001" solref="{sr}"/></body>'
+            f'<geom name="ee_fr_g" type="cylinder" pos="0 0 0" size="0.009 {0.5 * fl:.4f}" mass="0.08" condim="4" friction="{f_mu}" solref="{sr}"/></body>'
         )
         acts.extend(
             [
-                '<position name="act_fl" joint="finger_l" kp="360" kv="24" forcerange="-45 45"/>',
-                '<position name="act_fr" joint="finger_r" kp="360" kv="24" forcerange="-45 45"/>',
+                f'<position name="act_fl" joint="finger_l" kp="{f_kp:.1f}" kv="{f_kv:.1f}" forcerange="{-f_fr:.1f} {f_fr:.1f}"/>',
+                f'<position name="act_fr" joint="finger_r" kp="{f_kp:.1f}" kv="{f_kv:.1f}" forcerange="{-f_fr:.1f} {f_fr:.1f}"/>',
             ]
         )
-        ee_geoms = ("ee_palm", "ee_fl1_g", "ee_fl2_g", "ee_fr_g")
+        ee_geoms = ("ee_palm", "ee_fl1_g", "ee_fl2_g", "ee_fr_g", *arm_geoms)
     elif cfg.ee_mode == EE_MODE_PARALLEL_JAW:
         fy = 0.5 * FINGER_THICK_Y
         inner = (
-            f"{joints}{w_cam}{palm}"
+            f"{joints}{w_cam}{palm}{arm_xml}"
             f'<body name="ee_fl" pos="0 {fy:.4f} {0.5 * fl:.4f}" gravcomp="1">'
             f'<joint name="finger_l" type="slide" axis="0 1 0" range="0.0 {half_open:.4f}" damping="4.0" armature="0.01"/>'
-            f'<geom name="ee_fl_g" type="box" size="{FINGER_HALF_X:.4f} {fy:.4f} {0.5 * fl:.4f}" mass="0.10" condim="4" friction="1.5 0.005 0.0001" solref="{sr}"/></body>'
+            f'<geom name="ee_fl_g" type="box" size="{FINGER_HALF_X:.4f} {fy:.4f} {0.5 * fl:.4f}" mass="0.10" condim="4" friction="{f_mu}" solref="{sr}"/></body>'
             f'<body name="ee_fr" pos="0 {-fy:.4f} {0.5 * fl:.4f}" gravcomp="1">'
             f'<joint name="finger_r" type="slide" axis="0 -1 0" range="0.0 {half_open:.4f}" damping="4.0" armature="0.01"/>'
-            f'<geom name="ee_fr_g" type="box" size="{FINGER_HALF_X:.4f} {fy:.4f} {0.5 * fl:.4f}" mass="0.10" condim="4" friction="1.5 0.005 0.0001" solref="{sr}"/></body>'
+            f'<geom name="ee_fr_g" type="box" size="{FINGER_HALF_X:.4f} {fy:.4f} {0.5 * fl:.4f}" mass="0.10" condim="4" friction="{f_mu}" solref="{sr}"/></body>'
         )
         acts.extend(
             [
-                '<position name="act_fl" joint="finger_l" kp="360" kv="24" forcerange="-45 45"/>',
-                '<position name="act_fr" joint="finger_r" kp="360" kv="24" forcerange="-45 45"/>',
+                f'<position name="act_fl" joint="finger_l" kp="{f_kp:.1f}" kv="{f_kv:.1f}" forcerange="{-f_fr:.1f} {f_fr:.1f}"/>',
+                f'<position name="act_fr" joint="finger_r" kp="{f_kp:.1f}" kv="{f_kv:.1f}" forcerange="{-f_fr:.1f} {f_fr:.1f}"/>',
             ]
         )
-        ee_geoms = ("ee_palm", "ee_fl_g", "ee_fr_g")
+        ee_geoms = ("ee_palm", "ee_fl_g", "ee_fr_g", *arm_geoms)
     else:
         raise ValueError(f"Unknown ee_mode: {cfg.ee_mode!r}")
     return (
@@ -1000,12 +1207,26 @@ def build_scene_xml(
         interaction_type == INTERACTION_PUSH_TOPPLE or submode == "wall_channel_jam"
     )
     grip = _sample_gripper_config(rng, use_ee, allow_poker, ee_mode_override)
-    m_sc = float(rng.uniform(0.6, 1.8) if mass_scale is None else mass_scale)
-    f_sc = float(rng.uniform(0.45, 1.8) if friction_scale is None else friction_scale)
-    # Realistic rolling friction (0.001) lets curved D13 meshes settle cleanly under condim=6.
-    fr = f"{0.75 * f_sc:.3f} 0.005 0.001"
-    # Cap object/table contact timeconst <= 12 ms so static gravity sag stays well under 0.5 mm.
-    sr = min(grip.solref_timeconst, 0.012)
+    m_sc = float(
+        math.exp(float(rng.uniform(math.log(0.25), math.log(4.0))))
+        if mass_scale is None
+        else mass_scale
+    )
+    f_sc = float(
+        math.exp(float(rng.uniform(math.log(0.24), math.log(2.4))))
+        if friction_scale is None
+        else friction_scale
+    )
+    fr_tors = math.exp(float(rng.uniform(math.log(0.002), math.log(0.020))))
+    fr_roll = math.exp(float(rng.uniform(math.log(0.0005), math.log(0.005))))
+    fr = f"{0.75 * f_sc:.3f} {fr_tors:.4f} {fr_roll:.4f}"
+    table_mu = float(rng.uniform(0.20, 1.40))
+    table_fr = f"{table_mu:.3f} {fr_tors:.4f} {fr_roll:.4f}"
+    # Keep resting object/table contact sag strictly < 0.35 mm across full damp-ratio range.
+    sr_dr = grip.solref_dampratio
+    sr = min(grip.solref_timeconst, 0.018 / max(sr_dr, 0.9))
+    sr_str = f"{sr:.4f} {sr_dr:.3f}"
+    z_table = round(float(rng.uniform(-0.02, 0.02)), 4)
     cx, cy = float(rng.uniform(0.41, 0.49)), float(rng.uniform(-0.07, 0.07))
     yaw = math.radians(float(rng.uniform(-45.0, 45.0)))
 
@@ -1015,11 +1236,25 @@ def build_scene_xml(
     obj_geoms: list[str] = []
     body_assets: list[BodyAssetRecord] = []
     static_geoms: list[str] = ["table_top"]
+    placed_xy: list[tuple[float, float, float, float]] = []
     sec_body: str | None = None
     art_anchor: ArticulatedAnchor | None = None
     wall_dir: np.ndarray | None = None
     locked = False
     resolved_sub = submode or ""
+
+    def _overlaps(
+        x0: float, x1: float, y0: float, y1: float, margin: float = 0.026
+    ) -> bool:
+        for ax0, ax1, ay0, ay1 in placed_xy:
+            if (
+                (x1 + margin > ax0)
+                and (x0 - margin < ax1)
+                and (y1 + margin > ay0)
+                and (y0 - margin < ay1)
+            ):
+                return True
+        return False
 
     def spawn_free(
         bname: str,
@@ -1029,6 +1264,7 @@ def build_scene_xml(
         prim: str | None = None,
         prefer_d13: bool = True,
         max_w: float | None = None,
+        target_max_ext: float | None = None,
         z_off: float = 0.0002,
         tilt: float = 0.0,
         mass_base: float = 0.25,
@@ -1047,9 +1283,12 @@ def build_scene_xml(
                 mass=mass_base * m_sc,
                 friction=fr,
                 solref=sr,
+                solref_dampratio=sr_dr,
+                table_z=z_table,
                 z_offset=z_off,
                 tilt_rad=tilt,
                 max_width=max_w,
+                target_max_extent=target_max_ext,
                 ref_y_sep=ref_y_sep,
             )
             assets_parts.append(ax)
@@ -1063,9 +1302,12 @@ def build_scene_xml(
                 prim_geoms=(),
             )
         else:
-            kind = prim or str(
-                rng.choice(("tall_bottle", "slender_rod", "thin_slab", "l_block"))
-            )
+            if prim is not None:
+                kind = prim
+            elif target_max_ext is not None:
+                kind = str(rng.choice(_LARGE_PRIMITIVES))
+            else:
+                kind = str(rng.choice(_STANDARD_PRIMITIVES))
             bx, gn, rmin, rmax, src_kind, pgeoms = _build_primitive_body(
                 kind,
                 bname,
@@ -1075,6 +1317,8 @@ def build_scene_xml(
                 mass=mass_base * m_sc,
                 friction=fr,
                 solref=sr,
+                solref_dampratio=sr_dr,
+                table_z=z_table,
                 z_offset=z_off,
                 tilt_rad=tilt,
                 ref_y_sep=ref_y_sep,
@@ -1088,11 +1332,72 @@ def build_scene_xml(
                 scale_mult=1.0,
                 prim_geoms=pgeoms,
             )
+        px, py = float(xy[0]), float(xy[1])
+        if ref_y_sep is not None:
+            cy_ref, ref_edge, sgn_y, gap_y = ref_y_sep
+            py = (
+                cy_ref + ref_edge - float(rmin[1]) + gap_y
+                if sgn_y >= 0.0
+                else cy_ref + ref_edge - float(rmax[1]) - gap_y
+            )
+        placed_xy.append(
+            (
+                px + float(rmin[0]),
+                px + float(rmax[0]),
+                py + float(rmin[1]),
+                py + float(rmax[1]),
+            )
+        )
         world_parts.append(bx)
         obj_bodies.append(bname)
         obj_geoms.extend(gn)
         body_assets.append(rec)
         return rmin, rmax
+
+    def spawn_clutter(
+        n_target: int,
+        *,
+        z_off: float = 0.0002,
+        large_prob: float = 0.30,
+        exclude_zone: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        """Spawn additional non-overlapping tabletop clutter objects up to ``n_target``."""
+        while len(obj_bodies) < n_target:
+            bname = f"obj{len(obj_bodies)}"
+            is_large = bool(rng.random() < large_prob)
+            t_ext = float(rng.uniform(0.14, 0.25)) if is_large else None
+            use_d13 = len(d13_xml_paths) > 0 and rng.random() < d13_prob
+            y_c = math.radians(float(rng.uniform(-180.0, 180.0)))
+            est_r = 0.12 if is_large else 0.055
+            chosen_xy: tuple[float, float] | None = None
+            for _ in range(48):
+                qx = cx + float(rng.uniform(-0.32, 0.32))
+                qy = cy + float(rng.uniform(-0.34, 0.34))
+                if exclude_zone is not None:
+                    ex0, ex1, ey0, ey1 = exclude_zone
+                    if (
+                        (qx + est_r > ex0)
+                        and (qx - est_r < ex1)
+                        and (qy + est_r > ey0)
+                        and (qy - est_r < ey1)
+                    ):
+                        continue
+                if not _overlaps(
+                    qx - est_r, qx + est_r, qy - est_r, qy + est_r, margin=0.025
+                ):
+                    chosen_xy = (qx, qy)
+                    break
+            if chosen_xy is None:
+                break
+            spawn_free(
+                bname,
+                chosen_xy,
+                y_c,
+                prefer_d13=use_d13,
+                target_max_ext=t_ext,
+                z_off=z_off,
+                mass_base=0.30 if is_large else 0.22,
+            )
 
     if interaction_type == INTERACTION_PASSIVE_FREE:
         resolved_sub = resolved_sub or (
@@ -1100,26 +1405,35 @@ def build_scene_xml(
         )
         z_off = float(rng.uniform(0.05, 0.10)) if passive_drop else 0.0002
         tilt = math.radians(float(rng.uniform(15.0, 28.0))) if passive_drop else 0.0
+        large0 = bool(rng.random() < 0.25)
         rmin0, rmax0 = spawn_free(
             "obj0",
             (cx, cy),
             yaw,
             prefer_d13=(len(d13_xml_paths) > 0 and rng.random() < d13_prob),
+            target_max_ext=float(rng.uniform(0.14, 0.26)) if large0 else None,
             z_off=z_off,
             tilt=tilt,
+            mass_base=0.30 if large0 else 0.25,
         )
-        if rng.random() < 0.5:
+        u_clut = float(rng.random())
+        n_target = (
+            int(rng.choice((3, 4))) if u_clut < 0.34 else (2 if u_clut < 0.68 else 1)
+        )
+        if n_target >= 2:
             sgn_y = float(rng.choice([-1.0, 1.0]))
             edge0 = float(rmax0[1]) if sgn_y >= 0.0 else float(rmin0[1])
             spawn_free(
                 "obj1",
                 (cx + float(rng.uniform(-0.04, 0.04)), cy),
                 yaw,
-                prefer_d13=bool(d13_xml_paths),
+                prefer_d13=(len(d13_xml_paths) > 0 and rng.random() < d13_prob),
                 z_off=z_off * 0.6,
                 ref_y_sep=(cy, edge0, sgn_y, 0.045),
             )
             sec_body = "obj1"
+        if n_target >= 3:
+            spawn_clutter(n_target, z_off=z_off * 0.5, large_prob=0.28)
 
     elif interaction_type == INTERACTION_PUSH_TOPPLE:
         resolved_sub = resolved_sub or str(
@@ -1132,14 +1446,25 @@ def build_scene_xml(
                     "push_a_into_b",
                     "push_into_wall",
                     "null_hover",
+                    "pull_drag",
                 )
             )
         )
+        large0 = (resolved_sub != "high_com_topple") and bool(rng.random() < 0.25)
         if resolved_sub == "high_com_topple":
-            spawn_free("obj0", (cx, cy), yaw, prim="tall_bottle", prefer_d13=False)
+            rmin0, rmax0 = spawn_free(
+                "obj0", (cx, cy), yaw, prim="tall_bottle", prefer_d13=False
+            )
         else:
             use_d13 = len(d13_xml_paths) > 0 and rng.random() < d13_prob
-            rmin0, rmax0 = spawn_free("obj0", (cx, cy), yaw, prefer_d13=use_d13)
+            rmin0, rmax0 = spawn_free(
+                "obj0",
+                (cx, cy),
+                yaw,
+                prefer_d13=use_d13,
+                target_max_ext=float(rng.uniform(0.14, 0.26)) if large0 else None,
+                mass_base=0.30 if large0 else 0.25,
+            )
             if resolved_sub == "push_a_into_b":
                 spawn_free(
                     "obj1",
@@ -1153,10 +1478,21 @@ def build_scene_xml(
             elif resolved_sub == "push_into_wall":
                 wx = cx + float(rmax0[0]) + 0.014 + 0.045
                 world_parts.append(
-                    f'<geom name="wall_g" type="box" pos="{wx:.4f} {cy:.4f} 0.045" size="0.014 0.13 0.045" friction="{fr}" solref="{sr:.4f} 1"/>'
+                    f'<geom name="wall_g" type="box" pos="{wx:.4f} {cy:.4f} {z_table + 0.045:.4f}" '
+                    f'size="0.014 0.13 0.045" friction="{fr}" solref="{sr_str}"/>'
                 )
                 static_geoms.append("wall_g")
+                placed_xy.append((wx - 0.02, wx + 0.02, cy - 0.14, cy + 0.14))
                 wall_dir = np.array([1.0, 0.0, 0.0])
+        if rng.random() < 0.32:
+            # Keep clutter clear of obj0 push/pull/hover corridor.
+            corridor = (
+                cx + float(rmin0[0]) - 0.16,
+                cx + float(rmax0[0]) + 0.18,
+                cy + float(rmin0[1]) - 0.15,
+                cy + float(rmax0[1]) + 0.15,
+            )
+            spawn_clutter(int(rng.choice((3, 4))), exclude_zone=corridor)
 
     elif interaction_type == INTERACTION_GRASP_LIFT_SLIP:
         resolved_sub = resolved_sub or str(
@@ -1167,22 +1503,33 @@ def build_scene_xml(
                     "true_slip_drop",
                     "air_release",
                     "knock_neighbor",
+                    "place_set_down",
+                    "fast_lift_transport",
                 )
             )
         )
         max_w = max(0.032, grip.max_open - 0.020)
+        large0 = bool(rng.random() < 0.24)
         if resolved_sub == "side_clean_lift":
             rmin0, rmax0 = spawn_free(
                 "obj0",
                 (cx, cy),
                 yaw,
-                prim="tall_bottle",
+                prim="large_grasp_bottle" if large0 else "tall_bottle",
                 prefer_d13=False,
                 mass_base=0.22,
             )
         else:
             use_d13 = len(d13_xml_paths) > 0 and rng.random() < d13_prob
-            prim = None if use_d13 else str(rng.choice(("grasp_block", "tall_bottle")))
+            prim = (
+                None
+                if use_d13
+                else (
+                    str(rng.choice(("large_grasp_box", "large_grasp_bottle")))
+                    if large0
+                    else str(rng.choice(("grasp_block", "tall_bottle")))
+                )
+            )
             rmin0, rmax0 = spawn_free(
                 "obj0",
                 (cx, cy),
@@ -1190,6 +1537,9 @@ def build_scene_xml(
                 prim=prim,
                 prefer_d13=use_d13,
                 max_w=max_w,
+                target_max_ext=float(rng.uniform(0.14, 0.24))
+                if (large0 and use_d13)
+                else None,
                 mass_base=0.20,
             )
         sgn_y = float(rng.choice([-1.0, 1.0]))
@@ -1205,6 +1555,14 @@ def build_scene_xml(
             ref_y_sep=(cy, edge0, sgn_y, gap_y),
         )
         sec_body = "obj1"
+        if rng.random() < 0.34:
+            corridor = (
+                cx + float(rmin0[0]) - 0.12,
+                cx + float(rmax0[0]) + 0.12,
+                cy + float(rmin0[1]) - 0.12,
+                cy + float(rmax0[1]) + 0.12,
+            )
+            spawn_clutter(int(rng.choice((3, 4))), exclude_zone=corridor)
 
     elif interaction_type == INTERACTION_ARTICULATED:
         art_sub = articulated_subtype or str(rng.choice(ARTICULATED_SUBTYPES))
@@ -1213,8 +1571,21 @@ def build_scene_xml(
             bool(rng.random() < 0.5) if hidden_locked is None else bool(hidden_locked)
         )
         ax_xml, ob, og, sg, art_anchor, art_pgeoms = _build_articulated(
-            art_sub, rng, cx, cy, locked, m_sc, fr, sr
+            art_sub, rng, cx, cy, locked, m_sc, fr, sr, sr_dr, z_table
         )
+        # Ensure wrist camera stays above table even on low side-handle cabinets (ry=+90 deg).
+        if (
+            use_ee
+            and not art_anchor.top_handle
+            and float(art_anchor.handle_pos[2]) - grip.wrist_pos[0] < 0.042
+        ):
+            safe_wx = -max(abs(grip.wrist_pos[0]), 0.025)
+            grip = GripperConfig(
+                **{
+                    **grip.__dict__,
+                    "wrist_pos": (safe_wx, grip.wrist_pos[1], grip.wrist_pos[2]),
+                }
+            )
         world_parts.append(ax_xml)
         for bname in ob:
             obj_bodies.append(bname)
@@ -1247,8 +1618,10 @@ def build_scene_xml(
                 cy + float(rmax0[1]) + 0.018,
             )
             world_parts.append(
-                f'<geom name="wall_g" type="box" pos="{wx:.4f} {cy:.4f} 0.045" size="0.014 0.11 0.045" friction="{fr}" solref="{sr:.4f} 1"/>'
-                f'<geom name="wall_g2" type="box" pos="{cx + 0.02:.4f} {wy:.4f} 0.045" size="0.070 0.012 0.045" friction="{fr}" solref="{sr:.4f} 1"/>'
+                f'<geom name="wall_g" type="box" pos="{wx:.4f} {cy:.4f} {z_table + 0.045:.4f}" '
+                f'size="0.014 0.11 0.045" friction="{fr}" solref="{sr_str}"/>'
+                f'<geom name="wall_g2" type="box" pos="{cx + 0.02:.4f} {wy:.4f} {z_table + 0.045:.4f}" '
+                f'size="0.070 0.012 0.045" friction="{fr}" solref="{sr_str}"/>'
             )
             static_geoms.extend(["wall_g", "wall_g2"])
             wall_dir = np.array([1.0, 0.0, 0.0])
@@ -1262,8 +1635,8 @@ def build_scene_xml(
                 mass_base=0.18,
             )
             world_parts.append(
-                f'<body name="obj1" pos="{cx:.4f} {cy + 0.035:.4f} 0.0222"><freejoint name="obj1_fj"/>'
-                f'<geom name="obj1_g0" type="box" size="0.038 0.038 0.022" condim="6" priority="1" mass="{0.55 * m_sc:.3f}" friction="{fr}" solref="{sr:.4f} 1"/></body>'
+                f'<body name="obj1" pos="{cx:.4f} {cy + 0.035:.4f} {z_table + 0.0222:.5f}"><freejoint name="obj1_fj"/>'
+                f'<geom name="obj1_g0" type="box" size="0.038 0.038 0.022" condim="6" priority="1" mass="{0.55 * m_sc:.3f}" friction="{fr}" solref="{sr_str}"/></body>'
             )
             obj_bodies.append("obj1")
             obj_geoms.append("obj1_g0")
@@ -1289,25 +1662,31 @@ def build_scene_xml(
     else:
         raise ValueError(f"Unknown interaction_type: {interaction_type}")
 
-    ee_xml, act_xml, ee_geoms = _build_gripper_xml(grip)
-    focus = np.array([cx, cy, 0.08], dtype=np.float64)
+    ee_xml, act_xml, ee_geoms = _build_gripper_xml(grip, rng)
+    base_focus = np.array([cx, cy, z_table + 0.08], dtype=np.float64)
     az0 = float(rng.uniform(-120.0, 120.0))
     az_list = [az0, az0 + float(rng.choice([-1.0, 1.0]) * rng.uniform(70.0, 110.0))]
     if not use_ee:
         az_list.append(az0 + 180.0 + float(rng.uniform(-25.0, 25.0)))
     cam_xmls, cam_names = [], []
     for ci, az_d in enumerate(az_list):
-        el_d, rad = float(rng.uniform(28.0, 46.0)), float(rng.uniform(0.68, 0.88))
+        el_d = float(rng.uniform(15.0, 65.0))
+        rad = float(rng.uniform(0.55, 1.15))
+        fovy_d = float(rng.uniform(40.0, 68.0))
+        roll_r = math.radians(float(rng.uniform(-8.0, 8.0)))
+        focus_i = base_focus + rng.uniform(-0.08, 0.08, size=3)
+        focus_i[2] = max(float(focus_i[2]), z_table + 0.02)
         cpos = np.array(
             [
                 cx - rad * math.cos(math.radians(el_d)) * math.cos(math.radians(az_d)),
                 cy + rad * math.cos(math.radians(el_d)) * math.sin(math.radians(az_d)),
-                0.06 + rad * math.sin(math.radians(el_d)),
+                z_table + 0.06 + rad * math.sin(math.radians(el_d)),
             ]
         )
         cam_names.append(f"ext{ci}")
         cam_xmls.append(
-            f'<camera name="ext{ci}" pos="{cpos[0]:.4f} {cpos[1]:.4f} {cpos[2]:.4f}" xyaxes="{_lookat_xyaxes(cpos, focus)}" fovy="46"/>'
+            f'<camera name="ext{ci}" pos="{cpos[0]:.4f} {cpos[1]:.4f} {cpos[2]:.4f}" '
+            f'xyaxes="{_lookat_xyaxes(cpos, focus_i, roll_r)}" fovy="{fovy_d:.2f}"/>'
         )
     if use_ee:
         cam_names.append("wrist")
@@ -1318,7 +1697,8 @@ def build_scene_xml(
         f'<visual><quality offsamples="0"/></visual>'
         f'<option timestep="{SIM_TIMESTEP_S}" integrator="implicitfast" cone="elliptic" impratio="10"/>'
         f'{asset_block}<worldbody><light pos="0.45 0 1.8" dir="0 0 -1"/>{"".join(cam_xmls)}'
-        f'<geom name="table_top" type="box" pos="0.45 0 -0.05" size="0.65 0.65 0.05" friction="0.75 0.005 0.0001" solref="{sr:.4f} 1"/>'
+        f'<geom name="table_top" type="box" pos="0.45 0 {z_table - 0.05:.4f}" '
+        f'size="0.75 0.75 0.05" friction="{table_fr}" solref="{sr_str}"/>'
         f"{''.join(world_parts)}{ee_xml}</worldbody>{act_xml}</mujoco>"
     )
     layout = SceneLayout(
@@ -1339,5 +1719,9 @@ def build_scene_xml(
         friction_scale=f_sc,
         passive_drop=passive_drop,
         body_assets=tuple(body_assets),
+        table_z=z_table,
+        table_friction=table_mu,
+        solref_obj_timeconst=sr,
+        solref_dampratio=sr_dr,
     )
     return xml, layout
