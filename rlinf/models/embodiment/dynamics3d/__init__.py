@@ -8,10 +8,14 @@ from .model import (
     Stage1Config,
     Stage1Dynamics,
 )
+from .stage2 import ExecutionAdapter, Stage2ActionPolicy, Stage2Config
 
 __all__ = [
     "CausalDynamicsDecoder",
+    "ExecutionAdapter",
     "SparseVoxelEncoder",
     "Stage1Config",
     "Stage1Dynamics",
+    "Stage2ActionPolicy",
+    "Stage2Config",
 ]
