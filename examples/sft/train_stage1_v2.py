@@ -121,7 +121,10 @@ def _strip_prefixes(name: str) -> str:
 
 def _clean_state_dict(model: Stage1V2Dynamics) -> dict[str, torch.Tensor]:
     """Extract unwrapped CPU state_dict with any ``_orig_mod.`` / ``module.`` / ``core.`` stripped."""
-    return {_strip_prefixes(k): v.detach().cpu() for k, v in model.state_dict().items()}
+    return {
+        _strip_prefixes(k): v.detach().cpu().contiguous()
+        for k, v in model.state_dict().items()
+    }
 
 
 def _update_ema(
@@ -286,6 +289,7 @@ def main(argv: list[str] | None = None) -> None:
         if device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
             torch.set_float32_matmul_precision("high")
             torch.cuda.reset_peak_memory_stats(device)
 
@@ -428,6 +432,8 @@ def main(argv: list[str] | None = None) -> None:
                         )
 
         train_mod: nn.Module = _TrainLossModule(raw_model)
+        if args.compile:
+            train_mod = torch.compile(train_mod, mode=args.compile_mode)
         if world_size > 1:
             train_mod = DDP(
                 train_mod,
@@ -435,8 +441,6 @@ def main(argv: list[str] | None = None) -> None:
                 broadcast_buffers=False,
                 find_unused_parameters=False,
             )
-        if args.compile:
-            train_mod = torch.compile(train_mod, mode=args.compile_mode)
 
         use_fused_opt = device.type == "cuda"
         optimizer = torch.optim.AdamW(
@@ -507,7 +511,7 @@ def main(argv: list[str] | None = None) -> None:
             }
             if ema_state is not None:
                 payload["ema_state_dict"] = {
-                    k: v.detach().cpu() for k, v in ema_state.items()
+                    k: v.detach().cpu().contiguous() for k, v in ema_state.items()
                 }
             return payload
 

@@ -1071,19 +1071,16 @@ def _build_m1_voxel_and_coarse(
     ) * vox_valid.float().unsqueeze(-1)
 
     # 48^3 coarse 25 mm grid: [occ(L=4), vis_free, vis_surf, vis_unk, log1p(count / n_active_views)].
+    # Single per-frame scatter avoids 4x redundant one-hot scatter & derives cnt_grid = sum(occ_raw).
     g = coarse_grid_size
     cell = (2.0 * coarse_half) / float(g)
     in_b = val_flat & (pts_flat.abs().amax(dim=-1) < coarse_half)
     ijk = torch.floor((pts_flat + coarse_half) / cell).long().clamp(0, g - 1)
-    lin = (ijk[..., 0] * g + ijk[..., 1]) * g + ijk[..., 2]
+    lin = ((ijk[..., 0] * g + ijk[..., 1]) * g + ijk[..., 2]).view(bsz, win_l, s_len)
 
-    occ_grid = torch.zeros((bsz, win_l, g * g * g), device=dev, dtype=torch.float32)
-    occ_grid.scatter_add_(
-        2,
-        lin.unsqueeze(1).expand(bsz, win_l, -1),
-        (t_oh * in_b.float().unsqueeze(-1)).transpose(1, 2),
-    )
-    occ_grid = occ_grid.clamp(0.0, 1.0)
+    occ_raw = torch.zeros((bsz, win_l, g * g * g), device=dev, dtype=torch.float32)
+    occ_raw.scatter_add_(2, lin, in_b.view(bsz, win_l, s_len).float())
+    occ_grid = occ_raw.clamp(0.0, 1.0)
 
     n_active_views = (
         (depth_t.to(dtype=torch.int32) > 200)
@@ -1092,9 +1089,9 @@ def _build_m1_voxel_and_coarse(
         .sum(dim=1)
         .clamp_min(1.0)
     )
-    cnt_grid = torch.zeros((bsz, 1, g * g * g), device=dev, dtype=torch.float32)
-    cnt_grid.scatter_add_(2, lin.unsqueeze(1), in_b.float().unsqueeze(1))
-    cnt_grid = torch.log1p(cnt_grid / n_active_views[:, None, None])
+    cnt_grid = torch.log1p(
+        occ_raw.sum(dim=1, keepdim=True) / n_active_views[:, None, None]
+    )
 
     g_vis = g // 2 if (g >= 32 and g % 2 == 0) else g
     cell_vis = (2.0 * coarse_half) / float(g_vis)

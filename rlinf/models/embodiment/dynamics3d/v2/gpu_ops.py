@@ -664,21 +664,44 @@ def morton3d_sort_voxels(
         keep = valid_s & torch.where(overflow, rank == rep_rank, rank < max_voxels)
         slot = slot_raw.clamp(0, max_voxels - 1)
 
-    slot3 = slot.unsqueeze(-1).expand(-1, -1, 3)
+    keep_f = keep.float().unsqueeze(-1)
+    is_first_f = (is_new & keep).float().unsqueeze(-1)
+    # Single fused scatter_add_ over [pts(3), cnt(1), ijk(3, exact int in 0..1023), feats(C)]
+    # replaces 5 separate [B, N] scatters; Morton code is derived from vox_ijk on M<=2048 voxels.
+    pack_parts = [
+        torch.where(keep.unsqueeze(-1), pts_s, 0.0),
+        keep_f,
+        ijk_s.float() * is_first_f,
+    ]
+    c_dim = 0
+    if feats is not None:
+        c_dim = feats.shape[-1]
+        feats_s = torch.gather(
+            feats.to(dtype=torch.float32), 1, order.unsqueeze(-1).expand(-1, -1, c_dim)
+        )
+        pack_parts.append(torch.where(keep.unsqueeze(-1), feats_s, 0.0))
+    packed_src = torch.cat(pack_parts, dim=-1)
+    packed_dim = packed_src.shape[-1]
+    packed_dst = torch.zeros(
+        (bsz, max_voxels, packed_dim), device=dev, dtype=torch.float32
+    )
+    packed_dst.scatter_add_(
+        1, slot.unsqueeze(-1).expand(-1, -1, packed_dim), packed_src
+    )
 
-    vox_sum = torch.zeros((bsz, max_voxels, 3), device=dev, dtype=torch.float32)
-    vox_cnt = torch.zeros((bsz, max_voxels), device=dev, dtype=torch.float32)
-    vox_ijk = torch.zeros((bsz, max_voxels, 3), device=dev, dtype=torch.long)
-    vox_code = torch.zeros((bsz, max_voxels), device=dev, dtype=torch.long)
-
-    keep_f = keep.float()
-    vox_sum.scatter_add_(1, slot3, torch.where(keep.unsqueeze(-1), pts_s, 0.0))
-    vox_cnt.scatter_add_(1, slot, keep_f)
-    is_first = (is_new & keep).long()
-    vox_ijk.scatter_add_(1, slot3, ijk_s * is_first.unsqueeze(-1))
-    vox_code.scatter_add_(1, slot, sorted_code.long() * is_first)
-
+    vox_sum = packed_dst[..., :3]
+    vox_cnt = packed_dst[..., 3]
+    vox_ijk = packed_dst[..., 4:7].round().to(dtype=torch.long)
     vox_valid = vox_cnt > 0.0
+
+    ijk_i32_v = vox_ijk.to(dtype=torch.int32)
+    vox_code_i32 = (
+        _part1by2_10bit(ijk_i32_v[..., 0])
+        | (_part1by2_10bit(ijk_i32_v[..., 1]) << 1)
+        | (_part1by2_10bit(ijk_i32_v[..., 2]) << 2)
+    )
+    vox_code = torch.where(vox_valid, vox_code_i32.long(), 0)
+
     vox_pts = torch.where(
         vox_valid.unsqueeze(-1), vox_sum / vox_cnt.clamp_min(1.0).unsqueeze(-1), 0.0
     )
@@ -696,16 +719,7 @@ def morton3d_sort_voxels(
         "voxel_valid": vox_valid,
     }
     if feats is not None:
-        c_dim = feats.shape[-1]
-        feats_s = torch.gather(
-            feats.to(dtype=torch.float32), 1, order.unsqueeze(-1).expand(-1, -1, c_dim)
-        )
-        f_sum = torch.zeros((bsz, max_voxels, c_dim), device=dev, dtype=torch.float32)
-        f_sum.scatter_add_(
-            1,
-            slot.unsqueeze(-1).expand(-1, -1, c_dim),
-            torch.where(keep.unsqueeze(-1), feats_s, 0.0),
-        )
+        f_sum = packed_dst[..., 7 : 7 + c_dim]
         out["voxel_feats"] = torch.where(
             vox_valid.unsqueeze(-1), f_sum / vox_cnt.clamp_min(1.0).unsqueeze(-1), 0.0
         )

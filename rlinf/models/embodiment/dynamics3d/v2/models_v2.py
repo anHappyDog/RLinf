@@ -257,11 +257,24 @@ class Stage1V2Config:
         return cls(**raw)
 
 
+class _RMSNorm(nn.Module):
+    """AMP-safe RMSNorm casting weight to input dtype so PyTorch 2.11+ uses fused CUDA kernels."""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x, (self.dim,), self.weight.to(dtype=x.dtype), self.eps)
+
+
 def _mlp(in_dim: int, out_dim: int, hidden_dim: int | None = None) -> nn.Sequential:
     hid = out_dim if hidden_dim is None else hidden_dim
     return nn.Sequential(
         nn.Linear(in_dim, hid),
-        nn.RMSNorm(hid, eps=1e-6),
+        _RMSNorm(hid, eps=1e-6),
         nn.SiLU(),
         nn.Linear(hid, out_dim),
     )
@@ -435,10 +448,10 @@ class SelfAttnRoPEBlock(nn.Module):
         self.heads = heads
         self.hdim = dim // heads
         ffn = int(round(dim * mlp_ratio))
-        self.n1 = nn.RMSNorm(dim, eps=1e-6)
+        self.n1 = _RMSNorm(dim, eps=1e-6)
         self.qkv = nn.Linear(dim, 3 * dim)
         self.proj = nn.Linear(dim, dim)
-        self.n2 = nn.RMSNorm(dim, eps=1e-6)
+        self.n2 = _RMSNorm(dim, eps=1e-6)
         self.mlp = nn.Sequential(
             nn.Linear(dim, ffn),
             nn.GELU(approximate="tanh"),
@@ -645,14 +658,35 @@ class CoarseConv3dUNet(nn.Module):
             )
         self.global_proj = _mlp(2 * c2, config.dim)
 
+    def _apply(self, fn: Any, recurse: bool = True) -> CoarseConv3dUNet:
+        super()._apply(fn, recurse=recurse)
+        if recurse:
+            for mod in self.modules():
+                if isinstance(mod, nn.Conv3d) and mod.weight.device.type != "meta":
+                    fmt = (
+                        torch.channels_last_3d
+                        if mod.weight.is_cuda
+                        else torch.contiguous_format
+                    )
+                    mod.weight.data = mod.weight.data.to(memory_format=fmt)
+        return self
+
     def forward(self, coarse_grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode `[B, C_in, G, G, G]` into `(coarse_vol [B, C_out, G, G, G], global [B, D])`."""
-        d0 = self.stem48(coarse_grid)
+        x_in = (
+            coarse_grid.to(memory_format=torch.channels_last_3d)
+            if coarse_grid.is_cuda
+            else coarse_grid
+        )
+        d0 = self.stem48(x_in)
         x24 = self.enc24(self.stem(d0))
         x12 = self.mid12(self.down12(x24))
-        g_avg = x12.mean(dim=(2, 3, 4))
-        g_max = x12.amax(dim=(2, 3, 4))
-        global_feat = self.global_proj(torch.cat((g_avg, g_max), dim=-1))
+        x12_f = x12.float()
+        g_avg = x12_f.mean(dim=(2, 3, 4))
+        g_max = x12_f.amax(dim=(2, 3, 4))
+        global_feat = self.global_proj(
+            torch.cat((g_avg, g_max), dim=-1).to(dtype=x12.dtype)
+        )
         up24 = F.interpolate(
             x12, size=x24.shape[-3:], mode="trilinear", align_corners=False
         )
@@ -729,7 +763,7 @@ class PointFlowEncoder(nn.Module):
                 for _ in range(config.enc_layers)
             ]
         )
-        self.out_norm = nn.RMSNorm(config.dim, eps=1e-6)
+        self.out_norm = _RMSNorm(config.dim, eps=1e-6)
         self.dt_mlp = _mlp(4, config.dim)
 
     def forward(self, batch: dict[str, Any]) -> dict[str, Any]:
@@ -806,14 +840,14 @@ class RegisterBridge(nn.Module):
         self.mid_dim = self.r_heads * hdim_r
         self.hdim_r = hdim_r
 
-        self.n_r1 = nn.RMSNorm(dim, eps=1e-6)
-        self.n_x1 = nn.RMSNorm(dim, eps=1e-6)
+        self.n_r1 = _RMSNorm(dim, eps=1e-6)
+        self.n_x1 = _RMSNorm(dim, eps=1e-6)
         self.r_q = nn.Linear(dim, self.mid_dim)
         self.x_kv = nn.Linear(dim, 2 * self.mid_dim)
         self.r_proj = nn.Linear(self.mid_dim, dim)
 
-        self.n_x2 = nn.RMSNorm(dim, eps=1e-6)
-        self.n_r2 = nn.RMSNorm(dim, eps=1e-6)
+        self.n_x2 = _RMSNorm(dim, eps=1e-6)
+        self.n_r2 = _RMSNorm(dim, eps=1e-6)
         self.x_q = nn.Linear(dim, self.mid_dim)
         self.r_kv = nn.Linear(dim, 2 * self.mid_dim)
         self.x_proj = nn.Linear(self.mid_dim, dim)
@@ -881,11 +915,11 @@ class SparseVoxelEncoder(nn.Module):
                     for _ in range(config.enc_layers)
                 ]
             )
-            self.reg_norm = nn.RMSNorm(config.dim, eps=1e-6)
+            self.reg_norm = _RMSNorm(config.dim, eps=1e-6)
             self.global_fuse = _mlp(3 * config.dim, config.dim)
         else:
             self.global_fuse = _mlp(2 * config.dim, config.dim)
-        self.out_norm = nn.RMSNorm(config.dim, eps=1e-6)
+        self.out_norm = _RMSNorm(config.dim, eps=1e-6)
         self.dt_mlp = _mlp(4, config.dim)
 
     def _build_coarse_grid_from_pts(
@@ -1169,7 +1203,7 @@ class BoundaryPrimitiveEncoder(nn.Module):
         self.rope = RoPE3D(dim // heads)
         self.pt_mlp = _mlp(in_dim, dim)
         self.set_block = SelfAttnRoPEBlock(dim, heads, mlp_ratio)
-        self.norm = nn.RMSNorm(dim, eps=1e-6)
+        self.norm = _RMSNorm(dim, eps=1e-6)
         self.pool_proj = _mlp(2 * dim, dim)
 
     def forward(
@@ -1196,7 +1230,10 @@ class BoundaryPrimitiveEncoder(nn.Module):
         vf = v_bool.float().unsqueeze(-1).to(x.dtype)
         has_any = v_bool.any(dim=1, keepdim=True).to(x.dtype)
         p_mean = (x * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
-        p_max = x.masked_fill(~v_bool.unsqueeze(-1), -1e4).amax(dim=1) * has_any
+        p_max = (
+            x.float().masked_fill(~v_bool.unsqueeze(-1), -1e4).amax(dim=1).to(x.dtype)
+            * has_any
+        )
         pooled = self.pool_proj(torch.cat((p_mean, p_max), dim=-1)) * has_any
         return x, pooled
 
@@ -1225,7 +1262,7 @@ class BoundaryDynamics(nn.Module):
                 for _ in range(config.boundary_layers)
             ]
         )
-        self.out_norm = nn.RMSNorm(dim, eps=1e-6)
+        self.out_norm = _RMSNorm(dim, eps=1e-6)
         self.delta_head = _mlp(dim, 3)
         # Zero-init residual head so initial predictions start right at the physics anchor.
         nn.init.zeros_(self.delta_head[-1].weight)
@@ -1498,7 +1535,13 @@ class BoundaryDynamics(nn.Module):
         vf = bnd_val_fut.float().unsqueeze(-1).to(x.dtype)
         has_h = bnd_val_fut.any(dim=2, keepdim=True).to(x.dtype)
         h_mean = (x * vf).sum(dim=2) / vf.sum(dim=2).clamp_min(1.0)
-        h_max = x.masked_fill(~bnd_val_fut.unsqueeze(-1), -1e4).amax(dim=2) * has_h
+        h_max = (
+            x.float()
+            .masked_fill(~bnd_val_fut.unsqueeze(-1), -1e4)
+            .amax(dim=2)
+            .to(x.dtype)
+            * has_h
+        )
         sat = self.sat_head(torch.cat((h_mean, h_max), dim=-1)).float() * has_h.float()
 
         return {
@@ -1526,13 +1569,13 @@ class MotionSlotHead(nn.Module):
         k_slots = config.num_motion_slots
         self.k_slots = k_slots
         self.slot_queries = nn.Parameter(torch.randn(1, k_slots, dim) * 0.02)
-        self.slot_n_q = nn.RMSNorm(dim, eps=1e-6)
-        self.slot_n_k = nn.RMSNorm(dim, eps=1e-6)
+        self.slot_n_q = _RMSNorm(dim, eps=1e-6)
+        self.slot_n_k = _RMSNorm(dim, eps=1e-6)
         self.slot_q = nn.Linear(dim, dim)
         self.slot_k = nn.Linear(dim, dim)
         self.slot_v = nn.Linear(dim, dim)
         self.slot_out = _mlp(2 * dim, dim)
-        self.slot_final_norm = nn.RMSNorm(dim, eps=1e-6)
+        self.slot_final_norm = _RMSNorm(dim, eps=1e-6)
         self.twist_head = _mlp(dim, 6 * config.horizon)
         self.assign_q = nn.Linear(dim, dim)
         self.assign_k = nn.Linear(dim, dim)
@@ -1637,7 +1680,7 @@ class QueryDynamicsDecoder(nn.Module):
                 for _ in range(config.dec_layers)
             ]
         )
-        self.out_norm = nn.RMSNorm(dim, eps=1e-6)
+        self.out_norm = _RMSNorm(dim, eps=1e-6)
         if config.use_motion_slots:
             self.slot_head = MotionSlotHead(config)
         else:
