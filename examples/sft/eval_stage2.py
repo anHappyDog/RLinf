@@ -39,6 +39,7 @@ from rlinf.models.embodiment.dynamics3d.schema import (  # noqa: E402
     DEPTH_SCALE_M,
     DT_S,
     SEG_AGENT,
+    SEG_IGNORE,
 )
 
 
@@ -97,7 +98,8 @@ def _build_scene(
     pts_w, vd = unproject_depth_batch(
         apply_depth_degradation(depth_m, deg, generator=gen), cam_k, c2w
     )
-    nrm_w, sv = compute_depth_normals(pts_w, vd), vd & (seg != SEG_AGENT)
+    nrm_w = compute_depth_normals(pts_w, vd)
+    sv = vd & (seg != SEG_AGENT) & (seg != SEG_IGNORE)
     ee_p, ee_n, ee_r = (
         _to_t(z, "ee_pts_hist", dev),
         _to_t(z, "ee_normals_hist", dev),
@@ -120,7 +122,7 @@ def _build_scene(
         n_sub,
         v_sub,
         f_idx,
-        z_center=ctr[:, 2].clamp(0.08, 0.45),
+        z_center=ctr[:, 2].clamp(-0.50, 0.80),
         hist_len=l_len,
         voxel_size=cfg.fine_voxel_size,
         max_voxels=cfg.max_fine_voxels,

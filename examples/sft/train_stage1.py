@@ -74,6 +74,7 @@ class _TrainStep(nn.Module):
 
 
 def _strip_prefix(k: str) -> str:
+    k = k.replace("._orig_mod.", ".")
     changed = True
     while changed:
         changed = False
@@ -288,9 +289,9 @@ def main(argv: list[str] | None = None) -> None:
             if args.ema_decay > 0
             else None
         )
-        step_mod: nn.Module = _TrainStep(raw_model)
         if args.compile:
-            step_mod = torch.compile(step_mod, mode="default")
+            raw_model.encoder = torch.compile(raw_model.encoder, mode="default")  # type: ignore[assignment]
+        step_mod: nn.Module = _TrainStep(raw_model)
         if world > 1:
             step_mod = DDP(
                 step_mod,

@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import zipfile
 from collections import OrderedDict
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,6 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from numpy.lib.format import read_array_header_1_0, read_array_header_2_0, read_magic
 from torch.utils.data import Dataset, Sampler
 
 from .ops import (
@@ -33,6 +36,9 @@ from .schema import (
 )
 
 _MAX_VIEWS = 3
+HIDDEN_PHYSICS_PAIR_KINDS: frozenset[str] = frozenset(
+    ("locked_vs_unlocked", "lift_vs_slip")
+)
 _SUP_KEYS: tuple[str, ...] = (
     "query_pts_future",
     "query_pts_future_world",
@@ -46,14 +52,41 @@ _SUP_KEYS: tuple[str, ...] = (
 )
 
 
-def _resolve_ep_paths(data_dir: Path, split: str) -> list[Path]:
+def _resolve_ep_entries(
+    data_dir: Path, split: str
+) -> tuple[list[Path], list[dict[str, Any]], int | None]:
     man = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    by_path: dict[str, dict[str, Any]] = {}
+    for ep in man.get("episodes", ()):
+        if isinstance(ep, dict) and "path" in ep:
+            by_path[str(ep["path"])] = ep
     raw_list = man["splits"][split]
-    out: list[Path] = []
+    paths: list[Path] = []
+    metas: list[dict[str, Any]] = []
     for item in raw_list:
-        p = item["path"] if isinstance(item, dict) else item
-        out.append(Path(p) if Path(p).is_absolute() else (data_dir / p))
-    return out
+        raw_p = str(item["path"] if isinstance(item, dict) else item)
+        p = Path(raw_p) if Path(raw_p).is_absolute() else (data_dir / raw_p)
+        meta = dict(by_path.get(raw_p, {}))
+        if isinstance(item, dict):
+            meta.update(item)
+        paths.append(p)
+        metas.append(meta)
+    fixed_t = man.get("episode_len")
+    return paths, metas, (int(fixed_t) if fixed_t is not None else None)
+
+
+def _npz_depth_t_len(path: Path) -> int:
+    with zipfile.ZipFile(path) as zf, zf.open("depth_0p1mm.npy") as fh:
+        ver = read_magic(fh)
+        hdr = read_array_header_1_0(fh) if ver == (1, 0) else read_array_header_2_0(fh)
+        return int(hdr[0][0])
+
+
+def _npz_pair_kind(path: Path) -> str:
+    with zipfile.ZipFile(path) as zf:
+        if "pair_kind.npy" not in zf.namelist():
+            return "unknown"
+        return str(np.load(io.BytesIO(zf.read("pair_kind.npy"))).item())
 
 
 class _EpCache:
@@ -112,7 +145,7 @@ def _pad_views(arr: np.ndarray, axis: int, fill: Any = 0) -> np.ndarray:
     return np.pad(arr, pad_w, mode="constant", constant_values=fill)
 
 
-def _extract_window(
+def extract_window(
     ep: dict[str, np.ndarray],
     t_idx: int,
     hist_len: int,
@@ -186,7 +219,7 @@ def _extract_window(
 
 
 class Stage1Dataset(Dataset[dict[str, Any]]):
-    """Variable-horizon Stage 1 dataset with per-episode window indexing."""
+    """Variable-horizon Stage 1 dataset with exact per-episode window indexing."""
 
     def __init__(
         self,
@@ -201,30 +234,44 @@ class Stage1Dataset(Dataset[dict[str, Any]]):
         cache_episodes: int = 64,
         is_real_override: bool | None = None,
     ) -> None:
-        self.ep_paths = _resolve_ep_paths(Path(data_dir), split)
+        paths, metas, fixed_t = _resolve_ep_entries(Path(data_dir), split)
         if max_episodes:
-            self.ep_paths = self.ep_paths[:max_episodes]
+            paths, metas = paths[:max_episodes], metas[:max_episodes]
+        self.ep_paths = paths
         self.hist_len, self.horizon = hist_len, horizon
         self.stride_choices = stride_choices
         self.training = training
         self.is_real_override = is_real_override
         self._cache = _EpCache(cache_episodes)
-        # Probe episode length once from first episode (uniform within each dataset).
-        ep0 = self._cache.get(self.ep_paths[0])
-        t_len = int(ep0["depth_0p1mm"].shape[0])
+
         base_s = min(stride_choices)
-        self.t_min = (hist_len - 1) * base_s
-        self.t_max = max(self.t_min, t_len - 1 - horizon * base_s)
-        self.win_per_ep = max(1, self.t_max - self.t_min + 1)
+        min_len = (hist_len - 1 + horizon) * base_s + 1
+        ep_t_lens: list[int] = []
+        win_counts: list[int] = []
+        for p, meta in zip(paths, metas):
+            t_len = (
+                int(meta["num_frames"])
+                if "num_frames" in meta
+                else (fixed_t if fixed_t is not None else _npz_depth_t_len(p))
+            )
+            ep_t_lens.append(t_len)
+            win_counts.append(max(0, t_len - min_len + 1))
+        self.ep_t_lens = np.asarray(ep_t_lens, dtype=np.int64)
+        self._ep_offsets = np.zeros(len(paths) + 1, dtype=np.int64)
+        if win_counts:
+            np.cumsum(win_counts, out=self._ep_offsets[1:])
 
     def __len__(self) -> int:
-        return len(self.ep_paths) * self.win_per_ep
+        return int(self._ep_offsets[-1])
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        ep_i, loc = divmod(idx, self.win_per_ep)
+        if idx < 0 or idx >= len(self):
+            raise IndexError(idx)
+        ep_i = int(np.searchsorted(self._ep_offsets, idx, side="right")) - 1
+        loc = int(idx - self._ep_offsets[ep_i])
         ep = self._cache.get(self.ep_paths[ep_i])
         t_len = int(ep["depth_0p1mm"].shape[0])
-        stride = self.stride_choices[0]
+        stride = min(self.stride_choices)
         if self.training and len(self.stride_choices) > 1:
             rng = np.random.default_rng((idx * 1_000_003 + ep_i * 97) & 0x7FFFFFFF)
             cand = [
@@ -236,8 +283,12 @@ class Stage1Dataset(Dataset[dict[str, Any]]):
                 stride = int(cand[int(rng.integers(0, len(cand)))])
         t_lo = (self.hist_len - 1) * stride
         t_hi = max(t_lo, t_len - 1 - self.horizon * stride)
-        t_idx = t_lo + (loc % max(1, t_hi - t_lo + 1))
-        out = _extract_window(
+        t_idx = (
+            min(t_lo + loc, t_hi)
+            if not self.training
+            else (t_lo + (loc % max(1, t_hi - t_lo + 1)))
+        )
+        out = extract_window(
             ep, t_idx, self.hist_len, self.horizon, stride, self.is_real_override
         )
         out["episode_idx"] = np.int64(ep_i)
@@ -256,30 +307,41 @@ class PairedCFDataset(Dataset[dict[str, Any]]):
         horizon: int = 8,
         stride_choices: tuple[int, ...] = (1,),
         training: bool = True,
+        action_only: bool | None = None,
         max_pairs: int | None = None,
         cache_episodes: int = 128,
     ) -> None:
-        paths = _resolve_ep_paths(Path(data_dir), split)
-        by_key: dict[tuple[str, int], list[Path]] = {}
-        for p in paths:
-            # pair_0000_arm0.npz / pair_0000_arm1.npz
+        paths, metas, _ = _resolve_ep_entries(Path(data_dir), split)
+        filter_hidden = training if action_only is None else action_only
+        by_key: dict[tuple[str, int], list[tuple[Path, dict[str, Any]]]] = {}
+        for p, meta in zip(paths, metas):
             stem = p.stem
             if "_arm" in stem:
-                base, arm_s = stem.rsplit("_arm", 1)
+                base, _ = stem.rsplit("_arm", 1)
                 by_key.setdefault((str(p.parent), int(base.split("_")[-1])), []).append(
-                    p
+                    (p, meta)
                 )
         self.pairs: list[tuple[Path, Path]] = []
-        for _, ps in sorted(by_key.items()):
-            ps_s = sorted(ps)
-            if len(ps_s) == 2:
-                self.pairs.append((ps_s[0], ps_s[1]))
+        for _, entries in sorted(by_key.items()):
+            entries_s = sorted(entries, key=lambda x: x[0])
+            if len(entries_s) != 2:
+                continue
+            p0, m0 = entries_s[0]
+            p1, _ = entries_s[1]
+            if filter_hidden:
+                kind = str(m0.get("pair_kind") or _npz_pair_kind(p0))
+                if kind in HIDDEN_PHYSICS_PAIR_KINDS:
+                    continue
+            self.pairs.append((p0, p1))
         if max_pairs:
             self.pairs = self.pairs[:max_pairs]
         self.hist_len, self.horizon = hist_len, horizon
         self.stride_choices = stride_choices
         self.training = training
         self._cache = _EpCache(cache_episodes)
+
+    def load_episode(self, path: Path) -> dict[str, np.ndarray]:
+        return self._cache.get(path)
 
     def __len__(self) -> int:
         return len(self.pairs)
@@ -328,7 +390,7 @@ class PairedCFDataset(Dataset[dict[str, Any]]):
         else:
             t_idx = t_lo
 
-        wa = _extract_window(ea, t_idx, self.hist_len, self.horizon, stride, False)
+        wa = extract_window(ea, t_idx, self.hist_len, self.horizon, stride, False)
         f_ids = np.clip(t_idx + np.arange(1, self.horizon + 1) * stride, 0, t_len - 1)
         wa["body_poses_fut_b"] = eb["body_poses"][f_ids].astype(np.float32)
         wa["ee_pts_obs_future_b"] = eb["ee_pts_obs"][f_ids].astype(np.float32)
@@ -500,12 +562,16 @@ def prepare_gpu_batch(
     c2w = raw["cam2world"].to(device=device, dtype=torch.float32, non_blocking=True)
     bsz, l_len, n_v, h, w = depth_m.shape
 
-    # Strict binary agent mask ONLY (zero seg_id >= 2 leaked into model inputs).
-    agent_mask = seg_id == SEG_AGENT
-    depth_deg = apply_depth_degradation(depth_m, degradation_mode, generator=gen)
+    is_real = raw["is_real_obs"].to(device=device, dtype=torch.bool, non_blocking=True)
+
+    # Strict binary agent/occluder mask ONLY (zero seg_id >= 2 read for any model input).
+    occluder_mask = (seg_id == SEG_AGENT) | (seg_id == SEG_IGNORE)
+    depth_deg = apply_depth_degradation(
+        depth_m, degradation_mode, generator=gen, skip_sensor_noise=is_real
+    )
     pts_w, valid_d = unproject_depth_batch(depth_deg, cam_k, c2w)
     nrm_w = compute_depth_normals(pts_w, valid_d)
-    scene_valid = valid_d & (~agent_mask)
+    scene_valid = valid_d & (~occluder_mask)
 
     ee_hist_w = raw["ee_pts_hist"].to(
         device=device, dtype=torch.float32, non_blocking=True
@@ -535,9 +601,11 @@ def prepare_gpu_batch(
         if training
         else torch.zeros((bsz,), device=device)
     )
-    # Randomize gravity tilt +/-5 deg & extrinsic jitter +/-6 mm on scene points only during training.
-    pts_loc = _rot_z_pts(pts_w - origin_w[:, None, None, None, None, :], -yaw)
-    nrm_loc = _rot_z_pts(nrm_w, -yaw)
+    # Subsample ::2 before SE(2)+tilt transform (pts_loc/nrm_loc are only used for subsampled voxels/grid).
+    pts_s = pts_w[:, :, :, ::2, ::2]
+    nrm_s = nrm_w[:, :, :, ::2, ::2]
+    pts_loc = _rot_z_pts(pts_s - origin_w[:, None, None, None, None, :], -yaw)
+    nrm_loc = _rot_z_pts(nrm_s, -yaw)
     if training:
         tilt = torch.randn((bsz, 3), device=device, generator=gen) * math.radians(2.5)
         tilt[:, 2] = 0.0
@@ -548,9 +616,9 @@ def prepare_gpu_batch(
     else:
         r_tilt = None
 
-    # Flatten L*V*H*W points for Morton sparse voxels & 48^3 coarse grid (stride-2 subsampling for speed).
-    pts_sub = pts_loc[:, :, :, ::2, ::2].reshape(bsz, -1, 3)
-    nrm_sub = nrm_loc[:, :, :, ::2, ::2].reshape(bsz, -1, 3)
+    # Flatten L*V*(H/2)*(W/2) points for Morton sparse voxels & 48^3 coarse grid.
+    pts_sub = pts_loc.reshape(bsz, -1, 3)
+    nrm_sub = nrm_loc.reshape(bsz, -1, 3)
     val_sub = scene_valid[:, :, :, ::2, ::2].reshape(bsz, -1)
     n_per_f = pts_sub.shape[1] // l_len
     f_idx = (
@@ -559,7 +627,7 @@ def prepare_gpu_batch(
         .unsqueeze(0)
         .expand(bsz, -1)
     )
-    z_ctr = torch.where(has_ee, ee_ctr[:, 2], sc_ctr[:, 2]).clamp(0.08, 0.45)
+    z_ctr = torch.where(has_ee, ee_ctr[:, 2], sc_ctr[:, 2]).clamp(-0.50, 0.80)
     vox_pos, vox_feat, vox_val = morton3d_voxelize(
         pts_sub,
         nrm_sub,
@@ -580,31 +648,35 @@ def prepare_gpu_batch(
         half=coarse_half,
     )
 
-    # Sample Q surface queries with explicit 75% object + 25% static-bg quota (zero fg-only leak).
+    # 100% purely geometric query sampling: 75% near EE/scene anchor (<=0.20 m) + 25% global valid surface.
+    # Zero reads of seg_id >= 2 before query indices are fixed.
     p_cur_w = pts_w[:, -1].reshape(bsz, -1, 3)
     n_cur_w = nrm_w[:, -1].reshape(bsz, -1, 3)
     s_cur = seg_id[:, -1].reshape(bsz, -1)
     v_cur = scene_valid[:, -1].reshape(bsz, -1)
-    is_obj = v_cur & (s_cur >= SEG_OBJ_START) & (s_cur != SEG_IGNORE)
-    is_bg = v_cur & (s_cur == 0)
-    n_bg_q = max(1, num_queries // 4)
-    n_obj_q = num_queries - n_bg_q
-    u_rand = torch.rand((bsz, p_cur_w.shape[1]), device=device, generator=gen)
-    obj_score = torch.where(
-        is_obj, u_rand + 2.0, torch.where(is_bg, u_rand + 1.0, u_rand - 10.0)
+    anchor_w = torch.where(has_ee[:, None], ee_ctr, sc_ctr)
+    d_anc = (p_cur_w - anchor_w[:, None, :]).norm(dim=-1)
+    near_cur = v_cur & (d_anc <= 0.20)
+    n_glob_q = max(1, num_queries // 4)
+    n_near_q = num_queries - n_glob_q
+    u_near = torch.rand((bsz, p_cur_w.shape[1]), device=device, generator=gen)
+    near_score = torch.where(
+        near_cur,
+        u_near + 2.0,
+        torch.where(
+            v_cur, 1.0 - d_anc.clamp_max(2.0) * 0.25 + 0.1 * u_near, u_near - 10.0
+        ),
     )
-    bg_score = torch.where(
-        is_bg, u_rand + 2.0, torch.where(is_obj, u_rand + 1.0, u_rand - 10.0)
-    )
-    q_idx = torch.cat(
-        (obj_score.topk(n_obj_q, dim=1).indices, bg_score.topk(n_bg_q, dim=1).indices),
-        dim=1,
-    )
+    near_idx = near_score.topk(n_near_q, dim=1).indices
+    u_glob = torch.rand((bsz, p_cur_w.shape[1]), device=device, generator=gen)
+    glob_score = torch.where(v_cur, u_glob + 1.0, u_glob - 10.0)
+    glob_score.scatter_(1, near_idx, -100.0)
+    q_idx = torch.cat((near_idx, glob_score.topk(n_glob_q, dim=1).indices), dim=1)
     q_idx3 = q_idx.unsqueeze(-1).expand(-1, -1, 3)
     q_pts_w = p_cur_w.gather(1, q_idx3)
     q_nrm_w = n_cur_w.gather(1, q_idx3)
+    q_val = v_cur.gather(1, q_idx)
     q_seg = s_cur.gather(1, q_idx)
-    q_val = v_cur.gather(1, q_idx) & (q_seg != SEG_IGNORE)
     q_obj = torch.where(
         (q_seg >= SEG_OBJ_START) & (q_seg != SEG_IGNORE),
         q_seg - 1,
@@ -707,9 +779,7 @@ def prepare_gpu_batch(
         "cond_mode": raw["cond_mode"].to(
             device=device, dtype=torch.long, non_blocking=True
         ),
-        "is_real_obs": raw["is_real_obs"].to(
-            device=device, dtype=torch.bool, non_blocking=True
-        ),
+        "is_real_obs": is_real,
         "hidden_locked": raw["hidden_locked"].to(
             device=device, dtype=torch.bool, non_blocking=True
         ),
@@ -732,28 +802,36 @@ def prepare_gpu_batch(
             "query_pts_future_world": q_fb_w,
             "query_valid_future": batch["query_valid_future"],
             "ee_pts_obs_future": _to_loc_p(
-                raw["ee_pts_obs_future_b"].to(device=device, dtype=torch.float32)
+                raw["ee_pts_obs_future_b"].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
             ),
             "ee_normals_obs_future": _to_loc_n(
-                raw["ee_normals_obs_future_b"].to(device=device, dtype=torch.float32)
+                raw["ee_normals_obs_future_b"].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
             ),
             "ee_radii_obs_future": raw["ee_radii_obs_future_b"].to(
-                device=device, dtype=torch.float32
+                device=device, dtype=torch.float32, non_blocking=True
             ),
             "ee_valid_obs_future": raw["ee_valid_obs_future_b"].to(
-                device=device, dtype=torch.bool
+                device=device, dtype=torch.bool, non_blocking=True
             ),
             "ee_pts_cmd_future": _to_loc_p(
-                raw["ee_pts_cmd_future_b"].to(device=device, dtype=torch.float32)
+                raw["ee_pts_cmd_future_b"].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
             ),
             "ee_normals_cmd_future": _to_loc_n(
-                raw["ee_normals_cmd_future_b"].to(device=device, dtype=torch.float32)
+                raw["ee_normals_cmd_future_b"].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
             ),
             "ee_radii_cmd_future": raw["ee_radii_cmd_future_b"].to(
-                device=device, dtype=torch.float32
+                device=device, dtype=torch.float32, non_blocking=True
             ),
             "ee_valid_cmd_future": raw["ee_valid_cmd_future_b"].to(
-                device=device, dtype=torch.bool
+                device=device, dtype=torch.bool, non_blocking=True
             ),
         }
         batch["pair_kind"] = raw["pair_kind"]

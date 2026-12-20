@@ -22,9 +22,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from rlinf.models.embodiment.dynamics3d.data import (  # noqa: E402
+    HIDDEN_PHYSICS_PAIR_KINDS,
     PairedCFDataset,
     Stage1Dataset,
     collate_stage1,
+    extract_window,
     prepare_gpu_batch,
     strip_supervision_keys,
 )
@@ -87,6 +89,48 @@ def _compute_strain_pct(
     return float(rel[m].sum().item()), int(m.sum().item())
 
 
+def _cluster_boot_ratio_ci(
+    ep_num: dict[int, float],
+    ep_den: dict[int, float],
+    ep_b1: dict[int, float],
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> tuple[list[float], list[float], int]:
+    ep_ids = sorted(k for k, v in ep_den.items() if v > 0.0)
+    n_ep = len(ep_ids)
+    if n_ep < 2:
+        val = (
+            sum(ep_num.values()) / max(sum(ep_den.values()), 1.0) if n_ep == 1 else 0.0
+        )
+        b1 = sum(ep_b1.values()) / max(sum(ep_den.values()), 1.0) if n_ep == 1 else 1.0
+        nss = 1.0 - val / max(b1, 1e-6)
+        return [round(val, 3), round(val, 3)], [round(nss, 4), round(nss, 4)], n_ep
+    nums = np.asarray([ep_num[i] for i in ep_ids], dtype=np.float64)
+    dens = np.asarray([ep_den[i] for i in ep_ids], dtype=np.float64)
+    b1s = np.asarray([ep_b1[i] for i in ep_ids], dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n_ep, size=(n_boot, n_ep))
+    d_sum = np.maximum(dens[idx].sum(axis=1), 1.0)
+    mv_b = nums[idx].sum(axis=1) / d_sum
+    b1_b = np.maximum(b1s[idx].sum(axis=1) / d_sum, 1e-6)
+    nss_b = 1.0 - mv_b / b1_b
+    mv_lo, mv_hi = np.percentile(mv_b, [2.5, 97.5])
+    n_lo, n_hi = np.percentile(nss_b, [2.5, 97.5])
+    return (
+        [round(float(mv_lo), 3), round(float(mv_hi), 3)],
+        [round(float(n_lo), 4), round(float(n_hi), 4)],
+        n_ep,
+    )
+
+
+def _auroc_binary(pos_scores: list[float], neg_scores: list[float]) -> float:
+    if not pos_scores or not neg_scores:
+        return 0.5
+    p = np.asarray(pos_scores, dtype=np.float64)[:, None]
+    n = np.asarray(neg_scores, dtype=np.float64)[None, :]
+    return float(((p > n).astype(np.float64) + 0.5 * (p == n)).mean())
+
+
 def _eval_split(
     model: Stage1Dynamics,
     data_dir: Path,
@@ -98,6 +142,7 @@ def _eval_split(
     batch_size: int,
     num_workers: int,
     window_stride: int = 1,
+    num_queries: int = 192,
 ) -> dict[str, Any]:
     ds: Any = Stage1Dataset(
         data_dir,
@@ -118,7 +163,7 @@ def _eval_split(
         pin_memory=(device.type == "cuda"),
     )
 
-    def _new_acc() -> dict[str, float]:
+    def _new_acc() -> dict[str, Any]:
         return {
             "mv_epe": 0.0,
             "mv_b1": 0.0,
@@ -128,10 +173,13 @@ def _eval_split(
             "st_n": 0.0,
             "str_sum": 0.0,
             "str_n": 0.0,
+            "ep_mv": defaultdict(float),
+            "ep_b1": defaultdict(float),
+            "ep_n": defaultdict(float),
         }
 
-    by_cond: dict[int, dict[str, float]] = defaultdict(_new_acc)
-    by_sub: dict[str, dict[str, float]] = defaultdict(_new_acc)
+    by_cond: dict[int, dict[str, Any]] = defaultdict(_new_acc)
+    by_sub: dict[str, dict[str, Any]] = defaultdict(_new_acc)
 
     t0 = time.perf_counter()
     with torch.inference_mode():
@@ -142,7 +190,7 @@ def _eval_split(
                 device,
                 degradation_mode=deg,
                 training=False,
-                num_queries=128,
+                num_queries=num_queries,
                 fine_voxel_size=cfg.fine_voxel_size,
                 max_fine_voxels=cfg.max_fine_voxels,
                 fine_core_half=cfg.fine_core_half,
@@ -181,6 +229,7 @@ def _eval_split(
 
             cmodes = gb["cond_mode"].tolist()
             subs = gb["submode"]
+            ep_ids = raw["episode_idx"].tolist()
             for i in range(q_w.shape[0]):
                 ssum, sn = _compute_strain_pct(
                     q_w[i : i + 1],
@@ -188,33 +237,44 @@ def _eval_split(
                     gb["query_obj_id"][i : i + 1],
                     qv[i : i + 1],
                 )
+                ep_i = int(ep_ids[i])
                 for bucket in (
                     by_cond[int(cmodes[i])],
                     by_sub[f"{subs[i]}_cm{int(cmodes[i])}"],
                 ):
                     mv_i, st_i = is_mv[i], is_st[i]
                     if mv_i.any():
-                        bucket["mv_epe"] += float(epe[i][mv_i].sum().item())
-                        bucket["mv_b1"] += float(b1_e[i][mv_i].sum().item())
+                        e_s = float(epe[i][mv_i].sum().item())
+                        b_s = float(b1_e[i][mv_i].sum().item())
+                        n_s = float(mv_i.sum().item())
+                        bucket["mv_epe"] += e_s
+                        bucket["mv_b1"] += b_s
                         bucket["mv_cos"] += float(cos[i][mv_i].sum().item())
-                        bucket["mv_n"] += float(mv_i.sum().item())
+                        bucket["mv_n"] += n_s
+                        bucket["ep_mv"][ep_i] += e_s
+                        bucket["ep_b1"][ep_i] += b_s
+                        bucket["ep_n"][ep_i] += n_s
                     if st_i.any():
                         bucket["st_epe"] += float(epe[i][st_i].sum().item())
                         bucket["st_n"] += float(st_i.sum().item())
                     bucket["str_sum"] += ssum
                     bucket["str_n"] += float(sn)
 
-    def _fmt(b: dict[str, float]) -> dict[str, float]:
+    def _fmt(b: dict[str, Any]) -> dict[str, Any]:
         mv = b["mv_epe"] / max(b["mv_n"], 1.0)
         b1 = b["mv_b1"] / max(b["mv_n"], 1.0)
+        mv_ci, nss_ci, n_ep = _cluster_boot_ratio_ci(b["ep_mv"], b["ep_n"], b["ep_b1"])
         return {
             "dyn_mv_epe_mm": round(mv, 3),
+            "dyn_mv_epe_ci95": mv_ci,
             "b1_epe_mm": round(b1, 3),
             "nss_b1": round(1.0 - mv / max(b1, 1e-6), 4),
+            "nss_b1_ci95": nss_ci,
             "dir_cos": round(b["mv_cos"] / max(b["mv_n"], 1.0), 4),
             "dyn_st_epe_mm": round(b["st_epe"] / max(b["st_n"], 1.0), 3),
             "strain_pct": round(b["str_sum"] / max(b["str_n"], 1.0), 3),
             "n_mv_pts": int(b["mv_n"]),
+            "n_episodes": n_ep,
         }
 
     cmap = {0: "passive", 1: "observational", 2: "interventional"}
@@ -222,11 +282,135 @@ def _eval_split(
         "horizon": horizon,
         "degradation": deg,
         "boundary_mode": bmode,
+        "window_stride": window_stride,
+        "num_queries": num_queries,
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "by_cond_mode": {
             cmap.get(k, str(k)): _fmt(v) for k, v in sorted(by_cond.items())
         },
         "by_submode": {k: _fmt(v) for k, v in sorted(by_sub.items())},
+    }
+
+
+def _eval_hidden_locked_audit(
+    model: Stage1Dynamics,
+    ds: PairedCFDataset,
+    horizon: int,
+    device: torch.device,
+    num_queries: int,
+) -> dict[str, Any]:
+    """Audit locked_vs_unlocked under identical cmd_direct: pre-contact ~0.50 (no leak), post-contact high."""
+    pre_unlk, pre_lock, pre_diffs = [], [], []
+    post_unlk, post_lock = [], []
+    cfg = model.config
+    hl = cfg.hist_len
+
+    def _run_pair_window(
+        ea: dict[str, Any], eb: dict[str, Any], t_i: int, seed: int
+    ) -> tuple[float, float] | None:
+        wa = extract_window(ea, t_i, hl, horizon, 1, False)
+        wb = extract_window(eb, t_i, hl, horizon, 1, False)
+        # Share identical world-space future command BEFORE per-arm local-frame centering.
+        for k in (
+            "ee_pts_cmd_future",
+            "ee_normals_cmd_future",
+            "ee_radii_cmd_future",
+            "ee_valid_cmd_future",
+        ):
+            wb[k] = wa[k]
+
+        scores: list[float] = []
+        for w_arm in (wa, wb):
+            gb = prepare_gpu_batch(
+                collate_stage1([w_arm]),
+                device,
+                degradation_mode="clean",
+                training=False,
+                num_queries=num_queries,
+                fine_voxel_size=cfg.fine_voxel_size,
+                max_fine_voxels=cfg.max_fine_voxels,
+                fine_core_half=cfg.fine_core_half,
+                coarse_grid_size=cfg.coarse_grid_size,
+                coarse_half=cfg.coarse_half,
+                rng_seed=seed,
+            )
+            bnd = _select_bnd(gb, "cmd_direct")
+            clean = strip_supervision_keys(gb, keep_gt_boundary=False)
+            with torch.amp.autocast(
+                device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
+            ):
+                pred = model.forward(clean, bnd_override=bnd, apply_bnd_noise=False)[
+                    "pred_disp_world"
+                ].float()
+            dyn = gb["query_valid"][0].bool() & (gb["query_obj_id"][0].long() >= 1)
+            if not dyn.any():
+                return None
+            scores.append(float(pred[0][dyn].norm(dim=-1).mean().item() * 1000.0))
+        return scores[0], scores[1]
+
+    with torch.inference_mode():
+        for pi, (pa, pb) in enumerate(ds.pairs):
+            ea, eb = ds.load_episode(pa), ds.load_episode(pb)
+            if str(ea.get("pair_kind", "")) != "locked_vs_unlocked":
+                continue
+            la, lb = (
+                bool(ea.get("hidden_locked", False)),
+                bool(eb.get("hidden_locked", False)),
+            )
+            if la == lb:
+                continue
+            if la:
+                ea, eb = eb, ea  # ea = unlocked, eb = locked
+            t_len = min(
+                int(ea["depth_0p1mm"].shape[0]), int(eb["depth_0p1mm"].shape[0])
+            )
+            t_lo, t_hi = hl - 1, t_len - 1 - horizon
+            if t_hi < t_lo:
+                continue
+            ee_d = np.linalg.norm(
+                eb["ee_pts_obs"][:t_len] - ea["ee_pts_obs"][:t_len], axis=-1
+            ).max(axis=-1)
+            ob_d = np.linalg.norm(
+                eb["body_poses"][:t_len, :, :3] - ea["body_poses"][:t_len, :, :3],
+                axis=-1,
+            ).max(axis=-1)
+            pre_ts = [
+                t
+                for t in range(t_lo, t_hi + 1)
+                if ee_d[t - hl + 1 : t + 1].max() < 0.002
+                and ob_d[t - hl + 1 : t + 1].max() < 0.002
+            ]
+            post_ts = [
+                t
+                for t in range(t_lo, t_hi + 1)
+                if max(ee_d[t - hl + 1 : t + 1].max(), ob_d[t - hl + 1 : t + 1].max())
+                >= 0.005
+            ]
+            if pre_ts:
+                res = _run_pair_window(ea, eb, pre_ts[0], seed=pi * 2)
+                if res is not None:
+                    pre_unlk.append(res[0])
+                    pre_lock.append(res[1])
+                    pre_diffs.append(abs(res[0] - res[1]))
+            if post_ts:
+                res = _run_pair_window(ea, eb, post_ts[-1], seed=pi * 2 + 1)
+                if res is not None:
+                    post_unlk.append(res[0])
+                    post_lock.append(res[1])
+    return {
+        "n_pre": len(pre_unlk),
+        "pre_contact_auroc": round(_auroc_binary(pre_unlk, pre_lock), 4),
+        "pre_contact_mean_abs_diff_mm": round(float(np.mean(pre_diffs)), 4)
+        if pre_diffs
+        else 0.0,
+        "n_post": len(post_unlk),
+        "post_contact_auroc": round(_auroc_binary(post_unlk, post_lock), 4),
+        "post_unlocked_mean_mm": round(float(np.mean(post_unlk)), 2)
+        if post_unlk
+        else 0.0,
+        "post_locked_mean_mm": round(float(np.mean(post_lock)), 2)
+        if post_lock
+        else 0.0,
     }
 
 
@@ -238,6 +422,7 @@ def _eval_paired_cf(
     bmode: str,
     device: torch.device,
     batch_size: int,
+    num_queries: int = 192,
 ) -> dict[str, Any]:
     ds = PairedCFDataset(
         data_dir,
@@ -246,6 +431,7 @@ def _eval_paired_cf(
         horizon=horizon,
         stride_choices=(1,),
         training=False,
+        action_only=False,
     )
     loader = DataLoader(
         ds,
@@ -266,7 +452,7 @@ def _eval_paired_cf(
                 device,
                 degradation_mode="clean",
                 training=False,
-                num_queries=128,
+                num_queries=num_queries,
                 fine_voxel_size=cfg.fine_voxel_size,
                 max_fine_voxels=cfg.max_fine_voxels,
                 fine_core_half=cfg.fine_core_half,
@@ -321,7 +507,7 @@ def _eval_paired_cf(
             dyn = gb["query_valid"].bool() & (gb["query_obj_id"].long() >= 1)
 
             for i, kind in enumerate(gb["pair_kind"]):
-                if kind in ("locked_vs_unlocked", "lift_vs_slip"):
+                if kind in HIDDEN_PHYSICS_PAIR_KINDS:
                     continue
                 m = dyn[i]
                 if not m.any():
@@ -367,10 +553,15 @@ def _eval_paired_cf(
         }
 
     all_rows = [r for rs in by_kind.values() for r in rs]
-    return {
+    res: dict[str, Any] = {
         "overall": _agg(all_rows),
         "by_pair_kind": {k: _agg(v) for k, v in sorted(by_kind.items())},
     }
+    if bmode == "cmd_direct":
+        res["hidden_locked_audit"] = _eval_hidden_locked_audit(
+            model, ds, horizon, device, num_queries
+        )
+    return res
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -387,6 +578,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     ap.add_argument("--paired-cf", action="store_true")
     ap.add_argument("--window-stride", type=int, default=1)
+    ap.add_argument("--num-queries", type=int, default=192)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--out-json", type=Path, required=True)
@@ -403,6 +595,8 @@ def main(argv: list[str] | None = None) -> None:
         "ckpt": str(args.ckpt),
         "data_dir": str(args.data_dir),
         "split": args.split,
+        "window_stride": args.window_stride,
+        "num_queries": args.num_queries,
         "runs": {},
     }
     for h in [int(x) for x in args.eval_horizons.split(",") if x.strip()]:
@@ -410,7 +604,14 @@ def main(argv: list[str] | None = None) -> None:
             if args.paired_cf:
                 key = f"H{h}__{bm}__paired_cf"
                 out["runs"][key] = _eval_paired_cf(
-                    model, args.data_dir, args.split, h, bm, device, args.batch_size
+                    model,
+                    args.data_dir,
+                    args.split,
+                    h,
+                    bm,
+                    device,
+                    args.batch_size,
+                    num_queries=args.num_queries,
                 )
                 print(f"[eval_stage1] {key}: {out['runs'][key]['overall']}", flush=True)
             else:
@@ -429,6 +630,7 @@ def main(argv: list[str] | None = None) -> None:
                         args.batch_size,
                         args.num_workers,
                         window_stride=args.window_stride,
+                        num_queries=args.num_queries,
                     )
                     print(
                         f"[eval_stage1] {key}: {out['runs'][key]['by_cond_mode']}",

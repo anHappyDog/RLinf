@@ -233,31 +233,9 @@ def online_tracked_fk(
         ch[:, -1:].expand(bsz, n_cand, -1, -1),
     )
     outs = []
-    # Rigid-object contact clamp: if jaw history is stalled wider than commanded,
-    # closing commands cannot penetrate narrower than current observed separation.
-    has_jaw = eh.shape[2] == 32 and eh.shape[1] >= 2
-    if has_jaw:
-        sep_o = (eh[:, :, 8:20].mean(2) - eh[:, :, 20:32].mean(2)).norm(dim=-1)
-        sep_c = (ch[:, :, 8:20].mean(2) - ch[:, :, 20:32].mean(2)).norm(dim=-1)
-        sep_c_eff = torch.where(d1, sep_c[:, -2], sep_c[:, -1])
-        stalled = (sep_o[:, -1] - sep_c_eff > 0.004) & (
-            (sep_o[:, -1] - sep_o[:, -2]).abs() < 0.003
-        )
-        min_sep = sep_o[:, -1]  # [B]
     for h in range(hor):
         up = cl if h == 0 else fut[:, :, h - 1]
         uh = torch.where(d1[:, None, None, None], up, fut[:, :, h])
-        if has_jaw:
-            fl, fr = uh[:, :, 8:20].mean(2), uh[:, :, 20:32].mean(2)
-            diff = fl - fr
-            cur_s = diff.norm(dim=-1)
-            need = stalled[:, None] & (cur_s < min_sep[:, None]) & (cur_s > 1e-4)
-            shift = 0.5 * (min_sep[:, None] - cur_s).clamp_min(0.0)
-            u_dir = diff / cur_s.clamp_min(1e-6)[..., None]
-            dv = torch.where(need[..., None], shift[..., None] * u_dir, 0.0)
-            uh = uh.clone()
-            uh[:, :, 8:20] = uh[:, :, 8:20] + dv[:, :, None, :]
-            uh[:, :, 20:32] = uh[:, :, 20:32] - dv[:, :, None, :]
         xc = xc + _step_clip(alpha[:, None, None] * (uh - xc), cxy, cz)
         outs.append(xc)
     out = torch.stack(outs, dim=2)

@@ -72,6 +72,7 @@ def apply_depth_degradation(
     depth_m: torch.Tensor,
     mode: str,
     generator: torch.Generator | None = None,
+    skip_sensor_noise: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply vectorized GPU RealSense D435 sensor degradation (holes, edge fly, view drop)."""
     if mode == "clean":
@@ -80,14 +81,21 @@ def apply_depth_degradation(
     bsz, l_len, n_v, h, w = d.shape
     dev = d.device
     valid = (d > MIN_DEPTH_M) & (d < MAX_DEPTH_M)
+    view_has_data = valid.any(dim=(1, 3, 4))  # [B, V]
+    n_real_v = view_has_data.sum(dim=1)  # [B]
 
     if mode == "train_mix":
         u_mode = torch.rand((bsz,), device=dev, generator=generator)
         do_d435 = u_mode >= 0.25
-        do_vdrop = (u_mode >= 0.55) & (n_v > 1)
+        do_vdrop = (u_mode >= 0.55) & (n_real_v > 1)
     else:
         do_d435 = torch.ones((bsz,), device=dev, dtype=torch.bool)
         do_vdrop = torch.zeros((bsz,), device=dev, dtype=torch.bool)
+
+    if skip_sensor_noise is not None:
+        do_d435 = do_d435 & (
+            ~skip_sensor_noise.to(device=dev, dtype=torch.bool).view(bsz)
+        )
 
     # Distance-dependent Gaussian noise (~2 mm at 1 m), edge dropout, and coarse patch holes (zero CPU sync).
     sigma = 0.002 * (d * d).clamp(0.1, 4.0)
@@ -111,9 +119,12 @@ def apply_depth_degradation(
     d = torch.where(do_d435[:, None, None, None, None], d_deg, d)
 
     if n_v > 1:
+        # Rank only populated views so at least one non-empty view is always preserved.
         perm = torch.rand((bsz, n_v), device=dev, generator=generator)
-        keep_n = torch.randint(1, n_v, (bsz,), device=dev, generator=generator)
+        perm = torch.where(view_has_data, perm, perm + 2.0)
         rank = perm.argsort(dim=1).argsort(dim=1)
+        u_keep = torch.rand((bsz,), device=dev, generator=generator)
+        keep_n = 1 + torch.floor(u_keep * (n_real_v - 1).clamp_min(1).float()).long()
         v_keep = (rank < keep_n[:, None]) | (~do_vdrop[:, None])
         d = torch.where(v_keep[:, None, :, None, None], d, 0.0)
     return d
@@ -157,13 +168,17 @@ def morton3d_voxelize(
     )
     n_bins = max(int(round(2.0 * core_half / voxel_size)), 2)
     rel_pts = torch.stack((pts[..., 0], pts[..., 1], rel_z), dim=-1)
-    ijk = torch.floor((rel_pts + core_half) / voxel_size).long().clamp(0, n_bins - 1)
+    ijk = (
+        torch.floor((rel_pts + core_half) / voxel_size)
+        .to(torch.int32)
+        .clamp(0, n_bins - 1)
+    )
     code = (
         _part1by2(ijk[..., 0])
         | (_part1by2(ijk[..., 1]) << 1)
         | (_part1by2(ijk[..., 2]) << 2)
     )
-    sentinel = (1 << 30) - 1
+    sentinel = torch.tensor((1 << 30) - 1, device=dev, dtype=torch.int32)
     sort_key = torch.where(in_box, code, sentinel)
     sorted_key, order = torch.sort(sort_key, dim=1)
     idx3 = order.unsqueeze(-1).expand(-1, -1, 3)

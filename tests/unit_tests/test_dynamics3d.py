@@ -27,8 +27,15 @@ from rlinf.models.embodiment.dynamics3d.fk import (
     score_candidates_3d,
 )
 from rlinf.models.embodiment.dynamics3d.model import Stage1Config, Stage1Dynamics
-from rlinf.models.embodiment.dynamics3d.ops import upsample_trilinear_2x
-from rlinf.models.embodiment.dynamics3d.schema import ee_surface_from_pose
+from rlinf.models.embodiment.dynamics3d.ops import (
+    apply_depth_degradation,
+    upsample_trilinear_2x,
+)
+from rlinf.models.embodiment.dynamics3d.schema import (
+    SEG_AGENT,
+    SEG_IGNORE,
+    ee_surface_from_pose,
+)
 
 
 def _tiny_cfg() -> Stage1Config:
@@ -222,37 +229,6 @@ def test_fk_parity_online_tracked_fk_and_goal_energy() -> None:
     assert tr.shape == (1, 6, 32, 3)
     assert (tr - fut_cmd).abs().mean().item() > 0.01
 
-    # OnlineTrackedFK rigid-object contact clamp: stalled hold stays >= min_sep, release opens,
-    # and 1-step-delayed free-air closing is NOT falsely clamped.
-    def _jaw(w: float, x: float = 0.0) -> torch.Tensor:
-        p = torch.zeros((32, 3))
-        p[:, 0] = x
-        p[8:20, 1] = 0.5 * w
-        p[20:32, 1] = -0.5 * w
-        return p
-
-    eh_hold = torch.stack([_jaw(0.055) for _ in range(4)])[None]
-    ch_hold = torch.stack([_jaw(0.012) for _ in range(4)])[None]
-    f_cand = torch.stack(
-        [
-            torch.stack([_jaw(0.012) for _ in range(4)]),
-            torch.stack([_jaw(0.075) for _ in range(4)]),
-        ]
-    )[None]
-    tr_hr = online_tracked_fk(eh_hold, ch_hold, f_cand)
-    sep_hr = (tr_hr[:, :, :, 8:20].mean(3) - tr_hr[:, :, :, 20:32].mean(3)).norm(dim=-1)
-    assert sep_hr[0, 0].min().item() >= 0.054  # stalled hold clamped (no penetration)
-    assert sep_hr[0, 1, -1].item() > 0.065  # release opens freely
-    # d=1 delayed free-air close command at t=-1 must NOT be falsely stalled.
-    eh_d1 = torch.stack([_jaw(0.08, x) for x in (0.0, 0.0, 0.02, 0.04)])[None]
-    ch_d1 = torch.stack(
-        [_jaw(0.08, 0.0), _jaw(0.08, 0.04), _jaw(0.08, 0.06), _jaw(0.01, 0.08)]
-    )[None]
-    f_d1 = torch.stack([_jaw(0.01, 0.08 + 0.02 * h) for h in range(4)])[None]
-    tr_d1 = online_tracked_fk(eh_d1, ch_d1, f_d1)
-    sep_d1 = (tr_d1[:, :, 8:20].mean(2) - tr_d1[:, :, 20:32].mean(2)).norm(dim=-1)
-    assert sep_d1[0, -1].item() < 0.045
-
     # GoalConstraint scoring works for arbitrary H without obj_id.
     g = GoalConstraint(
         kind="move_to_target",
@@ -299,8 +275,6 @@ def test_real_disk_dataset_and_anti_cheat(ds_name: str, split: str) -> None:
     )
     assert gb["query_pts_future"].shape == (2, 32, 8, 3)
     assert gb["ee_valid_obs_future"].shape == (2, 8, 32)
-    # Explicit 25% static-background query quota prevents foreground-only leakage.
-    assert int((gb["query_obj_id"] == 0).sum().item()) >= 8
     clean = strip_supervision_keys(gb, keep_gt_boundary=False)
     for forbidden in (
         "query_pts_future",
@@ -310,6 +284,157 @@ def test_real_disk_dataset_and_anti_cheat(ds_name: str, split: str) -> None:
         "ee_pts_obs_future",
     ):
         assert forbidden not in clean
+
+
+def _raw_synth_batch(bsz: int = 2, z_off: float = 0.10, is_real: bool = False) -> dict:
+    h, w, l_len, hor = 32, 48, 4, 4
+    depth = torch.full((bsz, l_len, 3, h, w), 10000, dtype=torch.int32)  # 1.0 m
+    depth[:, :, 1:] = 0  # padded single view
+    seg = torch.zeros((bsz, l_len, 3, h, w), dtype=torch.int64)
+    seg[:, :, 0, 2:10, 2:10] = SEG_AGENT
+    seg[:, :, 0, 10:20, 10:20] = 2
+    seg[:, :, 0, 10:20, 20:30] = 3
+    seg[:, :, 0, 20:30, 30:45] = SEG_IGNORE
+    cam_k = torch.eye(3).view(1, 1, 3, 3).repeat(bsz, 3, 1, 1)
+    cam_k[:, 0, 0, 0] = cam_k[:, 0, 1, 1] = 120.0
+    cam_k[:, 0, 0, 2], cam_k[:, 0, 1, 2] = w / 2.0, h / 2.0
+    c2w = torch.eye(4).view(1, 1, 1, 4, 4).repeat(bsz, l_len, 3, 1, 1)
+    c2w[:, :, 0, 2, 3] = z_off - 1.0  # puts depth=1.0m at world z = z_off
+    bp = torch.zeros((bsz, 3, 7))
+    bp[..., 3] = 1.0
+    ee = torch.zeros((bsz, l_len, 32, 3))
+    ee[..., 2] = z_off
+    eef = torch.zeros((bsz, hor, 32, 3))
+    eef[..., 2] = z_off
+    een = torch.zeros((bsz, l_len, 32, 3))
+    een[..., 2] = 1.0
+    eenf = torch.zeros((bsz, hor, 32, 3))
+    eenf[..., 2] = 1.0
+    return {
+        "depth_0p1mm": depth,
+        "seg_id": seg,
+        "cam_K": cam_k,
+        "cam2world": c2w,
+        "body_poses_t": bp,
+        "body_poses_prev": bp,
+        "body_poses_fut": bp[:, None].repeat(1, hor, 1, 1),
+        "body_valid": torch.ones((bsz, 3), dtype=torch.bool),
+        "ee_pts_hist": ee,
+        "ee_normals_hist": een,
+        "ee_radii_hist": torch.full((bsz, l_len, 32), 0.01),
+        "ee_valid_hist": torch.ones((bsz, l_len, 32), dtype=torch.bool),
+        "ee_pts_cmd_hist": ee,
+        "ee_pts_obs_future": eef,
+        "ee_normals_obs_future": eenf,
+        "ee_radii_obs_future": torch.full((bsz, hor, 32), 0.01),
+        "ee_valid_obs_future": torch.ones((bsz, hor, 32), dtype=torch.bool),
+        "ee_pts_cmd_future": eef,
+        "ee_normals_cmd_future": eenf,
+        "ee_radii_cmd_future": torch.full((bsz, hor, 32), 0.01),
+        "ee_valid_cmd_future": torch.ones((bsz, hor, 32), dtype=torch.bool),
+        "cond_mode": torch.full((bsz,), 2, dtype=torch.long),
+        "dt_s": torch.full((bsz,), 0.066),
+        "is_real_obs": torch.full((bsz,), is_real, dtype=torch.bool),
+        "hidden_locked": torch.zeros((bsz,), dtype=torch.bool),
+        "submode": ["synth"] * bsz,
+    }
+
+
+def test_zero_seg_id_ge2_leak_firewall() -> None:
+    """Bit-exact firewall: mutating/zeroing seg_id in [2, 254] changes ALL model inputs by 0.0."""
+    raw_orig = _raw_synth_batch(bsz=2)
+    raw_zero = {**raw_orig, "seg_id": raw_orig["seg_id"].clone()}
+    m_obj = (raw_zero["seg_id"] >= 2) & (raw_zero["seg_id"] != SEG_IGNORE)
+    raw_zero["seg_id"][m_obj] = 0
+    raw_rand = {**raw_orig, "seg_id": raw_orig["seg_id"].clone()}
+    raw_rand["seg_id"][m_obj] = 42
+
+    gb0 = prepare_gpu_batch(
+        raw_orig, torch.device("cpu"), training=False, num_queries=64, rng_seed=7
+    )
+    gb1 = prepare_gpu_batch(
+        raw_zero, torch.device("cpu"), training=False, num_queries=64, rng_seed=7
+    )
+    gb2 = prepare_gpu_batch(
+        raw_rand, torch.device("cpu"), training=False, num_queries=64, rng_seed=7
+    )
+    for key in (
+        "voxel_pos",
+        "voxel_feat",
+        "voxel_valid",
+        "coarse_grid",
+        "query_pts",
+        "query_normals",
+        "query_valid",
+    ):
+        assert torch.equal(gb0[key], gb1[key]), f"Leak in {key} vs zeroed seg>=2"
+        assert torch.equal(gb0[key], gb2[key]), f"Leak in {key} vs mutated seg>=2"
+    # Verify near + global query sampling draws 100% unique pixels (zero overlap).
+    for bi in range(2):
+        uniq = torch.unique(gb0["query_pts"][bi], dim=0)
+        assert uniq.shape[0] == 64
+
+
+def test_seg_ignore_excluded_and_negative_z_preserved() -> None:
+    raw = _raw_synth_batch(bsz=1, z_off=-0.16)
+    # Mark every non-IGNORE pixel invalid so only SEG_IGNORE pixels remain valid in depth.
+    raw_ign = {**raw, "seg_id": torch.full_like(raw["seg_id"], SEG_IGNORE)}
+    gb_ign = prepare_gpu_batch(
+        raw_ign, torch.device("cpu"), training=False, num_queries=32, rng_seed=1
+    )
+    assert int(gb_ign["voxel_valid"].sum().item()) == 0
+    assert int(gb_ign["query_valid"].sum().item()) == 0
+
+    gb_neg = prepare_gpu_batch(
+        raw, torch.device("cpu"), training=False, num_queries=32, rng_seed=1
+    )
+    assert int(gb_neg["voxel_valid"].sum().item()) > 0
+    v_z = gb_neg["voxel_pos"][gb_neg["voxel_valid"]][:, 2]
+    assert float(v_z.min().item()) < -0.10
+
+
+def test_real_obs_skips_synthetic_d435_and_single_view_never_dropped() -> None:
+    d = torch.zeros((8, 4, 3, 30, 40), dtype=torch.float32)
+    d[:, :, 0] = 1.0  # single populated view + 2 zero-padded views
+    is_real = torch.tensor([True, True, True, True, False, False, False, False])
+    out = apply_depth_degradation(
+        d,
+        "train_mix",
+        generator=torch.Generator().manual_seed(123),
+        skip_sensor_noise=is_real,
+    )
+    # Real observations never receive synthetic D435 noise/holes.
+    assert torch.equal(out[:4], d[:4])
+    # Single-view padded sim samples never drop their only populated view (view 0).
+    assert (out[4:, :, 0] > 0.05).any(dim=(1, 2, 3)).all()
+    # Multi-view (0, 2, 3 populated views) and d435 mode never drop all populated views.
+    d_mv = torch.zeros((6, 4, 3, 60, 80), dtype=torch.float32)
+    d_mv[1:3, :, :2] = 1.0  # 2 views
+    d_mv[3:, :, :3] = 1.0  # 3 views
+    out_mv = apply_depth_degradation(
+        d_mv, "train_mix", generator=torch.Generator().manual_seed(9)
+    )
+    assert torch.equal(out_mv[0], d_mv[0])
+    assert (out_mv[1:] > 0.05).any(dim=(1, 2, 3, 4)).all()
+    out_d435 = apply_depth_degradation(
+        d_mv[3:], "d435", generator=torch.Generator().manual_seed(9)
+    )
+    assert (out_d435 > 0.05).any(dim=(1, 3, 4)).all()
+
+
+def test_paired_cf_filters_hidden_physics_and_exact_ep_windows() -> None:
+    cf_root = Path("/mnt/public/daibo/pickup/datasets/stage1_v31_mujoco_cf_4k")
+    if (cf_root / "manifest.json").is_file():
+        ds_tr = PairedCFDataset(cf_root, "train", training=True)
+        ds_all = PairedCFDataset(cf_root, "train", training=False, action_only=False)
+        assert len(ds_tr) == 1400
+        assert len(ds_all) == 2000
+    dex_root = Path("/mnt/public/daibo/pickup/datasets/stage1_v3_dexycb_train_mv_clean")
+    if (dex_root / "manifest.json").is_file():
+        ds_dex = Stage1Dataset(dex_root, "train", hist_len=4, horizon=8, training=False)
+        expected = int(np.maximum(0, ds_dex.ep_t_lens - (3 + 8 + 1) + 1).sum())
+        assert len(ds_dex) == expected
+        assert int(ds_dex.ep_t_lens.min()) < int(ds_dex.ep_t_lens.max())
 
 
 def test_multi_source_sampler_disjoint_ddp_ranks() -> None:
