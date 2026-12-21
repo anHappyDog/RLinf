@@ -26,6 +26,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from evaluations.cross_sim import maniskill_env as ms  # noqa: E402
+from examples.sft.train_stage2 import (  # noqa: E402
+    _rot_z_quat_wxyz,
+    _rot_z_vec,
+    ee_yaw_from_quat_wxyz,
+)
 from rlinf.models.embodiment.dynamics3d.data import (  # noqa: E402
     Stage1Dataset,
     collate_stage1,
@@ -120,10 +125,20 @@ def eval_adapter_zero_shot_sapien(
     e_cmd, e_trk, e_2a = [], [], []
     with torch.inference_mode():
         for i in range(0, len(ds), 32):
-            items = [ds[j] for j in range(i, min(i + 32, len(ds)))]
+            idxs = range(i, min(i + 32, len(ds)))
+            items = [ds[j] for j in idxs]
             raw = collate_stage1(items)
             if not bool((raw["cond_mode"] == 2).any()):
                 continue
+            quats = []
+            for j in idxs:
+                ep_i = int(np.searchsorted(ds._ep_offsets, j, side="right")) - 1
+                loc = int(j - ds._ep_offsets[ep_i])
+                t_i = (adapter.hist_len - 1) + loc
+                quats.append(ds._cache.get(ds.ep_paths[ep_i])["ee_pose_obs"][t_i, 3:7])
+            ee_yaw = ee_yaw_from_quat_wxyz(
+                torch.from_numpy(np.stack(quats, axis=0).astype(np.float32)).to(device)
+            )
             gb = prepare_gpu_batch(
                 raw,
                 device,
@@ -136,6 +151,7 @@ def eval_adapter_zero_shot_sapien(
                 coarse_grid_size=cfg1.coarse_grid_size,
                 coarse_half=cfg1.coarse_half,
                 rng_seed=i,
+                frame_yaw_override=ee_yaw,
             )
             m = gb["cond_mode"] == 2
             b_cmd = gb["ee_pts_cmd_future"][m].float()
@@ -235,12 +251,16 @@ def _build_live_batch(
         .unsqueeze(0)
         .to(device)
     )
+    cur_p = hist_frames[-1]["ee_pose"]
+    pose_w = torch.from_numpy(cur_p.copy()).unsqueeze(0).to(device)
+    ee_yaw = ee_yaw_from_quat_wxyz(pose_w[:, 3:7])
+
     ctr = ee_h[:, -1].mean(dim=1)
     orig = torch.stack((ctr[:, 0], ctr[:, 1], torch.zeros_like(ctr[:, 2])), dim=-1)
-    p_sub = (pts_w[:, :, :, ::2, ::2] - orig[:, None, None, None, None, :]).reshape(
-        1, -1, 3
-    )
-    n_sub = nrm_w[:, :, :, ::2, ::2].reshape(1, -1, 3)
+    p_sub = _rot_z_vec(
+        pts_w[:, :, :, ::2, ::2] - orig[:, None, None, None, None, :], -ee_yaw
+    ).reshape(1, -1, 3)
+    n_sub = _rot_z_vec(nrm_w[:, :, :, ::2, ::2], -ee_yaw).reshape(1, -1, 3)
     v_sub = sv[:, :, :, ::2, ::2].reshape(1, -1)
     f_idx = (
         torch.arange(l_len, device=device)
@@ -290,10 +310,17 @@ def _build_live_batch(
     qi = torch.cat((n_idx, gs.topk(n_glob, dim=1).indices), dim=1)
     q3 = qi.unsqueeze(-1).expand(-1, -1, 3)
 
-    cur_p = hist_frames[-1]["ee_pose"]
-    pose_loc = torch.from_numpy(cur_p.copy()).unsqueeze(0).to(device)
-    pose_loc[:, :3] -= orig
-    ee_n0 = torch.from_numpy(hist_frames[-1]["ee_nrm"]).unsqueeze(0).to(device)
+    pose_loc = torch.cat(
+        (
+            _rot_z_vec(pose_w[:, :3] - orig, -ee_yaw),
+            _rot_z_quat_wxyz(pose_w[:, 3:7], -ee_yaw),
+        ),
+        dim=-1,
+    )
+    ee_h_loc = _rot_z_vec(ee_h - orig[:, None, None, :], -ee_yaw)
+    ee_n0 = _rot_z_vec(
+        torch.from_numpy(hist_frames[-1]["ee_nrm"]).unsqueeze(0).to(device), -ee_yaw
+    )
     ee_r0 = torch.from_numpy(hist_frames[-1]["ee_rad"]).unsqueeze(0).to(device)
     ee_v0 = torch.ones(ee_r0.shape, device=device, dtype=torch.bool)
 
@@ -306,25 +333,27 @@ def _build_live_batch(
         "voxel_feat": vf,
         "voxel_valid": vv,
         "coarse_grid": cg,
-        "query_pts": pc.gather(1, q3) - orig[:, None, :],
-        "query_normals": nc.gather(1, q3),
+        "query_pts": _rot_z_vec(pc.gather(1, q3) - orig[:, None, :], -ee_yaw),
+        "query_normals": _rot_z_vec(nc.gather(1, q3), -ee_yaw),
         "query_valid": vc.gather(1, qi),
         "ee_pose_cur_loc": pose_loc,
         "grip_cur": torch.tensor(
             [[hist_frames[-1]["grip"]]], device=device, dtype=torch.float32
         ),
-        "ee_pts_obs_hist": ee_h - orig[:, None, None, :],
-        "ee_pts_obs": ee_h[:, -1] - orig[:, None, :],
+        "ee_pts_obs_hist": ee_h_loc,
+        "ee_pts_obs": ee_h_loc[:, -1],
         "ee_normals_obs": ee_n0,
         "ee_radii_obs": ee_r0,
         "ee_valid_obs": ee_v0,
-        "anchor_loc": torch.from_numpy(anchor_w.astype(np.float32))
-        .unsqueeze(0)
-        .to(device)
-        - orig,
-        "goal_disp": torch.from_numpy(goal_disp_w.astype(np.float32))
-        .unsqueeze(0)
-        .to(device),
+        "anchor_loc": _rot_z_vec(
+            torch.from_numpy(anchor_w.astype(np.float32)).unsqueeze(0).to(device)
+            - orig,
+            -ee_yaw,
+        ),
+        "goal_disp": _rot_z_vec(
+            torch.from_numpy(goal_disp_w.astype(np.float32)).unsqueeze(0).to(device),
+            -ee_yaw,
+        ),
         "goal_mask": g_mask,
         "dt_s": torch.tensor([DT_S], device=device, dtype=torch.float32),
     }
@@ -419,7 +448,8 @@ def eval_closed_loop_task(
             else:
                 tgt_b = eu.cubeB.pose.p[0].detach().cpu().numpy().astype(np.float64)
                 tgt_w = np.array([tgt_b[0], tgt_b[1], 0.115], dtype=np.float64)
-                stage_p = np.array([p0[0], p0[1], 0.085], dtype=np.float64)
+                # Open jaws straddling cube at ~+10 mm above center (matching MuJoCo lift-onset p50).
+                stage_p = np.array([p0[0], p0[1], 0.036], dtype=np.float64)
                 init_grip = 0.0
 
             # Approach to canonical staging neighborhood (6-9 cm from object, matching eval protocol).

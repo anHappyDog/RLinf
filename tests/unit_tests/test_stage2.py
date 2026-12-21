@@ -211,3 +211,15 @@ def test_robotiq_aperture_closedness_roundtrip() -> None:
         w_rec, z_rec = robotiq_2f85_aperture_torch(torch.tensor(g_c))
         assert abs(float(w_rec) - w_m) < 2e-4
         assert abs(float(z_rec) - z_p) < 1e-6
+
+
+def test_ee_yaw_canonicalization_aligns_rotated_frames() -> None:
+    from examples.sft.train_stage2 import _rot_z_quat_wxyz, ee_yaw_from_quat_wxyz
+
+    # +90 deg rotated EE (matching SAPIEN FR3) maps to canonical yaw = 0 after -ee_yaw rotation.
+    q_90 = torch.tensor([[math.cos(math.pi / 4), 0.0, 0.0, math.sin(math.pi / 4)]])
+    yaw = ee_yaw_from_quat_wxyz(q_90)
+    assert abs(float(yaw.item()) - 0.5 * math.pi) < 1e-5
+    q_can = _rot_z_quat_wxyz(q_90, -yaw)
+    r_can = quat_wxyz_to_rotmat_torch(q_can)[0]
+    torch.testing.assert_close(r_can, torch.eye(3), atol=1e-5, rtol=1e-5)

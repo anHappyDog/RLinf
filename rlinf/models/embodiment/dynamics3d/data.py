@@ -109,6 +109,7 @@ class _EpCache:
                     "cam_K",
                     "cam2world",
                     "body_poses",
+                    "ee_pose_obs",
                     "ee_pts_obs",
                     "ee_normals_obs",
                     "ee_radii_obs",
@@ -550,6 +551,7 @@ def prepare_gpu_batch(
     coarse_grid_size: int = 48,
     coarse_half: float = 0.60,
     rng_seed: int = 0,
+    frame_yaw_override: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """GPU batch builder: D435 deg, agent-anchored SE(2)+Z frame, Morton voxels, exact rigid queries."""
     gen = torch.Generator(device=device).manual_seed(int(rng_seed) & 0x7FFFFFFF)
@@ -596,11 +598,12 @@ def prepare_gpu_batch(
         (origin_w[:, 0], origin_w[:, 1], torch.zeros_like(origin_w[:, 2])), dim=-1
     )
 
-    yaw = (
-        torch.rand((bsz,), device=device, generator=gen) * (2.0 * math.pi)
-        if training
-        else torch.zeros((bsz,), device=device)
-    )
+    if frame_yaw_override is not None:
+        yaw = frame_yaw_override.to(device=device, dtype=torch.float32).reshape(bsz)
+    elif training:
+        yaw = torch.rand((bsz,), device=device, generator=gen) * (2.0 * math.pi)
+    else:
+        yaw = torch.zeros((bsz,), device=device)
     # Subsample ::2 before SE(2)+tilt transform (pts_loc/nrm_loc are only used for subsampled voxels/grid).
     pts_s = pts_w[:, :, :, ::2, ::2]
     nrm_s = nrm_w[:, :, :, ::2, ::2]

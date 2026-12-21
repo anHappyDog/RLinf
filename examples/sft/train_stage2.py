@@ -163,6 +163,14 @@ def _extract_stage2_samples(
     return out
 
 
+def ee_yaw_from_quat_wxyz(q_wxyz: torch.Tensor) -> torch.Tensor:
+    """Extract canonical horizontal EE yaw ``atan2(R[1,0], R[0,0])`` with vertical-X fallback."""
+    rot = quat_wxyz_to_rotmat_torch(q_wxyz)
+    yaw_x = torch.atan2(rot[..., 1, 0], rot[..., 0, 0])
+    yaw_y = torch.atan2(rot[..., 1, 1], rot[..., 0, 1]) - 0.5 * math.pi
+    return torch.where(rot[..., 2, 0].abs() > 0.9, yaw_y, yaw_x)
+
+
 def build_stage2_cache(args: argparse.Namespace, device: torch.device) -> Path:
     """Build hash-keyed atomic GPU-resident Stage 2 cache using frozen Stage 1 once."""
     assert_no_sapien_training_source(args.data_dir)
@@ -177,6 +185,7 @@ def build_stage2_cache(args: argparse.Namespace, device: torch.device) -> Path:
         "horizon": args.horizon,
         "num_queries": args.num_queries,
         "deg": args.degradation_mode,
+        "se2_ee_yaw": True,
         "seed": args.seed,
     }
     digest = hashlib.sha256(
@@ -210,11 +219,13 @@ def build_stage2_cache(args: argparse.Namespace, device: torch.device) -> Path:
             for bi in range(0, len(raw_list), bs):
                 chunk = raw_list[bi : bi + bs]
                 raw_b = collate_stage1(chunk)
+                po_w = raw_b["ee_pose_cur_w"].to(device=device, dtype=torch.float32)
+                ee_yaw = ee_yaw_from_quat_wxyz(po_w[:, 3:7])
                 gb = prepare_gpu_batch(
                     raw_b,
                     device,
                     degradation_mode=deg,
-                    training=False,  # clean un-tilted local frame (yaw=0) so pose/actions align identically
+                    training=False,
                     num_queries=args.num_queries,
                     fine_voxel_size=cfg1.fine_voxel_size,
                     max_fine_voxels=cfg1.max_fine_voxels,
@@ -222,6 +233,7 @@ def build_stage2_cache(args: argparse.Namespace, device: torch.device) -> Path:
                     coarse_grid_size=cfg1.coarse_grid_size,
                     coarse_half=cfg1.coarse_half,
                     rng_seed=seed_s + bi,
+                    frame_yaw_override=ee_yaw,
                 )
                 with torch.amp.autocast(
                     device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
@@ -239,7 +251,6 @@ def build_stage2_cache(args: argparse.Namespace, device: torch.device) -> Path:
                     )
                 orig = gb["frame_origin"].float()
                 yaw = gb["frame_yaw"].float()
-                po_w = raw_b["ee_pose_cur_w"].to(device=device, dtype=torch.float32)
                 pc_w = raw_b["ee_pose_cmd_fut_w"].to(device=device, dtype=torch.float32)
                 gc_f = raw_b["grip_cmd_fut"].to(device=device, dtype=torch.float32)
                 act = pose_seq_to_action_chunk(po_w, pc_w, gc_f)
