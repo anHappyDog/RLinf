@@ -25,13 +25,13 @@ _SFT_DIR = Path(__file__).resolve().parent
 if str(_SFT_DIR) not in sys.path:
     sys.path.insert(0, str(_SFT_DIR))
 
-from validate_sft_contract import validate_resolved_cfg
+from validate_sft_contract import validate_resolved_cfg  # noqa: E402
 
-from rlinf.config import validate_cfg
-from rlinf.runners.sft_runner import SFTRunner
-from rlinf.scheduler import Cluster
-from rlinf.utils.placement import HybridComponentPlacement
-from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+from rlinf.config import validate_cfg  # noqa: E402
+from rlinf.runners.sft_runner import SFTRunner  # noqa: E402
+from rlinf.scheduler import Cluster  # noqa: E402
+from rlinf.utils.placement import HybridComponentPlacement  # noqa: E402
+from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker  # noqa: E402
 
 mp.set_start_method("spawn", force=True)
 

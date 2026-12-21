@@ -18,11 +18,11 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import shutil
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import safetensors.torch
@@ -73,15 +73,15 @@ def _is_reset_vlm_key(key: str, vlm_keep_end: int, num_vlm_layers: int = 18) -> 
     if key.startswith("llm.layers."):
         layer_idx = int(key.split(".")[2])
         rest = key.split(".", 3)[3]
-        is_vlm = (".0." in rest) or rest.endswith(".0.scale") or rest.endswith(".0.weight")
+        is_vlm = (
+            (".0." in rest) or rest.endswith(".0.scale") or rest.endswith(".0.weight")
+        )
         if is_vlm and layer_idx > vlm_keep_end:
             return True
     return False
 
 
-def _is_reset_ae_key(
-    key: str, ae_reset_start_layer: int, num_layers: int = 18
-) -> bool:
+def _is_reset_ae_key(key: str, ae_reset_start_layer: int, num_layers: int = 18) -> bool:
     if ae_reset_start_layer < 0:
         return False
     if key.startswith("llm.final_norms.1."):
@@ -111,7 +111,9 @@ def _is_ae_2d_proj_key(key: str, ae_svd_start_layer: int = 10) -> bool:
     )
 
 
-def _svd_project_2d(w_ft: torch.Tensor, w_base: torch.Tensor, rank: int) -> torch.Tensor:
+def _svd_project_2d(
+    w_ft: torch.Tensor, w_base: torch.Tensor, rank: int
+) -> torch.Tensor:
     dw = w_ft.float() - w_base.float()
     k = min(int(rank), min(dw.shape))
     u, s, vh = torch.linalg.svd(dw, full_matrices=False)
@@ -140,11 +142,11 @@ def build_surgical_reset_checkpoint(
             f"base-ft={set(sd_base) - set(sd_ft)}"
         )
     if set(sd_ft.keys()) != set(ref_raw.keys()):
-        raise AssertionError("Normalized keys differ from raw Stage-1 full_weights.pt keys")
+        raise AssertionError(
+            "Normalized keys differ from raw Stage-1 full_weights.pt keys"
+        )
 
-    layer_indices = [
-        int(k.split(".")[2]) for k in sd_ft if k.startswith("llm.layers.")
-    ]
+    layer_indices = [int(k.split(".")[2]) for k in sd_ft if k.startswith("llm.layers.")]
     num_vlm_layers = (max(layer_indices) + 1) if layer_indices else 18
 
     sd_out: dict[str, torch.Tensor] = {}
@@ -157,9 +159,7 @@ def build_surgical_reset_checkpoint(
         if _is_reset_vlm_key(k, vlm_keep_end, num_vlm_layers=num_vlm_layers):
             sd_out[k] = sd_base[k].to(ref_raw[k].dtype).clone()
             reset_vlm_keys += 1
-        elif _is_reset_ae_key(
-            k, ae_reset_start_layer, num_layers=num_vlm_layers
-        ):
+        elif _is_reset_ae_key(k, ae_reset_start_layer, num_layers=num_vlm_layers):
             sd_out[k] = sd_base[k].to(ref_raw[k].dtype).clone()
             reset_ae_keys += 1
         elif ae_svd_rank > 0 and _is_ae_2d_proj_key(k, ae_svd_start_layer):
@@ -174,7 +174,9 @@ def build_surgical_reset_checkpoint(
                 for s in range(w_ft.shape[0]):
                     svals = torch.linalg.svdvals(w_proj[s].float() - w_b[s].float())
                     eff = int(
-                        (svals > 1e-4 * max(float(svals.max().item()), 1e-12)).sum().item()
+                        (svals > 1e-4 * max(float(svals.max().item()), 1e-12))
+                        .sum()
+                        .item()
                     )
                     max_ae_rank = max(max_ae_rank, eff)
             else:

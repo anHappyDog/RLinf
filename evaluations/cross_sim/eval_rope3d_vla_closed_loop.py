@@ -1578,6 +1578,7 @@ def _run_mujoco_dp(agent: RoPE3DClosedLoopAgent, ep_idx: int) -> dict[str, Any]:
             def _cap(
                 need_seg: bool = True,
             ) -> tuple[e3m.MultiModalFrame, e3m.MultiModalFrame]:
+                world.forward()
                 cams = (scene.primary_cam_name, scene.wrist_cam_name)
                 if hasattr(world, "render_rgb_multi"):
                     rgbs = world.render_rgb_multi(cams, rw, rh)

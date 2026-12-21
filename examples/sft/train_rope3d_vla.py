@@ -320,8 +320,20 @@ def train(args: argparse.Namespace) -> None:
         )
         model = RoPE3DActionDiT(cfg).to(dev)
     if args.resume_ckpt:
-        sd = torch.load(args.resume_ckpt, map_location="cpu", weights_only=True)
-        model.load_state_dict(sd, strict=True)
+        raw_sd = torch.load(args.resume_ckpt, map_location="cpu", weights_only=True)
+        sd = raw_sd.get("model", raw_sd) if isinstance(raw_sd, dict) else raw_sd
+        clean_sd = {}
+        for k, v in sd.items():
+            ck = k
+            while True:
+                if ck.startswith("_orig_mod."):
+                    ck = ck[len("_orig_mod.") :]
+                elif ck.startswith("module."):
+                    ck = ck[len("module.") :]
+                else:
+                    break
+            clean_sd[ck] = v
+        model.load_state_dict(clean_sd, strict=True)
     if args.torch_compile:
         model = torch.compile(model)
     if world > 1:

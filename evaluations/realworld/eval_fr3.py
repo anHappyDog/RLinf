@@ -57,15 +57,29 @@ def align_max_steps(max_steps: int, chunk: int) -> int:
 
 def resolve_paths(eval_root_override: Path | None = None) -> dict[str, Path]:
     """Resolve runtime directories from script location or explicit override."""
-    eval_root = (
-        eval_root_override
-        or (
-            Path(os.environ["FR3_EVAL_ROOT"])
-            if os.environ.get("FR3_EVAL_ROOT")
-            else Path(__file__).resolve().parent
-        )
-    )
-    pickup_root = eval_root.parent
+    if eval_root_override is not None:
+        eval_root = Path(eval_root_override).resolve()
+        pickup_root = eval_root.parent
+    elif os.environ.get("FR3_EVAL_ROOT"):
+        eval_root = Path(os.environ["FR3_EVAL_ROOT"]).resolve()
+        pickup_root = eval_root.parent
+    else:
+        script_dir = Path(__file__).resolve().parent
+        # Direct 4090 deployment layout: <pickup>/evaluations/eval_fr3.py
+        if (script_dir.parent / "rlinf" / "evaluations").is_dir():
+            eval_root = script_dir
+            pickup_root = script_dir.parent
+        else:
+            # Repo-local layout: <pickup>/rlinf/evaluations/realworld/eval_fr3.py
+            pickup_root = next(
+                (
+                    p
+                    for p in script_dir.parents
+                    if (p / "rlinf" / "evaluations").is_dir()
+                ),
+                script_dir.parent,
+            )
+            eval_root = pickup_root / "evaluations"
     return {
         "eval_root": eval_root,
         "pickup_root": pickup_root,
@@ -84,7 +98,9 @@ def short_model_name(name: str) -> str:
 
 def _normalize_tokens(text: str) -> list[str]:
     norm = text.lower()
-    norm = re.sub(r"(?:^|[-_])ep(\d+)\b", lambda m: f"_epoch{int(m.group(1)):02d}", norm)
+    norm = re.sub(
+        r"(?:^|[-_])ep(\d+)\b", lambda m: f"_epoch{int(m.group(1)):02d}", norm
+    )
     return [tok for tok in re.split(r"[^a-z0-9]+", norm) if tok]
 
 
@@ -93,9 +109,7 @@ def list_models(models_dir: Path) -> list[Path]:
     if not models_dir.is_dir():
         return []
     candidates = [
-        p
-        for p in models_dir.iterdir()
-        if p.is_dir() and not p.name.startswith(".")
+        p for p in models_dir.iterdir() if p.is_dir() and not p.name.startswith(".")
     ]
     return sorted(candidates, key=lambda p: p.name, reverse=True)
 
@@ -256,7 +270,9 @@ class TrialLogParser:
 
         return None
 
-    def snapshot_trials(self, include_active_as_aborted: bool = False) -> list[dict[str, Any]]:
+    def snapshot_trials(
+        self, include_active_as_aborted: bool = False
+    ) -> list[dict[str, Any]]:
         """Return finished trials, optionally appending an unfinished trial as aborted."""
         if include_active_as_aborted and self.active is not None:
             aborted = dict(self.active)
@@ -276,7 +292,9 @@ def parse_eval_log(log_path: Path, default_prompt: str) -> list[dict[str, Any]]:
     return parser.snapshot_trials(include_active_as_aborted=True)
 
 
-def summarize_trials(trials: list[dict[str, Any]], fallback_prompt: str) -> dict[str, Any]:
+def summarize_trials(
+    trials: list[dict[str, Any]], fallback_prompt: str
+) -> dict[str, Any]:
     """Summarize outcomes overall and grouped by per-trial prompt."""
     by_prompt: dict[str, dict[str, int]] = {}
     total_succ = 0
@@ -367,7 +385,9 @@ def _upsert_run_record(jsonl_path: Path, record: dict[str, Any]) -> None:
     _write_runs_jsonl(jsonl_path, records)
 
 
-def _format_cam_label(cams: int, blackout_cameras: list[str] | tuple[str, ...] | None) -> str:
+def _format_cam_label(
+    cams: int, blackout_cameras: list[str] | tuple[str, ...] | None
+) -> str:
     blackout = tuple(sorted(str(c) for c in (blackout_cameras or ()) if c))
     return f"{int(cams)}cam" + (f" (no-{'/'.join(blackout)})" if blackout else "")
 
@@ -386,7 +406,9 @@ def _format_summary_markdown(
             by_prompt = {
                 rec["prompt"]: {
                     "success": int(rec.get("success", 0)),
-                    "failure_key_b": int(rec.get("failure_key_b", rec.get("failure", 0))),
+                    "failure_key_b": int(
+                        rec.get("failure_key_b", rec.get("failure", 0))
+                    ),
                     "timeout": int(rec.get("timeout", 0)),
                     "failure": int(rec.get("failure", 0)),
                     "first_close": int(rec.get("first_close", 0)),
@@ -467,10 +489,14 @@ def _format_summary_markdown(
 
     lines.extend(["", "## Chronological Run Log", ""])
     if include_date_col:
-        lines.append("| Date | Run | Model | Cams | Prompt(s) | Result | Fail (b/to) | FC | Status | Note |")
+        lines.append(
+            "| Date | Run | Model | Cams | Prompt(s) | Result | Fail (b/to) | FC | Status | Note |"
+        )
         lines.append("|---|---|---|---|---|---|---|---|---|---|")
     else:
-        lines.append("| Time | Run | Model | Cams | Prompt(s) | Result | Fail (b/to) | FC | Status | Note |")
+        lines.append(
+            "| Time | Run | Model | Cams | Prompt(s) | Result | Fail (b/to) | FC | Status | Note |"
+        )
         lines.append("|---|---|---|---|---|---|---|---|---|---|")
 
     if not records:
@@ -487,7 +513,10 @@ def _format_summary_markdown(
             prompts = list((rec.get("by_prompt") or {}).keys()) or [rec["prompt"]]
             prompt_str = " / ".join(prompts)
             note = str(rec.get("note") or "-").strip() or "-"
-            status = str(rec.get("status") or ("done" if rec.get("exit_code") == 0 else "stopped"))
+            status = str(
+                rec.get("status")
+                or ("done" if rec.get("exit_code") == 0 else "stopped")
+            )
             first_col = rec["date"] if include_date_col else rec["timestamp"][11:19]
             cam_label = _format_cam_label(int(rec["cams"]), rec.get("blackout_cameras"))
             lines.append(
@@ -499,7 +528,9 @@ def _format_summary_markdown(
     return "\n".join(lines)
 
 
-def regenerate_reports(eval_root: Path, target_date: str | None = None) -> tuple[str, str]:
+def regenerate_reports(
+    eval_root: Path, target_date: str | None = None
+) -> tuple[str, str]:
     """Regenerate DAY_SUMMARY.md (for target_date or all dates) and global SUMMARY.md."""
     date_dirs = sorted(
         p for p in eval_root.iterdir() if p.is_dir() and _DATE_DIR_RE.match(p.name)
@@ -610,10 +641,13 @@ def _persist_run_state(
     meta["exit_code"] = exit_code
     meta["interrupted"] = interrupted
     meta["status"] = status
-    _atomic_write(run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write(
+        run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n"
+    )
     _atomic_write(
         run_dir / "trials.json",
-        json.dumps({"summary": summary, "trials": trials}, indent=2, ensure_ascii=False) + "\n",
+        json.dumps({"summary": summary, "trials": trials}, indent=2, ensure_ascii=False)
+        + "\n",
     )
     record = _make_record(meta, summary, exit_code, status)
     _upsert_run_record(day_dir / "runs.jsonl", record)
@@ -681,22 +715,38 @@ def cmd_cache(paths: dict[str, Path], queries: list[str]) -> None:
         model_dir = resolve_model(q, paths["models_dir"])
         src_weights = model_dir / "actor/model_state_dict/full_weights.pt"
         if not src_weights.is_file():
-            print(f"[cache] SKIP {model_dir.name}: no actor/model_state_dict/full_weights.pt", flush=True)
+            print(
+                f"[cache] SKIP {model_dir.name}: no actor/model_state_dict/full_weights.pt",
+                flush=True,
+            )
             continue
         cache_dir = NVME_CACHE_ROOT / model_dir.name
         dst_weights = cache_dir / "actor/model_state_dict/full_weights.pt"
         ready = cache_dir / ".READY"
         src_size = src_weights.stat().st_size
-        if ready.is_file() and dst_weights.is_file() and dst_weights.stat().st_size == src_size:
-            print(f"[cache] HIT  {model_dir.name} ({src_size / 1e9:.2f} GB already on NVMe)", flush=True)
-            continue
         if (
-            model_dir.resolve() == cache_dir.resolve()
-            or (dst_weights.exists() and src_weights.resolve() == dst_weights.resolve())
+            ready.is_file()
+            and dst_weights.is_file()
+            and dst_weights.stat().st_size == src_size
+        ):
+            print(
+                f"[cache] HIT  {model_dir.name} ({src_size / 1e9:.2f} GB already on NVMe)",
+                flush=True,
+            )
+            continue
+        if model_dir.resolve() == cache_dir.resolve() or (
+            dst_weights.exists() and src_weights.resolve() == dst_weights.resolve()
         ):
             _atomic_write(
                 ready,
-                json.dumps({"model_name": model_dir.name, "size": src_size, "source": str(src_weights)}) + "\n",
+                json.dumps(
+                    {
+                        "model_name": model_dir.name,
+                        "size": src_size,
+                        "source": str(src_weights),
+                    }
+                )
+                + "\n",
             )
             print(
                 f"[cache] HIT  {model_dir.name} ({src_size / 1e9:.2f} GB already NVMe-backed symlink)",
@@ -727,17 +777,32 @@ def cmd_cache(paths: dict[str, Path], queries: list[str]) -> None:
                 shutil.rmtree(link_dst)
             link_dst.symlink_to(item)
         tmp_dst = dst_weights.with_suffix(".pt.tmp")
-        print(f"[cache] COPY {model_dir.name} ({src_size / 1e9:.2f} GB -> {dst_weights})...", flush=True)
+        print(
+            f"[cache] COPY {model_dir.name} ({src_size / 1e9:.2f} GB -> {dst_weights})...",
+            flush=True,
+        )
         shutil.copyfile(src_weights, tmp_dst)
-        assert tmp_dst.stat().st_size == src_size, f"Size mismatch copying {model_dir.name}"
+        assert tmp_dst.stat().st_size == src_size, (
+            f"Size mismatch copying {model_dir.name}"
+        )
         os.replace(tmp_dst, dst_weights)
         _atomic_write(
             ready,
-            json.dumps({"model_name": model_dir.name, "size": src_size, "source": str(src_weights)}) + "\n",
+            json.dumps(
+                {
+                    "model_name": model_dir.name,
+                    "size": src_size,
+                    "source": str(src_weights),
+                }
+            )
+            + "\n",
         )
         dt_s = time.monotonic() - t0
         mb_s = (src_size / 1e6) / max(dt_s, 1e-3)
-        print(f"[cache] DONE {model_dir.name} in {dt_s:.1f}s ({mb_s:.0f} MB/s)", flush=True)
+        print(
+            f"[cache] DONE {model_dir.name} in {dt_s:.1f}s ({mb_s:.0f} MB/s)",
+            flush=True,
+        )
 
 
 def cmd_list(paths: dict[str, Path]) -> None:
@@ -756,7 +821,9 @@ def cmd_list(paths: dict[str, Path]) -> None:
 def cmd_prompt(paths: dict[str, Path], text: str) -> None:
     updated = write_live_prompt(paths["prompt_file"], text)
     print(f"Updated live prompt ({paths['prompt_file']}): {updated}")
-    print("Takes effect automatically on the next trial when pressing 'a' (no weight reload needed).")
+    print(
+        "Takes effect automatically on the next trial when pressing 'a' (no weight reload needed)."
+    )
 
 
 def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
@@ -829,37 +896,45 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
             f"++cluster.node_groups.0.hardware.configs.0.end_effector_config.move_force={gf:.4g}"
         )
     if args.chunk != 8:
-        cmd.extend([
-            f"rollout.model.num_action_chunks={args.chunk}",
-            f"rollout.model.openpi.action_chunk={args.chunk}",
-        ])
+        cmd.extend(
+            [
+                f"rollout.model.num_action_chunks={args.chunk}",
+                f"rollout.model.openpi.action_chunk={args.chunk}",
+            ]
+        )
     if args.no_video:
         cmd.append("env.eval.video_cfg.save_video=false")
 
     env = build_eval_env(paths, run_dir)
     if args.dry_run:
-        print(json.dumps({
-            "run_id": run_id,
-            "run_dir": str(run_dir),
-            "repo_dir": str(paths["repo_dir"]),
-            "model_dir": str(model_dir),
-            "model_short": model_short,
-            "cams": args.cams,
-            "blackout_cameras": blackout_cameras,
-            "fr3_setup": fr3_setup,
-            "prompt": prompt_text,
-            "prompt_file": str(paths["prompt_file"]),
-            "trials": args.trials,
-            "action_chunk": args.chunk,
-            "max_steps": max_steps,
-            "gripper_force": args.gripper_force,
-            "note": args.note,
-            "RLINF_LOG_DIR": env["RLINF_LOG_DIR"],
-            "PYTHONPATH": env["PYTHONPATH"],
-            "OPENPI_DATA_HOME": env["OPENPI_DATA_HOME"],
-            "PATH_head": env["PATH"].split(":")[0],
-            "cmd": cmd,
-        }, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "run_dir": str(run_dir),
+                    "repo_dir": str(paths["repo_dir"]),
+                    "model_dir": str(model_dir),
+                    "model_short": model_short,
+                    "cams": args.cams,
+                    "blackout_cameras": blackout_cameras,
+                    "fr3_setup": fr3_setup,
+                    "prompt": prompt_text,
+                    "prompt_file": str(paths["prompt_file"]),
+                    "trials": args.trials,
+                    "action_chunk": args.chunk,
+                    "max_steps": max_steps,
+                    "gripper_force": args.gripper_force,
+                    "note": args.note,
+                    "RLINF_LOG_DIR": env["RLINF_LOG_DIR"],
+                    "PYTHONPATH": env["PYTHONPATH"],
+                    "OPENPI_DATA_HOME": env["OPENPI_DATA_HOME"],
+                    "PATH_head": env["PATH"].split(":")[0],
+                    "cmd": cmd,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -901,12 +976,16 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
         "interrupted": False,
         "status": "running",
     }
-    _atomic_write(run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write(
+        run_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n"
+    )
 
     blackout_str = f" | BLACKOUT={blackout_cameras}" if blackout_cameras else ""
     print(
         f"[eval_fr3] Starting {run_id}\n"
-        f"  model : {model_short} ({model_dir.name})" + (" [NVMe cache HIT]" if using_nvme else " [HDD]") + "\n"
+        f"  model : {model_short} ({model_dir.name})"
+        + (" [NVMe cache HIT]" if using_nvme else " [HDD]")
+        + "\n"
         f"  cams  : {args.cams}cam ({fr3_setup}) | trials: {args.trials} | max_steps: {max_steps} (chunk={args.chunk}){blackout_str}\n"
         f"  prompt: {prompt_text}  (hot file: {paths['prompt_file']})\n"
         f"  dir   : {run_dir}",
@@ -989,7 +1068,10 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
                 line_buf.clear()
     except KeyboardInterrupt:
         interrupted = True
-        print("\n[eval_fr3] Ctrl-C received; stopping rollout cleanly and saving completed trials...", flush=True)
+        print(
+            "\n[eval_fr3] Ctrl-C received; stopping rollout cleanly and saving completed trials...",
+            flush=True,
+        )
         rc = _terminate_process_group(proc)
     finally:
         prev_int = signal.getsignal(signal.SIGINT)
@@ -1007,9 +1089,7 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
             # Re-parse the complete on-disk log so live + final are guaranteed consistent.
             final_trials = parse_eval_log(log_path, prompt_text)
             final_status = (
-                "interrupted"
-                if interrupted
-                else ("done" if rc == 0 else f"err({rc})")
+                "interrupted" if interrupted else ("done" if rc == 0 else f"err({rc})")
             )
             _, day_md = _persist_run_state(
                 paths=paths,
@@ -1031,7 +1111,11 @@ def cmd_run(paths: dict[str, Path], args: argparse.Namespace) -> int:
 
 def cmd_note(paths: dict[str, Path], target: str, note_text: str) -> None:
     date_dirs = sorted(
-        (p for p in paths["eval_root"].iterdir() if p.is_dir() and _DATE_DIR_RE.match(p.name)),
+        (
+            p
+            for p in paths["eval_root"].iterdir()
+            if p.is_dir() and _DATE_DIR_RE.match(p.name)
+        ),
         reverse=True,
     )
     matched_date: str | None = None
@@ -1044,7 +1128,10 @@ def cmd_note(paths: dict[str, Path], target: str, note_text: str) -> None:
         if target == "latest":
             rec = recs[-1]
         else:
-            rec = next((r for r in recs if r["run_id"] == target or target in r["run_id"]), None)
+            rec = next(
+                (r for r in recs if r["run_id"] == target or target in r["run_id"]),
+                None,
+            )
         if rec is not None:
             rec["note"] = note_text
             _write_runs_jsonl(runs_jsonl, recs)
@@ -1052,7 +1139,9 @@ def cmd_note(paths: dict[str, Path], target: str, note_text: str) -> None:
             matched_run_dir = Path(rec["run_dir"])
             break
     if matched_date is None:
-        raise FileNotFoundError(f"No recorded run matching {target!r} under {paths['eval_root']}")
+        raise FileNotFoundError(
+            f"No recorded run matching {target!r} under {paths['eval_root']}"
+        )
     meta_path = matched_run_dir / "meta.json"
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1071,7 +1160,9 @@ def cmd_rebuild(
 ) -> None:
     """Rebuild trials.json, runs.jsonl, and SUMMARY.md from raw eval.log + meta.json."""
     date_dirs = sorted(
-        p for p in paths["eval_root"].iterdir() if p.is_dir() and _DATE_DIR_RE.match(p.name)
+        p
+        for p in paths["eval_root"].iterdir()
+        if p.is_dir() and _DATE_DIR_RE.match(p.name)
     )
     if target_date:
         date_dirs = [d for d in date_dirs if d.name == target_date]
@@ -1087,14 +1178,20 @@ def cmd_rebuild(
             prompt_text = str(meta.get("initial_prompt") or DEFAULT_PROMPT)
             trials = parse_eval_log(log_path, prompt_text)
             summary = summarize_trials(trials, prompt_text)
-            if not include_empty and summary["completed"] == 0 and summary["aborted"] == 0:
+            if (
+                not include_empty
+                and summary["completed"] == 0
+                and summary["aborted"] == 0
+            ):
                 continue
             ec = meta.get("exit_code")
             intr = bool(meta.get("interrupted", False))
             status = (
                 "interrupted"
                 if intr
-                else ("done" if ec == 0 else ("unknown" if ec is None else f"err({ec})"))
+                else (
+                    "done" if ec == 0 else ("unknown" if ec is None else f"err({ec})")
+                )
             )
             record = _make_record(meta, summary, ec, status)
             records.append(record)
@@ -1102,14 +1199,22 @@ def cmd_rebuild(
             if not dry_run:
                 _atomic_write(
                     run_dir / "trials.json",
-                    json.dumps({"summary": summary, "trials": trials}, indent=2, ensure_ascii=False) + "\n",
+                    json.dumps(
+                        {"summary": summary, "trials": trials},
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    + "\n",
                 )
         if not dry_run:
             if records:
                 _write_runs_jsonl(ddir / "runs.jsonl", records)
             elif (ddir / "runs.jsonl").is_file():
                 (ddir / "runs.jsonl").unlink()
-        print(f"[rebuild] {ddir.name}: {len(records)} runs" + (" (dry-run)" if dry_run else ""))
+        print(
+            f"[rebuild] {ddir.name}: {len(records)} runs"
+            + (" (dry-run)" if dry_run else "")
+        )
     if not dry_run:
         regenerate_reports(paths["eval_root"], None)
     print(f"[rebuild] Total runs processed: {total_rebuilt}")
@@ -1168,8 +1273,12 @@ finally:
 """
 
 
-def cmd_home(paths: dict[str, Path], setup_name: str, no_open: bool, dry_run: bool) -> int:
-    setup_yaml = paths["repo_dir"] / "evaluations/realworld/fr3_setup" / f"{setup_name}.yaml"
+def cmd_home(
+    paths: dict[str, Path], setup_name: str, no_open: bool, dry_run: bool
+) -> int:
+    setup_yaml = (
+        paths["repo_dir"] / "evaluations/realworld/fr3_setup" / f"{setup_name}.yaml"
+    )
     if not setup_yaml.is_file():
         raise FileNotFoundError(f"Setup config not found: {setup_yaml}")
     venv_py = paths["base_dir"] / "runtime/venv/bin/python"
@@ -1198,7 +1307,9 @@ def _parse_bench_backends(raw: str) -> list[str]:
         raise ValueError("--backends must specify at least one attention backend")
     unknown = [b for b in backends if b not in VALID_BENCH_BACKENDS]
     if unknown:
-        raise ValueError(f"Unsupported attention backend(s): {unknown}; expected subset of {VALID_BENCH_BACKENDS}")
+        raise ValueError(
+            f"Unsupported attention backend(s): {unknown}; expected subset of {VALID_BENCH_BACKENDS}"
+        )
     return backends
 
 
@@ -1213,7 +1324,9 @@ def _parse_compile_modes(raw: str) -> list[bool]:
         elif tok in ("true", "1", "yes"):
             modes.append(True)
         else:
-            raise ValueError(f"Unsupported --compile-modes entry: {item!r} (expected false/true)")
+            raise ValueError(
+                f"Unsupported --compile-modes entry: {item!r} (expected false/true)"
+            )
     if not modes:
         raise ValueError("--compile-modes must specify at least one mode (false/true)")
     return modes
@@ -1230,9 +1343,9 @@ def _run_offline_backend_bench(
     prompt_text: str,
 ) -> dict[str, Any]:
     import hydra
-    from hydra.core.global_hydra import GlobalHydra
     import numpy as np
     import torch
+    from hydra.core.global_hydra import GlobalHydra
 
     repo_dir = paths["repo_dir"]
     if str(repo_dir) not in sys.path:
@@ -1249,8 +1362,12 @@ def _run_offline_backend_bench(
     cfg_dir = str(repo_dir / "evaluations/realworld")
     rng = np.random.default_rng(42)
     main_img = torch.from_numpy(rng.integers(0, 255, (1, 360, 640, 3), dtype=np.uint8))
-    extra_img = torch.from_numpy(rng.integers(0, 255, (1, cams - 1, 360, 640, 3), dtype=np.uint8))
-    state = torch.tensor([[0.0, -0.7, 0.0, -2.35619, 0.0, 1.57079, 0.0, 0.084]], dtype=torch.float32)
+    extra_img = torch.from_numpy(
+        rng.integers(0, 255, (1, cams - 1, 360, 640, 3), dtype=np.uint8)
+    )
+    state = torch.tensor(
+        [[0.0, -0.7, 0.0, -2.35619, 0.0, 1.57079, 0.0, 0.084]], dtype=torch.float32
+    )
     env_obs = {
         "main_images": main_img,
         "extra_view_images": extra_img,
@@ -1293,15 +1410,21 @@ def _run_offline_backend_bench(
             torch.cuda.synchronize()
             load_s = time.perf_counter() - t_load
 
-            def _step() -> np.ndarray:
+            def _step(active_model: Any) -> np.ndarray:
                 torch.manual_seed(1234)
                 torch.cuda.manual_seed_all(1234)
                 with torch.inference_mode():
-                    out, _ = model.predict_action_batch(env_obs=env_obs, mode="eval")
-                return out.copy() if isinstance(out, np.ndarray) else out.detach().cpu().numpy()
+                    out, _ = active_model.predict_action_batch(
+                        env_obs=env_obs, mode="eval"
+                    )
+                return (
+                    out.copy()
+                    if isinstance(out, np.ndarray)
+                    else out.detach().cpu().numpy()
+                )
 
             for _ in range(warmup):
-                _ = _step()
+                _ = _step(model)
             torch.cuda.synchronize()
 
             lat_ms: list[float] = []
@@ -1309,7 +1432,7 @@ def _run_offline_backend_bench(
             for idx in range(iters):
                 torch.cuda.synchronize()
                 t0 = time.perf_counter()
-                act = _step()
+                act = _step(model)
                 torch.cuda.synchronize()
                 lat_ms.append((time.perf_counter() - t0) * 1000.0)
                 if idx == 0:
@@ -1379,7 +1502,9 @@ def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
     if not args.in_venv and venv_py.is_file():
         env = build_eval_env(paths, paths["eval_root"])
         repo_str = str(paths["repo_dir"])
-        env["PYTHONPATH"] = f"{repo_str}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_str
+        env["PYTHONPATH"] = (
+            f"{repo_str}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_str
+        )
         cmd = [
             str(venv_py),
             str(Path(__file__).resolve()),
@@ -1420,26 +1545,56 @@ def cmd_bench(paths: dict[str, Path], args: argparse.Namespace) -> int:
 
 def cmd_report(paths: dict[str, Path], date_str: str | None, show_all: bool) -> None:
     target = date_str or dt.datetime.now().strftime("%Y-%m-%d")
-    day_md, global_md = regenerate_reports(paths["eval_root"], None if show_all else target)
+    day_md, global_md = regenerate_reports(
+        paths["eval_root"], None if show_all else target
+    )
     print(global_md if show_all else day_md)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--eval-root", type=Path, default=None, help="Override evaluations root dir")
+    parser.add_argument(
+        "--eval-root", type=Path, default=None, help="Override evaluations root dir"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List available checkpoints and current live prompt")
 
-    p_prompt = sub.add_parser("prompt", help="Hot-swap prompt for the next trial without reloading weights")
+    p_prompt = sub.add_parser(
+        "prompt", help="Hot-swap prompt for the next trial without reloading weights"
+    )
     p_prompt.add_argument("text", nargs="+", help="New prompt text")
 
-    p_run = sub.add_parser("run", help="Launch FR3 evaluation with live per-trial logging and summary aggregation")
-    p_run.add_argument("-m", "--model", required=True, help="Model index, exact name, or short alias (e.g. D-contcam-ep4)")
-    p_run.add_argument("-p", "--prompt", default=None, help="Task prompt (defaults to live prompt or green cube)")
-    p_run.add_argument("-n", "--trials", type=int, default=10, help="Number of trials (rollout_epoch)")
-    p_run.add_argument("--cams", type=int, choices=[2, 3], default=2, help="Number of cameras (2 or 3)")
-    p_run.add_argument("--chunk", type=int, default=8, choices=range(1, 9), metavar="{1..8}", help="Receding-horizon executed steps per H8 chunk (default: 8)")
+    p_run = sub.add_parser(
+        "run",
+        help="Launch FR3 evaluation with live per-trial logging and summary aggregation",
+    )
+    p_run.add_argument(
+        "-m",
+        "--model",
+        required=True,
+        help="Model index, exact name, or short alias (e.g. D-contcam-ep4)",
+    )
+    p_run.add_argument(
+        "-p",
+        "--prompt",
+        default=None,
+        help="Task prompt (defaults to live prompt or green cube)",
+    )
+    p_run.add_argument(
+        "-n", "--trials", type=int, default=10, help="Number of trials (rollout_epoch)"
+    )
+    p_run.add_argument(
+        "--cams", type=int, choices=[2, 3], default=2, help="Number of cameras (2 or 3)"
+    )
+    p_run.add_argument(
+        "--chunk",
+        type=int,
+        default=8,
+        choices=range(1, 9),
+        metavar="{1..8}",
+        help="Receding-horizon executed steps per H8 chunk (default: 8)",
+    )
     p_run.add_argument(
         "--max-steps",
         type=int,
@@ -1458,39 +1613,106 @@ def build_parser() -> argparse.ArgumentParser:
         help="Normalized Robotiq move force in [0.0, 1.0] (default: 0.10, gentle ~40 N; legacy was 0.50)",
     )
     p_run.add_argument("--note", default="", help="Optional test condition note")
-    p_run.add_argument("--no-video", action="store_true", help="Disable video recording")
-    p_run.add_argument("--dry-run", action="store_true", help="Print resolved command and env without executing")
+    p_run.add_argument(
+        "--no-video", action="store_true", help="Disable video recording"
+    )
+    p_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved command and env without executing",
+    )
 
-    p_note = sub.add_parser("note", help="Attach or update a note for a recorded run (or 'latest')")
+    p_note = sub.add_parser(
+        "note", help="Attach or update a note for a recorded run (or 'latest')"
+    )
     p_note.add_argument("target", help="Run ID (or substring / 'latest')")
     p_note.add_argument("text", nargs="+", help="Note text")
 
-    p_rep = sub.add_parser("report", help="Regenerate and print daily or cross-day summary table")
+    p_rep = sub.add_parser(
+        "report", help="Regenerate and print daily or cross-day summary table"
+    )
     p_rep.add_argument("--date", default=None, help="Date YYYY-MM-DD (default today)")
     p_rep.add_argument("--all", action="store_true", help="Print cross-day SUMMARY.md")
 
-    p_reb = sub.add_parser("rebuild", help="Rebuild trials.json, runs.jsonl, and summaries from raw eval.log files")
-    p_reb.add_argument("--date", default=None, help="Only rebuild one YYYY-MM-DD directory")
-    p_reb.add_argument("--include-empty", action="store_true", help="Also include 0-trial runs")
-    p_reb.add_argument("--dry-run", action="store_true", help="Count runs without modifying files")
+    p_reb = sub.add_parser(
+        "rebuild",
+        help="Rebuild trials.json, runs.jsonl, and summaries from raw eval.log files",
+    )
+    p_reb.add_argument(
+        "--date", default=None, help="Only rebuild one YYYY-MM-DD directory"
+    )
+    p_reb.add_argument(
+        "--include-empty", action="store_true", help="Also include 0-trial runs"
+    )
+    p_reb.add_argument(
+        "--dry-run", action="store_true", help="Count runs without modifying files"
+    )
 
-    p_cache = sub.add_parser("cache", help="Cache one or more models onto local NVMe SSD for fast loading")
-    p_cache.add_argument("models", nargs="+", help="Model indices, exact names, or short aliases")
+    p_cache = sub.add_parser(
+        "cache", help="Cache one or more models onto local NVMe SSD for fast loading"
+    )
+    p_cache.add_argument(
+        "models", nargs="+", help="Model indices, exact names, or short aliases"
+    )
 
-    p_home = sub.add_parser("home", help="Safely open gripper and reset FR3 arm to home joint pose")
-    p_home.add_argument("--setup", default="right_green_cube", help="Config name under fr3_setup/ (default right_green_cube)")
-    p_home.add_argument("--no-open", action="store_true", help="Skip opening gripper before joint reset")
-    p_home.add_argument("--dry-run", action="store_true", help="Print resolved FR3 target without moving hardware")
+    p_home = sub.add_parser(
+        "home", help="Safely open gripper and reset FR3 arm to home joint pose"
+    )
+    p_home.add_argument(
+        "--setup",
+        default="right_green_cube",
+        help="Config name under fr3_setup/ (default right_green_cube)",
+    )
+    p_home.add_argument(
+        "--no-open", action="store_true", help="Skip opening gripper before joint reset"
+    )
+    p_home.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved FR3 target without moving hardware",
+    )
 
-    p_bench = sub.add_parser("bench", help="Offline GPU latency & numerical parity benchmark across attention backends / compile modes (no robot motion)")
-    p_bench.add_argument("-m", "--model", required=True, help="Model index, exact name, or short alias")
-    p_bench.add_argument("--backends", default="eager", help="Comma-separated attention backends to compare (subset of eager,flash_attention_2,flash_attention_3)")
-    p_bench.add_argument("--compile-modes", default="false,true", help="Comma-separated torch_compile modes to compare (default: false,true)")
-    p_bench.add_argument("--cams", type=int, choices=[2, 3], default=2, help="Number of simulated cameras (2 or 3)")
-    p_bench.add_argument("--warmup", type=int, default=5, help="Warmup chunks per backend (default: 5)")
-    p_bench.add_argument("--iters", type=int, default=25, help="Timed chunks per backend (default: 25)")
-    p_bench.add_argument("-p", "--prompt", default=DEFAULT_PROMPT, help="Prompt string used for synthetic input")
-    p_bench.add_argument("--dry-run", action="store_true", help="Print resolved benchmark plan without loading weights")
+    p_bench = sub.add_parser(
+        "bench",
+        help="Offline GPU latency & numerical parity benchmark across attention backends / compile modes (no robot motion)",
+    )
+    p_bench.add_argument(
+        "-m", "--model", required=True, help="Model index, exact name, or short alias"
+    )
+    p_bench.add_argument(
+        "--backends",
+        default="eager",
+        help="Comma-separated attention backends to compare (subset of eager,flash_attention_2,flash_attention_3)",
+    )
+    p_bench.add_argument(
+        "--compile-modes",
+        default="false,true",
+        help="Comma-separated torch_compile modes to compare (default: false,true)",
+    )
+    p_bench.add_argument(
+        "--cams",
+        type=int,
+        choices=[2, 3],
+        default=2,
+        help="Number of simulated cameras (2 or 3)",
+    )
+    p_bench.add_argument(
+        "--warmup", type=int, default=5, help="Warmup chunks per backend (default: 5)"
+    )
+    p_bench.add_argument(
+        "--iters", type=int, default=25, help="Timed chunks per backend (default: 25)"
+    )
+    p_bench.add_argument(
+        "-p",
+        "--prompt",
+        default=DEFAULT_PROMPT,
+        help="Prompt string used for synthetic input",
+    )
+    p_bench.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved benchmark plan without loading weights",
+    )
     p_bench.add_argument("--in-venv", action="store_true", help=argparse.SUPPRESS)
     return parser
 

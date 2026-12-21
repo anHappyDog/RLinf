@@ -31,9 +31,10 @@ from rlinf.utils.logging import get_logger
 
 _LOGGER = get_logger()
 _CONFIG_CANDIDATES = ("actor/config.json", "config.json")
-_DEFAULT_MOGE2_PATH = "/mnt/public/daibo/models/MoGe-2-vitl-normal/model.pt"
+_DEFAULT_MOGE2_PATH = ""
 _DEFAULT_MOGE2_INPUT_HW = (252, 448)
 _DEFAULT_MOGE2_NUM_TOKENS = 768
+_UINT8_MAX = float(np.iinfo(np.uint8).max)
 _GEO_DIT_TYPES = frozenset({"geo_dit", "geodit", "geo_dit_policy", "geoditpolicy"})
 _NUM_RE = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 _BOX_RE = re.compile(
@@ -337,7 +338,7 @@ def _resize_rgb_batch(
     import torch.nn.functional as F
 
     if len({img.shape for img in rgb_list}) == 1:
-        arr = np.stack(rgb_list, axis=0).astype(np.float32) / 255.0
+        arr = np.stack(rgb_list, axis=0).astype(np.float32) / _UINT8_MAX
         tensor = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device)
         if tuple(tensor.shape[-2:]) != out_hw:
             tensor = F.interpolate(
@@ -351,7 +352,7 @@ def _resize_rgb_batch(
     items = []
     for img in rgb_list:
         t = (
-            torch.from_numpy(img.astype(np.float32) / 255.0)
+            torch.from_numpy(img.astype(np.float32) / _UINT8_MAX)
             .permute(2, 0, 1)
             .unsqueeze(0)
             .to(device)
@@ -469,6 +470,10 @@ def _load_moge2_model(
     compile_enabled: bool = True,
     pad_batch: int = 0,
 ) -> _MoGe2Runner:
+    if not str(model_path).strip():
+        raise ValueError(
+            "RLINF_MOGE2_MODEL_PATH must be set to the MoGe-2 checkpoint path."
+        )
     third_party = Path(
         os.environ.get("RLINF_THIRD_PARTY_DIR")
         or (Path(__file__).resolve().parents[3] / "third_party")

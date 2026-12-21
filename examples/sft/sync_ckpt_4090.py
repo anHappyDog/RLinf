@@ -11,39 +11,49 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timezone
 import gc
 import hashlib
 import json
 import logging
 import os
-from pathlib import Path, PurePosixPath
 import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 DEFAULT_BASE_DIR = Path("/mnt/public/daibo")
-DEFAULT_NXB_BASE_SAFETENSORS = DEFAULT_BASE_DIR / "models/pi05_base_official_h16/model.safetensors"
-DEFAULT_4090_BASE_SAFETENSORS = Path("/home/infini/daibo/models/pi05_base_pytorch/model.safetensors")
+DEFAULT_NXB_BASE_SAFETENSORS = (
+    DEFAULT_BASE_DIR / "models/pi05_base_official_h16/model.safetensors"
+)
+DEFAULT_4090_BASE_SAFETENSORS = Path(
+    "/home/infini/daibo/models/pi05_base_pytorch/model.safetensors"
+)
 DEFAULT_4090_NVME_ROOT = Path("/var/tmp/fr3_models_nvme")
 DEFAULT_4090_HOME_MODELS_ROOT = Path("/home/infini/daibo/pickup/models")
 DEFAULT_4090_EVAL_FR3 = Path("/home/infini/daibo/pickup/evaluations/eval_fr3.py")
 
 DEFAULT_BJD_HOST = "root@117.74.66.77"
 DEFAULT_BJD_PORTS = (40723, 44021, 43034)
-DEFAULT_BJD_PYTHON = "/mnt/public/daibo/runtime/franka_sft_official_20261106/venv/bin/python"
-DEFAULT_NXB_PYTHON = "/mnt/public/daibo/runtime/franka_sft_official_20261106/venv/bin/python"
+DEFAULT_BJD_PYTHON = (
+    "/mnt/public/daibo/runtime/franka_sft_official_20261106/venv/bin/python"
+)
+DEFAULT_NXB_PYTHON = (
+    "/mnt/public/daibo/runtime/franka_sft_official_20261106/venv/bin/python"
+)
 DEFAULT_4090_PYTHON = "/home/infini/daibo/runtime/venv/bin/python"
 DEFAULT_4090_SSH_HOST = "infini@127.0.0.1"
 DEFAULT_4090_SSH_PORT = 2222
 DEFAULT_4090_STAGE_ROOT = PurePosixPath("/var/tmp/.ckpt_4090_sync")
-DEFAULT_BJD_STAGE_ROOT = PurePosixPath("/mnt/public/daibo/pickup/models/.delta_sync_stage")
+DEFAULT_BJD_STAGE_ROOT = PurePosixPath(
+    "/mnt/public/daibo/pickup/models/.delta_sync_stage"
+)
 DEFAULT_LOCAL_WORK_DIR = Path("/mnt/public/daibo/pickup/models/.delta_sync_work")
 
 SPARSE_MIN_NUMEL = 10_000_000
@@ -114,7 +124,15 @@ def _import_ml_deps() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
     )
     from rlinf.utils.ckpt_convertor.openpi._core import as_state_dict
 
-    return np, safetensors.torch, torch, zstd, _convert_official_openpi_keys, _normalize_state_dict, as_state_dict
+    return (
+        np,
+        safetensors.torch,
+        torch,
+        zstd,
+        _convert_official_openpi_keys,
+        _normalize_state_dict,
+        as_state_dict,
+    )
 
 
 def _dtype_map(torch: Any) -> dict[str, Any]:
@@ -130,17 +148,23 @@ def _dtype_map(torch: Any) -> dict[str, Any]:
 
 
 def tensor_sha256(t: Any, torch: Any) -> str:
-    return hashlib.sha256(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+    return hashlib.sha256(
+        t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    ).hexdigest()
 
 
-def load_base_sd(path: Path, st_torch: Any, convert_keys: Any, norm_sd: Any) -> dict[str, Any]:
+def load_base_sd(
+    path: Path, st_torch: Any, convert_keys: Any, norm_sd: Any
+) -> dict[str, Any]:
     raw = st_torch.load_file(str(path), device="cpu")
     sd = convert_keys(norm_sd(raw), str(path))
     del raw
     return sd
 
 
-def load_pt_sd(path: Path, torch: Any, as_state_dict: Any, *, mmap: bool = False) -> dict[str, Any]:
+def load_pt_sd(
+    path: Path, torch: Any, as_state_dict: Any, *, mmap: bool = False
+) -> dict[str, Any]:
     if mmap:
         raw = torch.load(str(path), map_location="cpu", weights_only=True, mmap=True)
     else:
@@ -189,16 +213,28 @@ def encode_tensor_lossless(
             if changed == 0:
                 return {"enc": "base_identical"}, raw_bytes, 0
             if changed < t_cpu.shape[0] * SPARSE_MAX_ROW_FRAC:
-                indices = torch.nonzero(row_diff, as_tuple=False).squeeze(1).to(dtype=torch.int32).contiguous()
+                indices = (
+                    torch.nonzero(row_diff, as_tuple=False)
+                    .squeeze(1)
+                    .to(dtype=torch.int32)
+                    .contiguous()
+                )
                 rows = t_cpu.index_select(0, indices.to(dtype=torch.int64)).contiguous()
-                enc_bytes = indices.numel() * indices.element_size() + rows.numel() * rows.element_size()
-                return {
-                    "enc": "sparse_rows",
-                    "indices": indices,
-                    "rows": rows,
-                    "shape": list(t_cpu.shape),
-                    "dtype": str(t_cpu.dtype),
-                }, raw_bytes, enc_bytes
+                enc_bytes = (
+                    indices.numel() * indices.element_size()
+                    + rows.numel() * rows.element_size()
+                )
+                return (
+                    {
+                        "enc": "sparse_rows",
+                        "indices": indices,
+                        "rows": rows,
+                        "shape": list(t_cpu.shape),
+                        "dtype": str(t_cpu.dtype),
+                    },
+                    raw_bytes,
+                    enc_bytes,
+                )
 
         elem_size = t_cpu.element_size()
         if raw_bytes >= SHUF_MIN_BYTES and elem_size > 1:
@@ -215,13 +251,17 @@ def encode_tensor_lossless(
                 enc_name = "shuf_xor_zlib_u8"
             if len(comp) < int(raw_bytes * 0.96):
                 z_tensor = torch.from_numpy(np.frombuffer(comp, dtype=np.uint8).copy())
-                return {
-                    "enc": enc_name,
-                    "z_u8": z_tensor,
-                    "elem_size": elem_size,
-                    "shape": list(t_cpu.shape),
-                    "dtype": str(t_cpu.dtype),
-                }, raw_bytes, len(comp)
+                return (
+                    {
+                        "enc": enc_name,
+                        "z_u8": z_tensor,
+                        "elem_size": elem_size,
+                        "shape": list(t_cpu.shape),
+                        "dtype": str(t_cpu.dtype),
+                    },
+                    raw_bytes,
+                    len(comp),
+                )
 
     return {"enc": "raw", "t": t_cpu.clone()}, raw_bytes, raw_bytes
 
@@ -266,11 +306,15 @@ def decode_tensor_lossless(
                 raise RuntimeError("zstandard is required to decode shuf_xor_zstd_u8")
             z_t = entry["z_u8"]
             assert isinstance(z_t, torch.Tensor)
-            shuf_bytes = zstd.ZstdDecompressor().decompress(z_t.detach().cpu().contiguous().numpy().tobytes())
+            shuf_bytes = zstd.ZstdDecompressor().decompress(
+                z_t.detach().cpu().contiguous().numpy().tobytes()
+            )
         elif enc == "shuf_xor_zlib_u8":
             z_t = entry["z_u8"]
             assert isinstance(z_t, torch.Tensor)
-            shuf_bytes = zlib.decompress(z_t.detach().cpu().contiguous().numpy().tobytes())
+            shuf_bytes = zlib.decompress(
+                z_t.detach().cpu().contiguous().numpy().tobytes()
+            )
         else:
             z = entry["z"]
             assert isinstance(z, (bytes, bytearray))
@@ -281,9 +325,16 @@ def decode_tensor_lossless(
         t_b = t_base_ref.detach().cpu().to(dtype=target_dtype).contiguous()
         base_u8 = t_b.view(torch.uint8).numpy().reshape(-1)
         if xor_u8.size != base_u8.size:
-            raise AssertionError(f"Decoded byte length {xor_u8.size} != base {base_u8.size}")
+            raise AssertionError(
+                f"Decoded byte length {xor_u8.size} != base {base_u8.size}"
+            )
         restored_u8 = np.bitwise_xor(xor_u8, base_u8)
-        return torch.from_numpy(restored_u8.copy()).view(target_dtype).reshape(target_shape).contiguous()
+        return (
+            torch.from_numpy(restored_u8.copy())
+            .view(target_dtype)
+            .reshape(target_shape)
+            .contiguous()
+        )
 
     raise ValueError(f"Unsupported tensor encoding: {enc!r}")
 
@@ -326,9 +377,13 @@ def pack_checkpoint(
         try:
             cc_payload = json.loads(cc_src.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Invalid CHECKPOINT_COMPLETE.json in {ckpt_dir}: {exc}") from exc
+            raise ValueError(
+                f"Invalid CHECKPOINT_COMPLETE.json in {ckpt_dir}: {exc}"
+            ) from exc
         if not _is_valid_complete_payload(cc_payload):
-            raise ValueError(f"Malformed CHECKPOINT_COMPLETE.json in {ckpt_dir}: {cc_payload!r}")
+            raise ValueError(
+                f"Malformed CHECKPOINT_COMPLETE.json in {ckpt_dir}: {cc_payload!r}"
+            )
 
     if pack_already_verified(out_dir):
         print(f"[pack] Already verified: {out_dir}", flush=True)
@@ -339,10 +394,15 @@ def pack_checkpoint(
     weights_path = ckpt_dir / "actor/model_state_dict/full_weights.pt"
     if not weights_path.is_file():
         raise FileNotFoundError(f"Missing weights file: {weights_path}")
-    print(f"[pack] Packing {dest_name} from {ckpt_dir} (ref={ref_vlm_pt}, zstd={zstd is not None})", flush=True)
+    print(
+        f"[pack] Packing {dest_name} from {ckpt_dir} (ref={ref_vlm_pt}, zstd={zstd is not None})",
+        flush=True,
+    )
 
     sd_base = load_base_sd(base_safetensors, st_torch, convert_keys, norm_sd)
-    sd_ref = load_pt_sd(ref_vlm_pt, torch, as_state_dict) if ref_vlm_pt is not None else None
+    sd_ref = (
+        load_pt_sd(ref_vlm_pt, torch, as_state_dict) if ref_vlm_pt is not None else None
+    )
     target_sd = load_pt_sd(weights_path, torch, as_state_dict)
     all_keys_order = list(target_sd.keys())
 
@@ -351,9 +411,15 @@ def pack_checkpoint(
             f"Key mismatch between target ({len(all_keys_order)}) and base ({len(sd_base)}) for {ckpt_dir}"
         )
 
-    def _work(k: str) -> tuple[str, dict[str, object], str, dict[str, object] | None, int, int]:
-        t_tgt = target_sd[k]
-        t_b = sd_base[k].to(dtype=t_tgt.dtype)
+    def _work(
+        k: str,
+        *,
+        _target_sd: dict[str, Any] = target_sd,
+        _sd_base: dict[str, Any] = sd_base,
+        _sd_ref: dict[str, Any] | None = sd_ref,
+    ) -> tuple[str, dict[str, object], str, dict[str, object] | None, int, int]:
+        t_tgt = _target_sd[k]
+        t_b = _sd_base[k].to(dtype=t_tgt.dtype)
         meta = {
             "sha256": tensor_sha256(t_tgt, torch),
             "shape": list(t_tgt.shape),
@@ -361,11 +427,13 @@ def pack_checkpoint(
         }
         if t_tgt.shape == t_b.shape and torch.equal(t_tgt, t_b):
             return k, meta, "frozen_base", None, 0, 0
-        if sd_ref is not None and k in sd_ref:
-            t_r = sd_ref[k].to(dtype=t_tgt.dtype)
+        if _sd_ref is not None and k in _sd_ref:
+            t_r = _sd_ref[k].to(dtype=t_tgt.dtype)
             if t_tgt.shape == t_r.shape and torch.equal(t_tgt, t_r):
                 return k, meta, "frozen_ref", None, 0, 0
-        entry, raw_b, enc_b = encode_tensor_lossless(t_tgt, t_b, np=np, torch=torch, zstd=zstd)
+        entry, raw_b, enc_b = encode_tensor_lossless(
+            t_tgt, t_b, np=np, torch=torch, zstd=zstd
+        )
         if entry.get("enc") == "base_identical":
             return k, meta, "frozen_base", None, 0, 0
         return k, meta, "delta", entry, raw_b, enc_b
@@ -394,6 +462,7 @@ def pack_checkpoint(
                 delta_keys.append(k)
                 enc = str(entry["enc"])
                 enc_counts[enc] = enc_counts.get(enc, 0) + 1
+    del _work
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = out_dir.parent / f".{out_dir.name}.tmp.{os.getpid()}.{time.time_ns()}"
@@ -409,7 +478,9 @@ def pack_checkpoint(
             shutil.copy2(cc_src, tmp_dir / "CHECKPOINT_COMPLETE.json")
         else:
             receipt = {"completed_at": now_utc(), "actor_path": str(ckpt_dir / "actor")}
-            (tmp_dir / "CHECKPOINT_COMPLETE.json").write_text(json.dumps(receipt, indent=2) + "\n")
+            (tmp_dir / "CHECKPOINT_COMPLETE.json").write_text(
+                json.dumps(receipt, indent=2) + "\n"
+            )
 
         asset_hashes: dict[str, str] = {}
         for fname in ("canonical_qtarget.json", "train_config.pkl"):
@@ -477,9 +548,13 @@ def verify_eval_fr3_nvme(dest_name: str, eval_fr3_script: Path) -> str:
     )
     matched = [ln.strip() for ln in res.stdout.splitlines() if f"({dest_name})" in ln]
     if not matched:
-        raise AssertionError(f"Published model {dest_name} not visible in {eval_fr3_script} list")
+        raise AssertionError(
+            f"Published model {dest_name} not visible in {eval_fr3_script} list"
+        )
     if "[NVMe]" not in matched[0]:
-        raise AssertionError(f"Published model {dest_name} missing [NVMe] tag: {matched[0]}")
+        raise AssertionError(
+            f"Published model {dest_name} missing [NVMe] tag: {matched[0]}"
+        )
     print(f"[nvme] eval_fr3.py list confirmed: {matched[0]}", flush=True)
     return matched[0]
 
@@ -495,21 +570,32 @@ def assemble_to_nvme(
     skip_eval_fr3_check: bool = False,
 ) -> dict[str, object]:
     t0 = time.monotonic()
-    subprocess.run(["sha256sum", "-c", "DELTA_SHA256SUMS"], cwd=str(pack_dir), check=True)
+    subprocess.run(
+        ["sha256sum", "-c", "DELTA_SHA256SUMS"], cwd=str(pack_dir), check=True
+    )
     manifest = json.loads((pack_dir / "manifest.json").read_text())
     if manifest.get("format") != PACK_FORMAT:
-        raise ValueError(f"Unexpected pack format: {manifest.get('format')!r} (expected {PACK_FORMAT!r})")
+        raise ValueError(
+            f"Unexpected pack format: {manifest.get('format')!r} (expected {PACK_FORMAT!r})"
+        )
 
     dest_name = str(manifest["dest_name"])
     nvme_dir = nvme_root / dest_name
     home_dir = home_models_root / dest_name
 
-    if nvme_dir.exists() and (nvme_dir / ".READY").is_file() and home_dir.exists() and (home_dir / "SHA256SUMS").is_file():
+    if (
+        nvme_dir.exists()
+        and (nvme_dir / ".READY").is_file()
+        and home_dir.exists()
+        and (home_dir / "SHA256SUMS").is_file()
+    ):
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_dir), check=True)
         payload = json.loads((nvme_dir / ".READY").read_text())
         if not skip_eval_fr3_check:
             payload["eval_fr3_line"] = verify_eval_fr3_nvme(dest_name, eval_fr3_script)
-        print(f"[assemble] Already published & verified on NVMe: {dest_name}", flush=True)
+        print(
+            f"[assemble] Already published & verified on NVMe: {dest_name}", flush=True
+        )
         print(f"RESULT_JSON:{json.dumps(payload)}", flush=True)
         return payload
 
@@ -517,30 +603,49 @@ def assemble_to_nvme(
     dtype_map = _dtype_map(torch)
 
     t_load = time.monotonic()
-    print(f"[assemble] Loading base={base_safetensors}, ref={ref_vlm_pt}, pack={pack_dir}", flush=True)
+    print(
+        f"[assemble] Loading base={base_safetensors}, ref={ref_vlm_pt}, pack={pack_dir}",
+        flush=True,
+    )
     sd_base = load_base_sd(base_safetensors, st_torch, convert_keys, norm_sd)
-    sd_ref = load_pt_sd(ref_vlm_pt, torch, as_state_dict) if ref_vlm_pt is not None else None
-    delta_sd = torch.load(str(pack_dir / "delta_weights.pt"), map_location="cpu", weights_only=False)
+    sd_ref = (
+        load_pt_sd(ref_vlm_pt, torch, as_state_dict) if ref_vlm_pt is not None else None
+    )
+    delta_sd = torch.load(
+        str(pack_dir / "delta_weights.pt"), map_location="cpu", weights_only=False
+    )
     print(f"[assemble] Loaded inputs in {time.monotonic() - t_load:.2f}s", flush=True)
 
     all_keys_order: list[str] = manifest["all_keys_order"]
     frozen_ref_set = set(manifest["frozen_ref_keys"])
     key_hashes: dict[str, dict[str, object]] = manifest["key_hashes"]
 
-    def _reconstruct(k: str) -> tuple[str, Any, str | None]:
+    def _reconstruct(
+        k: str,
+        *,
+        _delta_sd: dict[str, Any] = delta_sd,
+        _sd_base: dict[str, Any] = sd_base,
+        _sd_ref: dict[str, Any] | None = sd_ref,
+    ) -> tuple[str, Any, str | None]:
         meta = key_hashes[k]
         target_dtype = dtype_map[str(meta["dtype"])]
         target_shape = list(meta["shape"])
-        if k in delta_sd:
+        if k in _delta_sd:
             t_out = decode_tensor_lossless(
-                delta_sd[k], sd_base.get(k), target_dtype, target_shape, np=np, torch=torch, zstd=zstd
+                _delta_sd[k],
+                _sd_base.get(k),
+                target_dtype,
+                target_shape,
+                np=np,
+                torch=torch,
+                zstd=zstd,
             )
         elif k in frozen_ref_set:
-            if sd_ref is None:
+            if _sd_ref is None:
                 raise RuntimeError(f"Key {k} requires --ref-vlm-pt")
-            t_out = sd_ref[k].to(dtype=target_dtype).contiguous().clone()
+            t_out = _sd_ref[k].to(dtype=target_dtype).contiguous().clone()
         else:
-            t_out = sd_base[k].to(dtype=target_dtype).contiguous().clone()
+            t_out = _sd_base[k].to(dtype=target_dtype).contiguous().clone()
 
         got_hash = tensor_sha256(t_out, torch)
         ok = (
@@ -563,6 +668,7 @@ def assemble_to_nvme(
             if err is not None:
                 mismatches.append(err)
             sd_out[k] = t_out
+    del _reconstruct
 
     if mismatches:
         raise AssertionError(
@@ -570,7 +676,9 @@ def assemble_to_nvme(
             + "; ".join(mismatches[:10])
         )
     if len(sd_out) != int(manifest["total_keys"]):
-        raise AssertionError(f"Key count mismatch: {len(sd_out)} != {manifest['total_keys']}")
+        raise AssertionError(
+            f"Key count mismatch: {len(sd_out)} != {manifest['total_keys']}"
+        )
 
     print(
         f"[assemble] Verified {len(sd_out)}/{manifest['total_keys']} tensors BIT-EXACT for {dest_name} "
@@ -603,7 +711,9 @@ def assemble_to_nvme(
             got_asset_sha = file_sha256(nvme_assets / fname)
             exp_asset_sha = manifest["asset_file_sha256"][fname]
             if got_asset_sha != exp_asset_sha:
-                raise AssertionError(f"{fname} SHA256 mismatch: got={got_asset_sha} exp={exp_asset_sha}")
+                raise AssertionError(
+                    f"{fname} SHA256 mismatch: got={got_asset_sha} exp={exp_asset_sha}"
+                )
 
         pt_size = pt_nvme_staging.stat().st_size
         pt_file_sha = file_sha256(pt_nvme_staging)
@@ -620,13 +730,19 @@ def assemble_to_nvme(
         receipt = json.loads((pack_dir / "CHECKPOINT_COMPLETE.json").read_text())
         receipt["actor_path"] = str(nvme_dir / "actor")
         receipt["assembled_at"] = datetime.now(timezone.utc).isoformat()
-        receipt["verified_all_keys_sha256"] = f"{manifest['total_keys']}/{manifest['total_keys']}"
+        receipt["verified_all_keys_sha256"] = (
+            f"{manifest['total_keys']}/{manifest['total_keys']}"
+        )
         receipt["source_weights_file_sha256"] = manifest["source_weights_file_sha256"]
         receipt["assembled_weights_file_sha256"] = pt_file_sha
-        receipt["file_sha256_exact_match"] = pt_file_sha == manifest["source_weights_file_sha256"]
+        receipt["file_sha256_exact_match"] = (
+            pt_file_sha == manifest["source_weights_file_sha256"]
+        )
         receipt["canonical_qtarget_sha256"] = qtarget_sha
         receipt["weights_bytes"] = pt_size
-        (nvme_staging / "CHECKPOINT_COMPLETE.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        (nvme_staging / "CHECKPOINT_COMPLETE.json").write_text(
+            json.dumps(receipt, indent=2) + "\n"
+        )
 
         ready_payload: dict[str, object] = {
             "model_name": dest_name,
@@ -634,7 +750,8 @@ def assemble_to_nvme(
             "verified_all_keys_sha256": f"{manifest['total_keys']}/{manifest['total_keys']}",
             "source_weights_file_sha256": manifest["source_weights_file_sha256"],
             "assembled_weights_file_sha256": pt_file_sha,
-            "file_sha256_exact_match": pt_file_sha == manifest["source_weights_file_sha256"],
+            "file_sha256_exact_match": pt_file_sha
+            == manifest["source_weights_file_sha256"],
             "canonical_qtarget_sha256": qtarget_sha,
             "assembled_at": receipt["assembled_at"],
         }
@@ -653,15 +770,25 @@ def assemble_to_nvme(
         home_assets = home_staging / "actor/upstream_assets"
         home_assets.mkdir(parents=True, exist_ok=True)
         for fname in ("canonical_qtarget.json", "train_config.pkl"):
-            shutil.copy2(nvme_dir / "actor/upstream_assets" / fname, home_assets / fname)
+            shutil.copy2(
+                nvme_dir / "actor/upstream_assets" / fname, home_assets / fname
+            )
             got_home_sha = file_sha256(home_assets / fname)
             exp_asset_sha = manifest["asset_file_sha256"][fname]
             if got_home_sha != exp_asset_sha:
-                raise AssertionError(f"Home mirror {fname} SHA256 mismatch: got={got_home_sha} exp={exp_asset_sha}")
-        shutil.copy2(nvme_dir / "CHECKPOINT_COMPLETE.json", home_staging / "CHECKPOINT_COMPLETE.json")
+                raise AssertionError(
+                    f"Home mirror {fname} SHA256 mismatch: got={got_home_sha} exp={exp_asset_sha}"
+                )
+        shutil.copy2(
+            nvme_dir / "CHECKPOINT_COMPLETE.json",
+            home_staging / "CHECKPOINT_COMPLETE.json",
+        )
         shutil.copy2(nvme_dir / "SHA256SUMS", home_staging / "SHA256SUMS")
 
-        if home_pt_link.resolve() != nvme_pt_final.resolve() or home_pt_link.stat().st_size != pt_size:
+        if (
+            home_pt_link.resolve() != nvme_pt_final.resolve()
+            or home_pt_link.stat().st_size != pt_size
+        ):
             raise AssertionError(
                 f"Home symlink verification failed for {home_pt_link} -> {nvme_pt_final}"
             )
@@ -672,7 +799,9 @@ def assemble_to_nvme(
         raise
 
     if not skip_eval_fr3_check:
-        ready_payload["eval_fr3_line"] = verify_eval_fr3_nvme(dest_name, eval_fr3_script)
+        ready_payload["eval_fr3_line"] = verify_eval_fr3_nvme(
+            dest_name, eval_fr3_script
+        )
 
     print(
         f"[assemble] PUBLISHED_NVME {dest_name} ({pt_size / 1e9:.3f} GB, "
@@ -700,14 +829,29 @@ def build_retain_nvme(
     nvme_dst = nvme_root / dest_name
     home_dst = home_models_root / dest_name
 
-    if nvme_dst.exists() and (nvme_dst / ".READY").is_file() and home_dst.exists() and (home_dst / "SHA256SUMS").is_file():
+    if (
+        nvme_dst.exists()
+        and (nvme_dst / ".READY").is_file()
+        and home_dst.exists()
+        and (home_dst / "SHA256SUMS").is_file()
+    ):
         payload = json.loads((nvme_dst / ".READY").read_text())
         existing_alpha = payload.get("alpha")
-        if existing_alpha is not None and abs(float(existing_alpha) - float(alpha)) <= 1e-9:
-            subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_dst), check=True)
+        if (
+            existing_alpha is not None
+            and abs(float(existing_alpha) - float(alpha)) <= 1e-9
+        ):
+            subprocess.run(
+                ["sha256sum", "-c", "SHA256SUMS"], cwd=str(home_dst), check=True
+            )
             if not skip_eval_fr3_check:
-                payload["eval_fr3_line"] = verify_eval_fr3_nvme(dest_name, eval_fr3_script)
-            print(f"[build-retain] Already published & verified on NVMe: {dest_name} (alpha={alpha})", flush=True)
+                payload["eval_fr3_line"] = verify_eval_fr3_nvme(
+                    dest_name, eval_fr3_script
+                )
+            print(
+                f"[build-retain] Already published & verified on NVMe: {dest_name} (alpha={alpha})",
+                flush=True,
+            )
             print(f"RESULT_JSON:{json.dumps(payload)}", flush=True)
             return payload
         print(
@@ -761,12 +905,16 @@ def build_retain_nvme(
         if is_lm_only_key(k):
             n_mod += 1
             v_b = base_sd[k]
-            merged[k] = ((1.0 - alpha) * v_b.float() + alpha * v_ft.float()).to(v_ft.dtype)
+            merged[k] = ((1.0 - alpha) * v_b.float() + alpha * v_ft.float()).to(
+                v_ft.dtype
+            )
         else:
             merged[k] = v_ft.clone()
 
     if len(merged) != 667 or n_mod != 146:
-        raise AssertionError(f"Expected 146/667 LM-only keys modified, got {n_mod}/{len(merged)}")
+        raise AssertionError(
+            f"Expected 146/667 LM-only keys modified, got {n_mod}/{len(merged)}"
+        )
     print(
         f"[build-retain] Merged {n_mod}/{len(merged)} LM keys (alpha={alpha}) in {time.monotonic() - t0:.1f}s",
         flush=True,
@@ -789,7 +937,10 @@ def build_retain_nvme(
         del merged, base_sd, ft_sd, ft_raw
         gc.collect()
         sz = final_staging_pt.stat().st_size
-        print(f"[build-retain] Wrote {final_staging_pt} ({sz / 1e9:.2f} GB) in {time.monotonic() - t1:.1f}s", flush=True)
+        print(
+            f"[build-retain] Wrote {final_staging_pt} ({sz / 1e9:.2f} GB) in {time.monotonic() - t1:.1f}s",
+            flush=True,
+        )
 
         nvme_assets = nvme_staging / "actor/upstream_assets"
         shutil.copytree(ft_assets_src, nvme_assets)
@@ -797,7 +948,9 @@ def build_retain_nvme(
         src_qtarget_sha = file_sha256(ft_assets_src / "canonical_qtarget.json")
         dst_qtarget_sha = file_sha256(nvme_assets / "canonical_qtarget.json")
         if src_qtarget_sha != dst_qtarget_sha:
-            raise AssertionError(f"canonical_qtarget.json SHA256 mismatch: {dst_qtarget_sha} != {src_qtarget_sha}")
+            raise AssertionError(
+                f"canonical_qtarget.json SHA256 mismatch: {dst_qtarget_sha} != {src_qtarget_sha}"
+            )
         pt_sha = file_sha256(final_staging_pt)
         tcfg_sha = file_sha256(nvme_assets / "train_config.pkl")
 
@@ -833,7 +986,9 @@ def build_retain_nvme(
             "canonical_qtarget_sha256": dst_qtarget_sha,
             "weights_bytes": sz,
         }
-        (nvme_staging / "CHECKPOINT_COMPLETE.json").write_text(json.dumps(complete_receipt, indent=2) + "\n")
+        (nvme_staging / "CHECKPOINT_COMPLETE.json").write_text(
+            json.dumps(complete_receipt, indent=2) + "\n"
+        )
         (nvme_staging / ".READY").write_text(json.dumps(ready_payload, indent=2) + "\n")
 
         # full_weights.pt was hashed once on disk via file_sha256() above; avoid 2x redundant 13.4 GB re-reads.
@@ -851,7 +1006,10 @@ def build_retain_nvme(
         home_pt_link = home_w_dir / "full_weights.pt"
         home_pt_link.symlink_to(nvme_pt_final)
         (home_staging / "SHA256SUMS").write_text("".join(sha_lines))
-        shutil.copy2(nvme_dst / "CHECKPOINT_COMPLETE.json", home_staging / "CHECKPOINT_COMPLETE.json")
+        shutil.copy2(
+            nvme_dst / "CHECKPOINT_COMPLETE.json",
+            home_staging / "CHECKPOINT_COMPLETE.json",
+        )
         (home_staging / "RETAIN_META.json").write_text(
             json.dumps(
                 {
@@ -866,8 +1024,13 @@ def build_retain_nvme(
             )
             + "\n"
         )
-        if home_pt_link.resolve() != nvme_pt_final.resolve() or home_pt_link.stat().st_size != sz:
-            raise AssertionError(f"Home symlink verification failed for {home_pt_link} -> {nvme_pt_final}")
+        if (
+            home_pt_link.resolve() != nvme_pt_final.resolve()
+            or home_pt_link.stat().st_size != sz
+        ):
+            raise AssertionError(
+                f"Home symlink verification failed for {home_pt_link} -> {nvme_pt_final}"
+            )
         atomic_publish_dir(home_staging, home_dst)
     except Exception:
         shutil.rmtree(nvme_staging, ignore_errors=True)
@@ -875,9 +1038,14 @@ def build_retain_nvme(
         raise
 
     if not skip_eval_fr3_check:
-        ready_payload["eval_fr3_line"] = verify_eval_fr3_nvme(dest_name, eval_fr3_script)
+        ready_payload["eval_fr3_line"] = verify_eval_fr3_nvme(
+            dest_name, eval_fr3_script
+        )
 
-    print(f"[build-retain] PUBLISHED {home_dst} -> NVMe ({time.monotonic() - t0:.1f}s total)", flush=True)
+    print(
+        f"[build-retain] PUBLISHED {home_dst} -> NVMe ({time.monotonic() - t0:.1f}s total)",
+        flush=True,
+    )
     print(f"RESULT_JSON:{json.dumps(ready_payload)}", flush=True)
     return ready_payload
 
@@ -893,9 +1061,13 @@ class TransferOrchestrator:
         self.script_path = Path(__file__).resolve()
         self.work_dir: Path = args.work_dir
         self.packs_dir = self.work_dir / "packs"
-        self.status_json: Path = args.status_json or (self.work_dir / "transfer_status.json")
+        self.status_json: Path = args.status_json or (
+            self.work_dir / "transfer_status.json"
+        )
         self.bjd_host: str = args.bjd_host
-        self.bjd_ports: tuple[int, ...] = tuple(int(p) for p in args.bjd_ports.split(",") if p.strip())
+        self.bjd_ports: tuple[int, ...] = tuple(
+            int(p) for p in args.bjd_ports.split(",") if p.strip()
+        )
         self.bjd_python: str = args.bjd_python
         self.nxb_python: str = args.nxb_python
         self.python_4090: str = args.python_4090
@@ -923,12 +1095,18 @@ class TransferOrchestrator:
         with STATUS_LOCK:
             state["updated_at"] = now_utc()
             self.status_json.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.status_json.parent / f".{self.status_json.name}.{os.getpid()}.tmp"
+            tmp = (
+                self.status_json.parent / f".{self.status_json.name}.{os.getpid()}.tmp"
+            )
             tmp.write_text(json.dumps(state, indent=2) + "\n")
             os.replace(tmp, self.status_json)
 
     def bjd_ssh(
-        self, cmd_str: str, port: int | None = None, check: bool = True, timeout: int | None = None
+        self,
+        cmd_str: str,
+        port: int | None = None,
+        check: bool = True,
+        timeout: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         use_port = self.bjd_ports[0] if port is None else port
         return subprocess.run(
@@ -966,12 +1144,20 @@ class TransferOrchestrator:
             except (subprocess.SubprocessError, OSError) as exc:
                 last_err = exc
                 if attempt + 1 < retries:
-                    logging.warning("BJD ssh retry (%d/%d) on port %d: %s", attempt + 1, retries, port, exc)
+                    logging.warning(
+                        "BJD ssh retry (%d/%d) on port %d: %s",
+                        attempt + 1,
+                        retries,
+                        port,
+                        exc,
+                    )
                     time.sleep(2.0 * (attempt + 1))
         assert last_err is not None
         raise last_err
 
-    def bjd_popen(self, cmd_str: str, port: int, **kwargs: Any) -> subprocess.Popen[Any]:
+    def bjd_popen(
+        self, cmd_str: str, port: int, **kwargs: Any
+    ) -> subprocess.Popen[Any]:
         return subprocess.Popen(
             [
                 "ssh",
@@ -992,8 +1178,12 @@ class TransferOrchestrator:
             **kwargs,
         )
 
-    def remote_4090(self, *args: object, check: bool = True, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-        return subprocess.run([*self.ssh_4090_cmd, shlex.join(map(str, args))], check=check, **kwargs)
+    def remote_4090(
+        self, *args: object, check: bool = True, **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        return subprocess.run(
+            [*self.ssh_4090_cmd, shlex.join(map(str, args))], check=check, **kwargs
+        )
 
     def remote_4090_retry(
         self, *args: object, retries: int = 6, **kwargs: Any
@@ -1005,7 +1195,9 @@ class TransferOrchestrator:
             except (subprocess.SubprocessError, OSError) as exc:
                 last_err = exc
                 if attempt + 1 < retries:
-                    logging.warning("4090 ssh retry (%d/%d): %s", attempt + 1, retries, exc)
+                    logging.warning(
+                        "4090 ssh retry (%d/%d): %s", attempt + 1, retries, exc
+                    )
                     time.sleep(min(20.0, 2.0 * (attempt + 1)))
         assert last_err is not None
         raise last_err
@@ -1024,9 +1216,7 @@ class TransferOrchestrator:
             ).stdout.strip()
             if bjd_cur != script_sha:
                 self.bjd_ssh_retry(f"mkdir -p {shlex.quote(str(self.bjd_stage_root))}")
-                upload_cmd = (
-                    f"cat > {bjd_q}.tmp && chmod +x {bjd_q}.tmp && mv -f {bjd_q}.tmp {bjd_q}"
-                )
+                upload_cmd = f"cat > {bjd_q}.tmp && chmod +x {bjd_q}.tmp && mv -f {bjd_q}.tmp {bjd_q}"
                 last_err: Exception | None = None
                 for attempt in range(5):
                     port = self.bjd_ports[attempt % len(self.bjd_ports)]
@@ -1115,7 +1305,9 @@ class TransferOrchestrator:
             min_free_gib,
         )
         if avail_gib < min_free_gib:
-            raise RuntimeError(f"Insufficient 4090 NVMe headroom: {avail_gib:.2f} GiB < {min_free_gib:.2f} GiB")
+            raise RuntimeError(
+                f"Insufficient 4090 NVMe headroom: {avail_gib:.2f} GiB < {min_free_gib:.2f} GiB"
+            )
         return avail_gib
 
     def check_4090_already_ready(self, name: str) -> dict[str, Any] | None:
@@ -1135,12 +1327,21 @@ class TransferOrchestrator:
         if already.returncode != 0:
             return None
         ready_txt = self.remote_4090_retry(
-            "cat", f"/var/tmp/fr3_models_nvme/{name}/.READY", capture_output=True, text=True
+            "cat",
+            f"/var/tmp/fr3_models_nvme/{name}/.READY",
+            capture_output=True,
+            text=True,
         ).stdout
         return json.loads(ready_txt)
 
     def pull_slice_bjd(
-        self, remote_file: PurePosixPath, part: Path, start: int, end: int, port: int, delay: float
+        self,
+        remote_file: PurePosixPath,
+        part: Path,
+        start: int,
+        end: int,
+        port: int,
+        delay: float,
     ) -> None:
         if delay > 0:
             time.sleep(delay)
@@ -1163,8 +1364,14 @@ class TransferOrchestrator:
                     "status=none",
                 ]
             )
-            use_port = port if attempt < 4 else self.bjd_ports[(attempt + 1) % len(self.bjd_ports)]
-            proc = self.bjd_popen(dd_cmd, use_port, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            use_port = (
+                port
+                if attempt < 4
+                else self.bjd_ports[(attempt + 1) % len(self.bjd_ports)]
+            )
+            proc = self.bjd_popen(
+                dd_cmd, use_port, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
             stderr_chunks: list[bytes] = []
 
             def _drain_stderr(stream: Any) -> None:
@@ -1178,7 +1385,9 @@ class TransferOrchestrator:
                     stream.close()
 
             assert proc.stderr is not None
-            err_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+            err_thread = threading.Thread(
+                target=_drain_stderr, args=(proc.stderr,), daemon=True
+            )
             err_thread.start()
             try:
                 assert proc.stdout is not None
@@ -1186,7 +1395,9 @@ class TransferOrchestrator:
                     while chunk := proc.stdout.read(TRANSFER_BLOCK):
                         out.write(chunk)
             except OSError as exc:
-                logging.warning("BJD slice %s retry (%d/8): %s", part.name, attempt + 1, exc)
+                logging.warning(
+                    "BJD slice %s retry (%d/8): %s", part.name, attempt + 1, exc
+                )
             finally:
                 if proc.stdout is not None:
                     proc.stdout.close()
@@ -1194,7 +1405,9 @@ class TransferOrchestrator:
             err_thread.join(timeout=5.0)
             if rc == 0 and part.exists() and part.stat().st_size == expected:
                 return
-            stderr_msg = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            stderr_msg = (
+                b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            )
             if stderr_msg:
                 logging.warning(
                     "BJD slice %s failed (rc=%d, port=%d, attempt=%d/8): %s",
@@ -1235,7 +1448,9 @@ class TransferOrchestrator:
             except json.JSONDecodeError:
                 return False
             return _is_valid_complete_payload(payload)
-        raise ValueError(f"Unsupported model source {source!r} (expected 'nxb' or 'bjd')")
+        raise ValueError(
+            f"Unsupported model source {source!r} (expected 'nxb' or 'bjd')"
+        )
 
     def wait_for_checkpoint_complete(self, spec: dict[str, Any]) -> None:
         name = str(spec["name"])
@@ -1249,7 +1464,13 @@ class TransferOrchestrator:
             try:
                 ready = self._check_complete_once(source, ckpt_dir)
             except (subprocess.SubprocessError, OSError) as exc:
-                logging.warning("[wait] Transient probe error for %s (%s:%s): %s", name, source, ckpt_dir, exc)
+                logging.warning(
+                    "[wait] Transient probe error for %s (%s:%s): %s",
+                    name,
+                    source,
+                    ckpt_dir,
+                    exc,
+                )
                 ready = False
             if ready:
                 if logged_wait:
@@ -1280,15 +1501,21 @@ class TransferOrchestrator:
         name = str(spec["name"])
         local_dir = self.packs_dir / name
         wait_complete = bool(getattr(self.args, "wait_complete", False))
-        require_complete = wait_complete or bool(getattr(self.args, "require_complete", False))
+        require_complete = wait_complete or bool(
+            getattr(self.args, "require_complete", False)
+        )
         if wait_complete:
             self.wait_for_checkpoint_complete(spec)
-        elif require_complete and not self._check_complete_once(str(spec.get("source", "nxb")).lower(), str(spec["ckpt_dir"])):
+        elif require_complete and not self._check_complete_once(
+            str(spec.get("source", "nxb")).lower(), str(spec["ckpt_dir"])
+        ):
             raise FileNotFoundError(
                 f"Missing real CHECKPOINT_COMPLETE.json at {spec.get('source', 'nxb')}:{spec['ckpt_dir']} (--require-complete enforced)"
             )
 
-        if (local_dir / "DELTA_SHA256SUMS").is_file() and (local_dir / "delta_weights.pt").is_file():
+        if (local_dir / "DELTA_SHA256SUMS").is_file() and (
+            local_dir / "delta_weights.pt"
+        ).is_file():
             if pack_already_verified(local_dir):
                 logging.info("[prepare] Local pack already verified: %s", name)
                 return local_dir
@@ -1313,13 +1540,21 @@ class TransferOrchestrator:
             if spec.get("pack_ref_vlm_pt"):
                 cmd += ["--ref-vlm-pt", str(spec["pack_ref_vlm_pt"])]
             logging.info("[prepare:nxb] Packing %s locally...", name)
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=True,
+            )
             for ln in res.stdout.strip().splitlines():
                 logging.info("[NXB-pack] %s", ln)
             return local_dir
 
         if source != "bjd":
-            raise ValueError(f"Unsupported model source {source!r} for {name} (expected 'nxb' or 'bjd')")
+            raise ValueError(
+                f"Unsupported model source {source!r} for {name} (expected 'nxb' or 'bjd')"
+            )
 
         remote_dir = self.bjd_stage_root / name
         bjd_cmd_parts = [
@@ -1372,13 +1607,21 @@ class TransferOrchestrator:
                     time.sleep(2.0)
 
         remote_weights = remote_dir / "delta_weights.pt"
-        total_size = int(self.bjd_ssh_retry(f"stat -c '%s' {shlex.quote(str(remote_weights))}").stdout.strip())
-        eff_streams = min(pull_streams, max(1, (total_size + TRANSFER_BLOCK - 1) // TRANSFER_BLOCK))
+        total_size = int(
+            self.bjd_ssh_retry(
+                f"stat -c '%s' {shlex.quote(str(remote_weights))}"
+            ).stdout.strip()
+        )
+        eff_streams = min(
+            pull_streams, max(1, (total_size + TRANSFER_BLOCK - 1) // TRANSFER_BLOCK)
+        )
         tmp_dir = local_dir / ".parts"
         meta_file = tmp_dir / ".pull_meta.json"
         expected_meta = {"total_bytes": total_size, "streams": eff_streams}
         if tmp_dir.exists():
-            reuse = meta_file.is_file() and meta_file.read_text().strip() == json.dumps(expected_meta)
+            reuse = meta_file.is_file() and meta_file.read_text().strip() == json.dumps(
+                expected_meta
+            )
             if not reuse:
                 for p in tmp_dir.iterdir():
                     p.unlink(missing_ok=True)
@@ -1386,9 +1629,18 @@ class TransferOrchestrator:
         meta_file.write_text(json.dumps(expected_meta) + "\n")
 
         chunk = (total_size + eff_streams - 1) // eff_streams
-        ranges = [(i * chunk, min(total_size, (i + 1) * chunk)) for i in range(eff_streams) if i * chunk < total_size]
+        ranges = [
+            (i * chunk, min(total_size, (i + 1) * chunk))
+            for i in range(eff_streams)
+            if i * chunk < total_size
+        ]
         parts = [tmp_dir / f"part_{idx:02d}" for idx in range(len(ranges))]
-        logging.info("[pull] Pulling %s (%.3f GB) across %d BJD streams...", name, total_size / 1e9, len(ranges))
+        logging.info(
+            "[pull] Pulling %s (%.3f GB) across %d BJD streams...",
+            name,
+            total_size / 1e9,
+            len(ranges),
+        )
         with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
             futs = [
                 pool.submit(
@@ -1421,15 +1673,24 @@ class TransferOrchestrator:
         except OSError:
             pass
 
-        subprocess.run(["sha256sum", "-c", "DELTA_SHA256SUMS"], cwd=str(local_dir), check=True)
+        subprocess.run(
+            ["sha256sum", "-c", "DELTA_SHA256SUMS"], cwd=str(local_dir), check=True
+        )
         elapsed = max(time.monotonic() - t0, 1e-6)
-        logging.info("[pull] Verified %s on NXB in %.1fs (%.2f MB/s)", name, elapsed, total_size / 1e6 / elapsed)
+        logging.info(
+            "[pull] Verified %s on NXB in %.1fs (%.2f MB/s)",
+            name,
+            elapsed,
+            total_size / 1e6 / elapsed,
+        )
         if not getattr(self.args, "keep_stage_packs", False):
             self.bjd_ssh_retry(f"rm -rf {shlex.quote(str(remote_dir))}", retries=3)
             logging.info("[cleanup] Removed BJD staged pack %s", remote_dir)
         return local_dir
 
-    def send_range_4090(self, lane: int, source: Path, part: PurePosixPath, offset: int, length: int) -> None:
+    def send_range_4090(
+        self, lane: int, source: Path, part: PurePosixPath, offset: int, length: int
+    ) -> None:
         time.sleep(lane * 0.2)
         for attempt in range(8):
             try:
@@ -1459,20 +1720,35 @@ class TransferOrchestrator:
                     with subprocess.Popen(dd_cmd, stdout=subprocess.PIPE) as src_proc:
                         assert src_proc.stdout is not None
                         with src_proc.stdout:
-                            self.remote_4090("sh", "-c", 'cat >> "$1"', "sh", part, stdin=src_proc.stdout)
+                            self.remote_4090(
+                                "sh",
+                                "-c",
+                                'cat >> "$1"',
+                                "sh",
+                                part,
+                                stdin=src_proc.stdout,
+                            )
                         if src_proc.wait() != 0:
                             raise OSError(f"Cannot read range {offset}+{length}")
-                received = int(self.remote_4090("stat", "-c", "%s", part, capture_output=True).stdout)
+                received = int(
+                    self.remote_4090(
+                        "stat", "-c", "%s", part, capture_output=True
+                    ).stdout
+                )
                 if received != length:
                     raise OSError(f"Range at {offset} has {received}/{length}")
                 return
             except (OSError, subprocess.SubprocessError) as err:
                 if attempt == 7:
                     raise
-                logging.warning("[push] Lane %d retry (%d/8): %s", lane, attempt + 1, err)
+                logging.warning(
+                    "[push] Lane %d retry (%d/8): %s", lane, attempt + 1, err
+                )
                 time.sleep(min(20.0, 2.5 + lane * 0.3 + attempt * 1.5))
 
-    def push_and_assemble(self, spec: dict[str, Any], local_dir: Path, lanes: int) -> dict[str, Any]:
+    def push_and_assemble(
+        self, spec: dict[str, Any], local_dir: Path, lanes: int
+    ) -> dict[str, Any]:
         name = str(spec["name"])
         t0 = time.monotonic()
 
@@ -1496,7 +1772,9 @@ class TransferOrchestrator:
         if check.returncode != 0:
             weights_path = local_dir / "delta_weights.pt"
             size = weights_path.stat().st_size
-            eff_lanes = min(lanes, max(1, (size + TRANSFER_BLOCK - 1) // TRANSFER_BLOCK))
+            eff_lanes = min(
+                lanes, max(1, (size + TRANSFER_BLOCK - 1) // TRANSFER_BLOCK)
+            )
             staging = self.remote_4090_stage_root / f".{name}.incoming"
             meta_path = staging / ".transfer_meta.json"
             expected_meta = {"total_bytes": size, "lanes": eff_lanes}
@@ -1514,7 +1792,9 @@ class TransferOrchestrator:
             if probe and probe != json.dumps(expected_meta):
                 self.remote_4090_retry("rm", "-rf", staging)
             self.remote_4090_retry("mkdir", "-p", staging)
-            self.send_bytes_4090(meta_path, (json.dumps(expected_meta) + "\n").encode("utf-8"))
+            self.send_bytes_4090(
+                meta_path, (json.dumps(expected_meta) + "\n").encode("utf-8")
+            )
 
             width = (size + eff_lanes - 1) // eff_lanes
             offsets = list(range(0, size, width))
@@ -1528,7 +1808,14 @@ class TransferOrchestrator:
             )
             with ThreadPoolExecutor(max_workers=len(parts)) as pool:
                 futs = [
-                    pool.submit(self.send_range_4090, lane, weights_path, part, off, min(width, size - off))
+                    pool.submit(
+                        self.send_range_4090,
+                        lane,
+                        weights_path,
+                        part,
+                        off,
+                        min(width, size - off),
+                    )
                     for lane, (part, off) in enumerate(zip(parts, offsets, strict=True))
                 ]
                 for fut in futs:
@@ -1541,14 +1828,19 @@ class TransferOrchestrator:
             self.remote_4090_retry(
                 "sh",
                 "-c",
-                f'cat {cat_parts} > {shlex.quote(str(staging / "delta_weights.pt.tmp"))} '
-                f'&& mv -f {shlex.quote(str(staging / "delta_weights.pt.tmp"))} {shlex.quote(str(staging / "delta_weights.pt"))} '
-                f'&& rm -f {cat_parts} {shlex.quote(str(meta_path))} '
-                f'&& cd {shlex.quote(str(staging))} && sha256sum -c DELTA_SHA256SUMS '
-                f'&& rm -rf {shlex.quote(str(dest))} && mv -T {shlex.quote(str(staging))} {shlex.quote(str(dest))}',
+                f"cat {cat_parts} > {shlex.quote(str(staging / 'delta_weights.pt.tmp'))} "
+                f"&& mv -f {shlex.quote(str(staging / 'delta_weights.pt.tmp'))} {shlex.quote(str(staging / 'delta_weights.pt'))} "
+                f"&& rm -f {cat_parts} {shlex.quote(str(meta_path))} "
+                f"&& cd {shlex.quote(str(staging))} && sha256sum -c DELTA_SHA256SUMS "
+                f"&& rm -rf {shlex.quote(str(dest))} && mv -T {shlex.quote(str(staging))} {shlex.quote(str(dest))}",
             )
             push_s = max(time.monotonic() - t0, 1e-6)
-            logging.info("[push] Verified delta pack %s on 4090 in %.1fs (%.2f MB/s)", name, push_s, size / 1e6 / push_s)
+            logging.info(
+                "[push] Verified delta pack %s on 4090 in %.1fs (%.2f MB/s)",
+                name,
+                push_s,
+                size / 1e6 / push_s,
+            )
 
         asm_args = [
             self.python_4090,
@@ -1562,7 +1854,9 @@ class TransferOrchestrator:
         if spec.get("remote_ref_vlm_pt"):
             asm_args += ["--ref-vlm-pt", str(spec["remote_ref_vlm_pt"])]
         logging.info("[assemble] Running NVMe assembly for %s on 4090...", name)
-        res = self.remote_4090_retry(*asm_args, retries=3, capture_output=True, text=True)
+        res = self.remote_4090_retry(
+            *asm_args, retries=3, capture_output=True, text=True
+        )
         result_payload: dict[str, Any] = {}
         for ln in res.stdout.strip().splitlines():
             if ln.startswith("RESULT_JSON:"):
@@ -1571,7 +1865,9 @@ class TransferOrchestrator:
                 logging.info("[4090] %s", ln)
 
         if not self.args.keep_remote_pack:
-            self.remote_4090_retry("rm", "-rf", dest, self.remote_4090_stage_root / f".{name}.incoming")
+            self.remote_4090_retry(
+                "rm", "-rf", dest, self.remote_4090_stage_root / f".{name}.incoming"
+            )
         if not getattr(self.args, "keep_stage_packs", False) and local_dir.exists():
             shutil.rmtree(local_dir, ignore_errors=True)
             logging.info("[cleanup] Removed local staged pack %s", local_dir)
@@ -1593,7 +1889,12 @@ class TransferOrchestrator:
             "--alpha",
             str(alpha),
         ]
-        logging.info("[retain] Running local 4090 CPU RETAIN assembly for %s (ft=%s, alpha=%s)...", name, ft_name, alpha)
+        logging.info(
+            "[retain] Running local 4090 CPU RETAIN assembly for %s (ft=%s, alpha=%s)...",
+            name,
+            ft_name,
+            alpha,
+        )
         res = self.remote_4090_retry(*cmd, retries=3, capture_output=True, text=True)
         payload: dict[str, Any] = {}
         for ln in res.stdout.strip().splitlines():
@@ -1608,7 +1909,9 @@ class TransferOrchestrator:
 def _parse_inline_model_spec(raw: str) -> dict[str, Any]:
     """Parse 'name=source:ckpt_dir[|pack_ref=...][|remote_ref=...]'."""
     if "=" not in raw:
-        raise ValueError(f"Invalid --model spec (expected name=source:ckpt_dir[|...]): {raw!r}")
+        raise ValueError(
+            f"Invalid --model spec (expected name=source:ckpt_dir[|...]): {raw!r}"
+        )
     name, rest = raw.split("=", 1)
     parts = rest.split("|")
     head = parts[0]
@@ -1641,7 +1944,9 @@ def _parse_inline_model_spec(raw: str) -> dict[str, Any]:
 def _parse_inline_retain_spec(raw: str) -> dict[str, Any]:
     """Parse 'name=ft_name[:alpha]'."""
     if "=" not in raw:
-        raise ValueError(f"Invalid --retain spec (expected name=ft_name[:alpha]): {raw!r}")
+        raise ValueError(
+            f"Invalid --retain spec (expected name=ft_name[:alpha]): {raw!r}"
+        )
     name, rest = raw.split("=", 1)
     if ":" in rest:
         ft_name, alpha_str = rest.rsplit(":", 1)
@@ -1651,7 +1956,9 @@ def _parse_inline_retain_spec(raw: str) -> dict[str, Any]:
     return {"name": name.strip(), "ft_name": ft_name.strip(), "alpha": alpha}
 
 
-def _load_transfer_specs(args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _load_transfer_specs(
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     models: list[dict[str, Any]] = []
     retains: list[dict[str, Any]] = []
     if args.spec_json:
@@ -1674,11 +1981,16 @@ def _load_transfer_specs(args: argparse.Namespace) -> tuple[list[dict[str, Any]]
 
 def _setup_logging(log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    fmt = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.handlers.clear()
-    for handler in (logging.StreamHandler(sys.stdout), logging.FileHandler(str(log_path), mode="a", encoding="utf-8")):
+    for handler in (
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(str(log_path), mode="a", encoding="utf-8"),
+    ):
         handler.setFormatter(fmt)
         root.addHandler(handler)
 
@@ -1706,13 +2018,18 @@ def cmd_transfer(args: argparse.Namespace) -> None:
             name = spec["name"]
             ready_payload = orch.check_4090_already_ready(name)
             if ready_payload is not None:
-                logging.info("[skip] Already verified on 4090 NVMe (skipping pack/pull): %s", name)
+                logging.info(
+                    "[skip] Already verified on 4090 NVMe (skipping pack/pull): %s",
+                    name,
+                )
                 state["models"][name] = {"status": "ready", **ready_payload}
                 orch.write_status(state)
             else:
                 pending_models.append(spec)
 
-        need_bjd = any(str(m.get("source", "nxb")).lower() == "bjd" for m in pending_models)
+        need_bjd = any(
+            str(m.get("source", "nxb")).lower() == "bjd" for m in pending_models
+        )
         if pending_models or retains:
             orch.sync_self(need_bjd=need_bjd)
             if args.min_nvme_free_gib > 0:
@@ -1721,7 +2038,9 @@ def cmd_transfer(args: argparse.Namespace) -> None:
         prep_futures: dict[str, Future[Path]] = {}
         with ThreadPoolExecutor(max_workers=1) as prep_pool:
             for spec in pending_models:
-                prep_futures[spec["name"]] = prep_pool.submit(orch.prepare_pack_on_nxb, spec, args.pull_streams)
+                prep_futures[spec["name"]] = prep_pool.submit(
+                    orch.prepare_pack_on_nxb, spec, args.pull_streams
+                )
 
             for spec in pending_models:
                 name = spec["name"]
@@ -1765,12 +2084,34 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # pack
-    p_pack = sub.add_parser("pack", help="Pack a checkpoint into a verified lossless delta bundle (shuf_xor_zstd_u8).")
-    p_pack.add_argument("--dest-name", required=True, help="Target checkpoint name on 4090.")
-    p_pack.add_argument("--ckpt-dir", type=Path, required=True, help="Source checkpoint directory containing actor/.")
-    p_pack.add_argument("--out-dir", type=Path, required=True, help="Output directory for the delta bundle.")
-    p_pack.add_argument("--base-safetensors", type=Path, default=DEFAULT_NXB_BASE_SAFETENSORS)
-    p_pack.add_argument("--ref-vlm-pt", type=Path, default=None, help="Optional reference weights.pt to deduplicate frozen keys.")
+    p_pack = sub.add_parser(
+        "pack",
+        help="Pack a checkpoint into a verified lossless delta bundle (shuf_xor_zstd_u8).",
+    )
+    p_pack.add_argument(
+        "--dest-name", required=True, help="Target checkpoint name on 4090."
+    )
+    p_pack.add_argument(
+        "--ckpt-dir",
+        type=Path,
+        required=True,
+        help="Source checkpoint directory containing actor/.",
+    )
+    p_pack.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory for the delta bundle.",
+    )
+    p_pack.add_argument(
+        "--base-safetensors", type=Path, default=DEFAULT_NXB_BASE_SAFETENSORS
+    )
+    p_pack.add_argument(
+        "--ref-vlm-pt",
+        type=Path,
+        default=None,
+        help="Optional reference weights.pt to deduplicate frozen keys.",
+    )
     p_pack.add_argument("--workers", type=int, default=16)
     p_pack.add_argument(
         "--require-complete",
@@ -1779,31 +2120,85 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # assemble
-    p_asm = sub.add_parser("assemble", help="Assemble a delta bundle onto 4090 NVMe + /home symlink mirror (667/667 SHA256 verified).")
-    p_asm.add_argument("--pack-dir", type=Path, required=True, help="Delta bundle directory containing manifest.json & delta_weights.pt.")
-    p_asm.add_argument("--ref-vlm-pt", type=Path, default=None, help="Reference weights.pt on 4090 if pack used frozen_ref keys.")
-    p_asm.add_argument("--base-safetensors", type=Path, default=DEFAULT_4090_BASE_SAFETENSORS)
+    p_asm = sub.add_parser(
+        "assemble",
+        help="Assemble a delta bundle onto 4090 NVMe + /home symlink mirror (667/667 SHA256 verified).",
+    )
+    p_asm.add_argument(
+        "--pack-dir",
+        type=Path,
+        required=True,
+        help="Delta bundle directory containing manifest.json & delta_weights.pt.",
+    )
+    p_asm.add_argument(
+        "--ref-vlm-pt",
+        type=Path,
+        default=None,
+        help="Reference weights.pt on 4090 if pack used frozen_ref keys.",
+    )
+    p_asm.add_argument(
+        "--base-safetensors", type=Path, default=DEFAULT_4090_BASE_SAFETENSORS
+    )
     p_asm.add_argument("--nvme-root", type=Path, default=DEFAULT_4090_NVME_ROOT)
-    p_asm.add_argument("--home-models-root", type=Path, default=DEFAULT_4090_HOME_MODELS_ROOT)
+    p_asm.add_argument(
+        "--home-models-root", type=Path, default=DEFAULT_4090_HOME_MODELS_ROOT
+    )
     p_asm.add_argument("--eval-fr3-script", type=Path, default=DEFAULT_4090_EVAL_FR3)
     p_asm.add_argument("--workers", type=int, default=8)
-    p_asm.add_argument("--skip-eval-fr3-check", action="store_true", help="Skip verifying [NVMe] entry via eval_fr3.py list.")
+    p_asm.add_argument(
+        "--skip-eval-fr3-check",
+        action="store_true",
+        help="Skip verifying [NVMe] entry via eval_fr3.py list.",
+    )
 
     # build-retain
-    p_ret = sub.add_parser("build-retain", help="Build a local 146/667 LM-only RETAIN merge onto 4090 NVMe + /home mirror.")
-    p_ret.add_argument("--name", required=True, help="Output model name (e.g. 20261203_D17_ep2_RETAIN_lm_a0.6).")
-    p_ret.add_argument("--ft-name", default=None, help="Existing fine-tuned model name under NVMe/home models root.")
-    p_ret.add_argument("--ft-dir", type=Path, default=None, help="Explicit fine-tuned checkpoint directory (overrides --ft-name).")
-    p_ret.add_argument("--alpha", type=float, default=0.6, help="Interpolation weight on fine-tuned LM parameters (default: 0.6).")
-    p_ret.add_argument("--base-safetensors", type=Path, default=DEFAULT_4090_BASE_SAFETENSORS)
+    p_ret = sub.add_parser(
+        "build-retain",
+        help="Build a local 146/667 LM-only RETAIN merge onto 4090 NVMe + /home mirror.",
+    )
+    p_ret.add_argument(
+        "--name",
+        required=True,
+        help="Output model name (e.g. 20261203_D17_ep2_RETAIN_lm_a0.6).",
+    )
+    p_ret.add_argument(
+        "--ft-name",
+        default=None,
+        help="Existing fine-tuned model name under NVMe/home models root.",
+    )
+    p_ret.add_argument(
+        "--ft-dir",
+        type=Path,
+        default=None,
+        help="Explicit fine-tuned checkpoint directory (overrides --ft-name).",
+    )
+    p_ret.add_argument(
+        "--alpha",
+        type=float,
+        default=0.6,
+        help="Interpolation weight on fine-tuned LM parameters (default: 0.6).",
+    )
+    p_ret.add_argument(
+        "--base-safetensors", type=Path, default=DEFAULT_4090_BASE_SAFETENSORS
+    )
     p_ret.add_argument("--nvme-root", type=Path, default=DEFAULT_4090_NVME_ROOT)
-    p_ret.add_argument("--home-models-root", type=Path, default=DEFAULT_4090_HOME_MODELS_ROOT)
+    p_ret.add_argument(
+        "--home-models-root", type=Path, default=DEFAULT_4090_HOME_MODELS_ROOT
+    )
     p_ret.add_argument("--eval-fr3-script", type=Path, default=DEFAULT_4090_EVAL_FR3)
     p_ret.add_argument("--skip-eval-fr3-check", action="store_true")
 
     # transfer
-    p_tr = sub.add_parser("transfer", help="Pipelined BJD/NXB -> 4090 NVMe delta transfer, assembly, and optional local RETAIN build.")
-    p_tr.add_argument("--spec-json", type=Path, default=None, help="JSON manifest with 'models' list (and optional 'retains' list).")
+    p_tr = sub.add_parser(
+        "transfer",
+        help="Pipelined BJD/NXB -> 4090 NVMe delta transfer, assembly, and optional local RETAIN build.",
+    )
+    p_tr.add_argument(
+        "--spec-json",
+        type=Path,
+        default=None,
+        help="JSON manifest with 'models' list (and optional 'retains' list).",
+    )
     p_tr.add_argument(
         "--model",
         action="append",
@@ -1820,7 +2215,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--status-json", type=Path, default=None)
     p_tr.add_argument("--log-file", type=Path, default=None)
     p_tr.add_argument("--bjd-host", default=DEFAULT_BJD_HOST)
-    p_tr.add_argument("--bjd-ports", default=",".join(str(x) for x in DEFAULT_BJD_PORTS))
+    p_tr.add_argument(
+        "--bjd-ports", default=",".join(str(x) for x in DEFAULT_BJD_PORTS)
+    )
     p_tr.add_argument("--bjd-python", default=DEFAULT_BJD_PYTHON)
     p_tr.add_argument("--bjd-stage-dir", default=str(DEFAULT_BJD_STAGE_ROOT))
     p_tr.add_argument("--nxb-python", default=DEFAULT_NXB_PYTHON)
@@ -1833,7 +2230,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--pack-workers", type=int, default=16)
     p_tr.add_argument("--assemble-workers", type=int, default=8)
     p_tr.add_argument("--min-nvme-free-gib", type=float, default=20.0)
-    p_tr.add_argument("--keep-remote-pack", action="store_true", help="Do not delete staged delta pack on 4090 after verified assembly.")
+    p_tr.add_argument(
+        "--keep-remote-pack",
+        action="store_true",
+        help="Do not delete staged delta pack on 4090 after verified assembly.",
+    )
     p_tr.add_argument(
         "--keep-stage-packs",
         action="store_true",

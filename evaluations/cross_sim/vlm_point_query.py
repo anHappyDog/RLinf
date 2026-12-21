@@ -53,15 +53,52 @@ def _as_num_pair(
     return fx, fy, rx, ry
 
 
-def _parse_json_point(text: str) -> tuple[float, float] | None:
-    for match in re.finditer(r"\{[^{}]*\}", text):
-        snippet = match.group(0)
-        try:
-            obj = json.loads(snippet)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
+def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return [parsed]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    out: list[dict[str, Any]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] == "{":
+            depth = 0
+            in_str = False
+            esc = False
+            for j in range(i, n):
+                ch = text[j]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            parsed = json.loads(text[i : j + 1])
+                        except (json.JSONDecodeError, ValueError):
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            out.append(parsed)
+                            i = j
+                        break
+        i += 1
+    return out
+
+
+def _extract_json_point(obj: Any) -> tuple[float, float] | None:
+    if isinstance(obj, dict):
         lower_map = {str(k).strip().lower(): v for k, v in obj.items()}
         if "x" in lower_map and "y" in lower_map:
             parsed = _as_num_pair(lower_map["x"], lower_map["y"])
@@ -75,6 +112,25 @@ def _parse_json_point(text: str) -> tuple[float, float] | None:
                 if parsed is not None:
                     fx, fy, rx, ry = parsed
                     return _clamp_0_1000(fx, fy, raw_x=rx, raw_y=ry)
+        for val in obj.values():
+            if isinstance(val, (dict, list, tuple)):
+                nested = _extract_json_point(val)
+                if nested is not None:
+                    return nested
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            if isinstance(item, (dict, list, tuple)):
+                nested = _extract_json_point(item)
+                if nested is not None:
+                    return nested
+    return None
+
+
+def _parse_json_point(text: str) -> tuple[float, float] | None:
+    for obj in _iter_json_dicts(text):
+        pt = _extract_json_point(obj)
+        if pt is not None:
+            return pt
     return None
 
 

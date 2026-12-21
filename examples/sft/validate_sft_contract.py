@@ -70,7 +70,7 @@ from rlinf.models.embodiment.openpi.checkpoint import (  # noqa: E402
 from rlinf.utils.ckpt_convertor.openpi._core import as_state_dict  # noqa: E402
 
 EXPECTED_PI05_TENSOR_COUNT = 667
-DEFAULT_DRIVER_SAMPLE_EPISODES = 40
+DEFAULT_DRIVER_SAMPLE_EPISODES = 100
 DEFAULT_CLI_SAMPLE_EPISODES = 100
 DEFAULT_FRAMES_PER_EPISODE = 4
 DEFAULT_MAX_STATE_GT3_RATE = 0.01
