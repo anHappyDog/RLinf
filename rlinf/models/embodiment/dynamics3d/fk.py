@@ -34,6 +34,26 @@ def _ee_template_np(
     return p0, np.round(p2 - p0).astype(np.float32), n0, r0
 
 
+_EE_TPL_TENSORS: dict[
+    tuple[float, float, str, torch.device, torch.dtype],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+
+
+@torch.compiler.disable
+def _ee_template_tensors(
+    fl: float, phz: float, mode: str, dev: torch.device, dt: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (fl, phz, mode, dev, dt)
+    cached = _EE_TPL_TENSORS.get(key)
+    if cached is None:
+        with torch.inference_mode(False):
+            tpl = _ee_template_np(fl, phz, mode)
+            cached = tuple(torch.tensor(a, device=dev, dtype=dt) for a in tpl)  # type: ignore[assignment]
+        _EE_TPL_TENSORS[key] = cached
+    return cached
+
+
 def ee_surface_from_pose_torch(
     pos: torch.Tensor,
     rot: torch.Tensor,
@@ -50,8 +70,9 @@ def ee_surface_from_pose_torch(
     lead = torch.broadcast_shapes(pos.shape[:-1], rot.shape[:-2], gw.shape)
     p_b, r_b = pos.to(dev, dt).expand(*lead, 3), rot.to(dev, dt).expand(*lead, 3, 3)
     hw = 0.5 * (gw.expand(*lead) if lead else gw).clamp(min=0.0)
-    tpl = _ee_template_np(float(finger_len), float(palm_half_z), ee_mode)
-    bp, dp, bn, br = (torch.as_tensor(a, device=dev, dtype=dt) for a in tpl)
+    bp, dp, bn, br = _ee_template_tensors(
+        float(finger_len), float(palm_half_z), ee_mode, dev, dt
+    )
     lp = bp + hw[..., None, None] * dp
     wp = torch.einsum("...ij,...kj->...ki", r_b, lp) + p_b.unsqueeze(-2)
     wn = F.normalize(torch.einsum("...ij,kj->...ki", r_b, bn), dim=-1, eps=1e-12)

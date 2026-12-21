@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -315,16 +316,39 @@ def _slice_batch(
     return {k: v.index_select(0, idx) for k, v in d.items()}
 
 
+class _PolicyLossStep(nn.Module):
+    """Thin nn.Module wrapper for PyTorch 2.6 torch.compile (no mutable Generator arg)."""
+
+    def __init__(self, policy: Stage2ActionPolicy) -> None:
+        super().__init__()
+        self.policy = policy
+        self.has_phys = policy.config.arm in ("B2", "B3")
+
+    def forward(
+        self,
+        batch: dict[str, Any],
+        stage1: Stage1Dynamics | None,
+        adapter: ExecutionAdapter | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        out = self.policy.compute_loss(batch, stage1=stage1, adapter=adapter)
+        if not self.has_phys:
+            return out["loss"]
+        return out["loss"], out["loss_phys"], out["loss_feas"]
+
+
+def _strip_orig_mod(k: str) -> str:
+    return k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+
+
 def _sample_goal_mask(
-    bsz: int, hor: int, device: torch.device, gen: torch.Generator
+    bsz: int,
+    sparse_row: torch.Tensor,
+    ones_mat: torch.Tensor,
+    gen: torch.Generator,
 ) -> torch.Tensor:
-    """50% dense trajectory [1..1], 50% sparse endpoint [0..0, 1]."""
-    dense = (torch.rand((bsz,), device=device, generator=gen) < 0.5)[:, None]
-    sparse = torch.zeros((1, hor), device=device, dtype=torch.float32)
-    sparse[0, -1] = 1.0
-    return torch.where(
-        dense, torch.ones((bsz, hor), device=device), sparse.expand(bsz, -1)
-    )
+    """50% dense trajectory [1..1], 50% sparse endpoint [0..0, 1] (zero per-step H2D sync)."""
+    dense = (torch.rand((bsz,), device=sparse_row.device, generator=gen) < 0.5)[:, None]
+    return torch.where(dense, ones_mat, sparse_row.expand(bsz, -1))
 
 
 def _cosine_lr(step: int, total: int, base: float, warmup: int) -> float:
@@ -347,6 +371,9 @@ def train_adapter(args: argparse.Namespace, device: torch.device) -> None:
     adapter = ExecutionAdapter(
         hist_len=tr["ee_pts_obs_hist"].shape[1], dim=args.adapter_dim
     ).to(device)
+    adapter_step: Any = (
+        torch.compile(adapter, mode="reduce-overhead") if args.compile else adapter
+    )
     opt = torch.optim.AdamW(
         adapter.parameters(),
         lr=args.lr,
@@ -382,7 +409,7 @@ def train_adapter(args: argparse.Namespace, device: torch.device) -> None:
         with torch.amp.autocast(
             device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
         ):
-            pred = adapter(
+            pred = adapter_step(
                 b["ee_pts_obs_hist"],
                 b["ee_pts_cmd_hist"],
                 b_in,
@@ -443,7 +470,9 @@ def train_adapter(args: argparse.Namespace, device: torch.device) -> None:
         {
             "hist_len": adapter.hist_len,
             "dim": adapter.dim,
-            "state_dict": {k: v.cpu() for k, v in adapter.state_dict().items()},
+            "state_dict": {
+                _strip_orig_mod(k): v.cpu() for k, v in adapter.state_dict().items()
+            },
             "val_mujoco_ood_mm": {
                 "fk_cmd": round(m_cmd, 2),
                 "tracked_fk": round(m_trk, 2),
@@ -501,7 +530,13 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
         feas_loss_weight=args.feas_loss_weight if args.arm in ("B2", "B3") else 0.0,
     )
     policy = Stage2ActionPolicy(cfg).to(device)
-    ema = {k: v.detach().clone() for k, v in policy.state_dict().items()}
+    ema = {
+        _strip_orig_mod(k): v.detach().clone() for k, v in policy.state_dict().items()
+    }
+    step_mod: nn.Module = _PolicyLossStep(policy)
+    if args.compile:
+        c_mode = "default" if cfg.arm in ("B2", "B3") else "reduce-overhead"
+        step_mod = torch.compile(step_mod, mode=c_mode)
     opt = torch.optim.AdamW(
         policy.parameters(),
         lr=args.lr,
@@ -515,6 +550,10 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
     )
 
     gen = torch.Generator(device=device).manual_seed(args.seed)
+    sparse_row = torch.zeros((1, hor), device=device, dtype=torch.float32)
+    sparse_row[0, -1] = 1.0
+    ones_mat = torch.ones((args.batch_size, hor), device=device, dtype=torch.float32)
+    zero_s = torch.zeros((), device=device, dtype=torch.float32)
     t_win = t0 = time.perf_counter()
     acc = {
         k: torch.zeros((), device=device)
@@ -529,27 +568,37 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
             pg["lr"] = lr_now
         idx = torch.randint(0, n_tr, (args.batch_size,), device=device, generator=gen)
         b = _slice_batch(tr, idx)
-        b["goal_mask"] = _sample_goal_mask(args.batch_size, hor, device, gen)
+        b["goal_mask"] = _sample_goal_mask(args.batch_size, sparse_row, ones_mat, gen)
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(
             device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
         ):
-            losses = policy.compute_loss(
-                b, stage1=stage1, adapter=adapter, generator=gen
-            )
-        losses["loss"].backward()
+            res = step_mod(b, stage1, adapter)
+        if isinstance(res, tuple):
+            loss_tot, loss_p, loss_f = res
+        else:
+            loss_tot = res
+            loss_p = loss_f = zero_s
+        loss_tot.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
         opt.step()
         with torch.no_grad():
             eff = min(0.995, (1.0 + step) / (10.0 + step))
             for k, v in policy.state_dict().items():
-                if ema[k].is_floating_point():
-                    ema[k].lerp_(v.detach().to(ema[k].dtype), 1.0 - eff)
+                ck = _strip_orig_mod(k)
+                if ema[ck].is_floating_point():
+                    ema[ck].lerp_(v.detach().to(ema[ck].dtype), 1.0 - eff)
                 else:
-                    ema[k].copy_(v.detach())
-            for k in acc:
-                acc[k] += losses[k].detach().float()
+                    ema[ck].copy_(v.detach())
+            lt = loss_tot.detach().float()
+            lp = loss_p.detach().float()
+            lf = loss_f.detach().float()
+            lc = lt - cfg.phys_loss_weight * lp - cfg.feas_loss_weight * lf
+            acc["loss"] += lt
+            acc["loss_cfm"] += lc
+            acc["loss_phys"] += lp
+            acc["loss_feas"] += lf
             acc_n += 1
 
         if step in (1, 50, 500, args.steps) or step % 500 == 0:
@@ -721,6 +770,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--compile", action="store_true")
     ap.add_argument(
         "--out-dir", type=Path, default=Path("/mnt/public/daibo/pickup/runs/stage2_out")
     )

@@ -492,9 +492,9 @@ class Stage2ActionPolicy(nn.Module):
         )
         return {
             "loss": total,
-            "loss_cfm": loss_cfm.detach(),
-            "loss_phys": loss_phys.detach(),
-            "loss_feas": loss_feas.detach(),
+            "loss_cfm": loss_cfm.detach().clone(),
+            "loss_phys": loss_phys.detach().clone(),
+            "loss_feas": loss_feas.detach().clone(),
         }
 
     @torch.inference_mode()
