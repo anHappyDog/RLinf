@@ -290,25 +290,90 @@ def test_select_best_candidate_stage1_rerank_and_scramble() -> None:
     b = _synth_stage2_batch(bsz=2, hor=8, nq=16, s1_dim=48)
     b1 = {k: v[:1] for k, v in b.items()}
     a_sel, diag = select_best_candidate_stage1(
-        pol, b1, s1, ad, rerank_k=4, generator=torch.Generator().manual_seed(5)
-    )
-    assert a_sel.shape == (8, 10) and torch.isfinite(a_sel).all()
-    assert diag["cand_std_mm"] >= 0.0 and diag["score_spread_mm"] >= 0.0
-    # Adapter=None (pure FK_diff) & scrambled h_q modes run cleanly.
-    a_no2a, _ = select_best_candidate_stage1(
-        pol, b1, s1, None, rerank_k=4, generator=torch.Generator().manual_seed(5)
-    )
-    assert a_no2a.shape == (8, 10) and torch.isfinite(a_no2a).all()
-    a_scr, _ = select_best_candidate_stage1(
         pol,
         b1,
         s1,
         ad,
         rerank_k=4,
         generator=torch.Generator().manual_seed(5),
-        scramble_hq=b["h_q"][1:2],
+        rerank_mode="stage1",
+        actuator_mode="adapter_2a",
+        is_subgoal=True,
     )
-    assert a_scr.shape == (8, 10) and torch.isfinite(a_scr).all()
+    assert a_sel.shape == (8, 10) and torch.isfinite(a_sel).all()
+    assert diag["cand_std_mm"] >= 0.0 and diag["score_spread_mm"] >= 0.0
+    # Verify tracked_fk, fk_diff, random null, permute_scores, and scramble_hq modes.
+    for am in ("tracked_fk", "fk_diff"):
+        a_m, _ = select_best_candidate_stage1(
+            pol,
+            b1,
+            s1,
+            None,
+            rerank_k=4,
+            generator=torch.Generator().manual_seed(5),
+            rerank_mode="stage1",
+            actuator_mode=am,
+            is_subgoal=False,
+        )
+        assert a_m.shape == (8, 10) and torch.isfinite(a_m).all()
+    for rm in ("random", "permute_scores", "scramble_hq"):
+        a_r, _ = select_best_candidate_stage1(
+            pol,
+            b1,
+            None if rm == "random" else s1,
+            ad,
+            rerank_k=4,
+            generator=torch.Generator().manual_seed(5),
+            rerank_mode=rm,
+            actuator_mode="adapter_2a",
+            scramble_hq=b["h_q"][1:2] if rm == "scramble_hq" else None,
+        )
+        assert a_r.shape == (8, 10) and torch.isfinite(a_r).all()
+    # Fail-fast guards: zero silent fallbacks for missing adapter/scramble_hq or invalid modes.
+    with pytest.raises(ValueError, match="requires a loaded adapter"):
+        select_best_candidate_stage1(
+            pol,
+            b1,
+            s1,
+            None,
+            rerank_k=4,
+            generator=torch.Generator().manual_seed(5),
+            rerank_mode="stage1",
+            actuator_mode="adapter_2a",
+        )
+    with pytest.raises(ValueError, match="requires scramble_hq"):
+        select_best_candidate_stage1(
+            pol,
+            b1,
+            s1,
+            ad,
+            rerank_k=4,
+            generator=torch.Generator().manual_seed(5),
+            rerank_mode="scramble_hq",
+            actuator_mode="adapter_2a",
+            scramble_hq=None,
+        )
+    with pytest.raises(ValueError, match="Unsupported rerank_mode"):
+        select_best_candidate_stage1(
+            pol,
+            b1,
+            s1,
+            ad,
+            rerank_k=4,
+            generator=torch.Generator().manual_seed(5),
+            rerank_mode="bogus",
+        )
+    with pytest.raises(ValueError, match="Unsupported actuator_mode"):
+        select_best_candidate_stage1(
+            pol,
+            b1,
+            s1,
+            ad,
+            rerank_k=4,
+            generator=torch.Generator().manual_seed(5),
+            rerank_mode="stage1",
+            actuator_mode="bogus",
+        )
     # B3 num_samples>1 encodes bsz=1 once via scramble_hq (zero scene leakage).
     p_b3 = Stage2ActionPolicy(
         Stage2Config(

@@ -187,27 +187,65 @@ def morton3d_voxelize(
     s_val = in_box.gather(1, order)
     s_frm = frame_idx.gather(1, order)
 
+    raw_cap = min(max(max_voxels * 4, 8192), max(n_pts, max_voxels))
     is_new = torch.ones_like(s_val)
     is_new[:, 1:] = sorted_key[:, 1:] != sorted_key[:, :-1]
     is_new = is_new & s_val
     vox_id = is_new.long().cumsum(dim=1) - 1
-    keep = s_val & (vox_id >= 0) & (vox_id < max_voxels)
-    safe_vid = vox_id.clamp(0, max_voxels - 1)
+    keep = s_val & (vox_id >= 0) & (vox_id < raw_cap)
+    safe_vid = vox_id.clamp(0, raw_cap - 1)
 
-    # Single fused scatter_add_: [pts(3), nrm(3), occ_hist(L), cnt(1)] = 7 + L cols.
+    # Single fused scatter_add_ over all unique cells in ±core_half: [pts(3), nrm(3), occ_hist(L), cnt(1)].
     f_oh = F.one_hot(s_frm.clamp(0, hist_len - 1), num_classes=hist_len).float()
     kf = keep.float().unsqueeze(-1)
     packed = torch.cat((s_pts, s_nrm, f_oh, torch.ones_like(kf)), dim=-1) * kf
     cols = packed.shape[-1]
-    acc = torch.zeros((bsz, max_voxels, cols), device=dev, dtype=torch.float32)
+    acc = torch.zeros((bsz, raw_cap, cols), device=dev, dtype=torch.float32)
     acc.scatter_add_(1, safe_vid.unsqueeze(-1).expand(-1, -1, cols), packed)
 
     cnt = acc[..., -1]
-    v_valid = cnt > 0.5
+    v_valid_r = cnt > 0.5
     inv_c = 1.0 / cnt.clamp_min(1.0).unsqueeze(-1)
-    v_pos = acc[..., :3] * inv_c
-    v_nrm = F.normalize(acc[..., 3:6], dim=-1, eps=1e-6)
-    v_occ = (acc[..., 6 : 6 + hist_len] > 0.5).float()
+    v_pos_r = acc[..., :3] * inv_c
+    v_nrm_r = F.normalize(acc[..., 3:6], dim=-1, eps=1e-6)
+    v_occ_r = (acc[..., 6 : 6 + hist_len] > 0.5).float()
+
+    # Pure radial selection around contact center (0, 0, z_center) before truncating to max_voxels,
+    # then re-sort kept cells into exact Morton 3D Z-order for windowed local attention.
+    if raw_cap > max_voxels:
+        d2 = (
+            v_pos_r[..., 0].pow(2)
+            + v_pos_r[..., 1].pow(2)
+            + (v_pos_r[..., 2] - zc).pow(2)
+        )
+        d2 = torch.where(v_valid_r, d2, torch.full_like(d2, 1e9))
+        sel = d2.topk(max_voxels, dim=1, largest=False).indices
+        sel3 = sel.unsqueeze(-1).expand(-1, -1, 3)
+        v_pos = v_pos_r.gather(1, sel3)
+        v_nrm = v_nrm_r.gather(1, sel3)
+        v_occ = v_occ_r.gather(1, sel.unsqueeze(-1).expand(-1, -1, hist_len))
+        v_valid = v_valid_r.gather(1, sel)
+    else:
+        v_pos, v_nrm, v_occ, v_valid = v_pos_r, v_nrm_r, v_occ_r, v_valid_r
+
+    rel_v = torch.stack((v_pos[..., 0], v_pos[..., 1], v_pos[..., 2] - zc), dim=-1)
+    ijk_v = (
+        torch.floor((rel_v + core_half) / voxel_size)
+        .to(torch.int32)
+        .clamp(0, n_bins - 1)
+    )
+    code_v = (
+        _part1by2(ijk_v[..., 0])
+        | (_part1by2(ijk_v[..., 1]) << 1)
+        | (_part1by2(ijk_v[..., 2]) << 2)
+    )
+    m_order = torch.argsort(torch.where(v_valid, code_v, sentinel), dim=1, stable=True)
+    mo3 = m_order.unsqueeze(-1).expand(-1, -1, 3)
+    v_pos = v_pos.gather(1, mo3)
+    v_nrm = v_nrm.gather(1, mo3)
+    v_occ = v_occ.gather(1, m_order.unsqueeze(-1).expand(-1, -1, hist_len))
+    v_valid = v_valid.gather(1, m_order)
+
     # Voxel center sub-offset inside 5mm cell.
     v_ijk = torch.floor((v_pos + core_half) / voxel_size)
     v_ctr = (v_ijk + 0.5) * voxel_size - core_half

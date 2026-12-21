@@ -244,6 +244,46 @@ def test_fk_parity_online_tracked_fk_and_goal_energy() -> None:
     assert int(sc["best_idx"].item()) == 1
 
 
+def test_morton3d_voxelize_radial_priority_keeps_contact_object() -> None:
+    from rlinf.models.embodiment.dynamics3d.ops import morton3d_voxelize
+
+    # Dense flat table saturating (-x,-y) Morton corner (>3000 unique 5mm cells) + small +x/+y cube near EE.
+    xs = torch.linspace(-0.195, 0.195, 65)
+    ys = torch.linspace(-0.195, 0.195, 65)
+    gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+    table = torch.stack(
+        (gx.reshape(-1), gy.reshape(-1), torch.zeros(gx.numel())), dim=-1
+    )
+    # 20 object surface points in +x/+y quadrant at z=0.03m, distance ~0.07m from EE center (0,0,0.04).
+    ox = torch.linspace(0.04, 0.08, 5)
+    oy = torch.linspace(0.04, 0.07, 4)
+    oxg, oyg = torch.meshgrid(ox, oy, indexing="ij")
+    obj = torch.stack(
+        (oxg.reshape(-1), oyg.reshape(-1), torch.full((20,), 0.03)), dim=-1
+    )
+    pts = torch.cat((table, obj), dim=0).unsqueeze(0)
+    nrms = torch.zeros_like(pts)
+    nrms[..., 2] = 1.0
+    valid = torch.ones((1, pts.shape[1]), dtype=torch.bool)
+    fidx = torch.zeros((1, pts.shape[1]), dtype=torch.long)
+
+    vp, vf, vv = morton3d_voxelize(
+        pts, nrms, valid, fidx, z_center=torch.tensor([0.04]), max_voxels=1024
+    )
+    assert int(vv.sum().item()) == 1024
+    kept = vp[0][vv[0]]
+    # Every single +x/+y object point (radius <= 107mm) is retained (old Morton corner kept 0%).
+    dmin = torch.cdist(obj, kept).amin(dim=-1)
+    assert float((dmin < 0.010).float().mean().item()) == 1.0
+    # Output is strictly deterministic across repeated calls.
+    vp2, vf2, vv2 = morton3d_voxelize(
+        pts, nrms, valid, fidx, z_center=torch.tensor([0.04]), max_voxels=1024
+    )
+    torch.testing.assert_close(vp, vp2, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(vf, vf2, atol=0.0, rtol=0.0)
+    assert torch.equal(vv, vv2)
+
+
 @pytest.mark.parametrize(
     "ds_name,split",
     [

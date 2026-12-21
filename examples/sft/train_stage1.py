@@ -156,6 +156,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--init-ckpt", type=Path, default=None)
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--seed", type=int, default=42)
@@ -281,6 +282,16 @@ def main(argv: list[str] | None = None) -> None:
             cf_loader = DataLoader(cf_ds, **cf_kw)
 
         raw_model = Stage1Dynamics(cfg).to(device)
+        if args.init_ckpt is not None:
+            ck0 = torch.load(
+                args.init_ckpt.resolve(), map_location="cpu", weights_only=False
+            )
+            sd0 = ck0.get("ema_state_dict") or ck0["model"]
+            raw_model.load_state_dict(
+                {_strip_prefix(k): v for k, v in sd0.items()}, strict=True
+            )
+            if rank == 0:
+                print(f"[train_stage1] warm-started from {args.init_ckpt}", flush=True)
         ema_state = (
             {
                 _strip_prefix(k): v.detach().clone()

@@ -223,6 +223,8 @@ def _build_live_batch(
     deg: str,
     num_queries: int,
     seed: int,
+    *,
+    anchor_focus: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build live 4-frame GPU batch using exact Stage 1 preprocessing (binary mask ONLY)."""
     gen = torch.Generator(device=device).manual_seed(seed & 0x7FFFFFFF)
@@ -298,27 +300,57 @@ def _build_live_batch(
         half=cfg1.coarse_half,
     )
 
-    # Pure geometric query sampling (75% near EE <= 0.20 m + 25% global, 100% unique).
+    # Pure geometric query sampling (zero seg_id >= 2, 100% unique).
     pc, nc, vc = (
         pts_w[:, -1].reshape(1, -1, 3),
         nrm_w[:, -1].reshape(1, -1, 3),
         sv[:, -1].reshape(1, -1),
     )
-    d_anc = (pc - ctr[:, None, :]).norm(dim=-1)
-    near_c = vc & (d_anc <= 0.20)
-    n_glob = max(1, num_queries // 4)
-    n_near = num_queries - n_glob
-    u_n = torch.rand(vc.shape, device=device, generator=gen)
-    ns = torch.where(
-        near_c,
-        u_n + 2.0,
-        torch.where(vc, 1.0 - d_anc.clamp_max(2.0) * 0.25 + 0.1 * u_n, u_n - 10.0),
-    )
-    n_idx = ns.topk(n_near, dim=1).indices
-    u_g = torch.rand(vc.shape, device=device, generator=gen)
-    gs = torch.where(vc, u_g + 1.0, u_g - 10.0)
-    gs.scatter_(1, n_idx, -100.0)
-    qi = torch.cat((n_idx, gs.topk(n_glob, dim=1).indices), dim=1)
+    d_ee = (pc - ctr[:, None, :]).norm(dim=-1)
+    if anchor_focus:
+        # 50% near anchor_w (<=0.08m, z>8mm preferred) + 25% near EE (<=0.20m) + 25% global.
+        anc_t = torch.from_numpy(anchor_w.astype(np.float32)).to(device).view(1, 1, 3)
+        d_obj = (pc - anc_t).norm(dim=-1)
+        n_obj = num_queries // 2
+        n_glob = max(1, num_queries // 4)
+        n_near = num_queries - n_obj - n_glob
+        u_o = torch.rand(vc.shape, device=device, generator=gen)
+        obj_hi = vc & (d_obj <= 0.08) & (pc[..., 2] > 0.008)
+        obj_lo = vc & (d_obj <= 0.12)
+        os_s = torch.where(
+            obj_hi,
+            u_o + 3.0,
+            torch.where(obj_lo, u_o + 2.0, torch.where(vc, u_o + 1.0, u_o - 10.0)),
+        )
+        o_idx = os_s.topk(n_obj, dim=1).indices
+        u_n = torch.rand(vc.shape, device=device, generator=gen)
+        ns = torch.where(
+            vc & (d_ee <= 0.20),
+            u_n + 2.0,
+            torch.where(vc, 1.0 - d_ee.clamp_max(2.0) * 0.25 + 0.1 * u_n, u_n - 10.0),
+        )
+        ns.scatter_(1, o_idx, -100.0)
+        n_idx = ns.topk(n_near, dim=1).indices
+        u_g = torch.rand(vc.shape, device=device, generator=gen)
+        gs = torch.where(vc, u_g + 1.0, u_g - 10.0)
+        gs.scatter_(1, o_idx, -100.0)
+        gs.scatter_(1, n_idx, -100.0)
+        qi = torch.cat((o_idx, n_idx, gs.topk(n_glob, dim=1).indices), dim=1)
+    else:
+        near_c = vc & (d_ee <= 0.20)
+        n_glob = max(1, num_queries // 4)
+        n_near = num_queries - n_glob
+        u_n = torch.rand(vc.shape, device=device, generator=gen)
+        ns = torch.where(
+            near_c,
+            u_n + 2.0,
+            torch.where(vc, 1.0 - d_ee.clamp_max(2.0) * 0.25 + 0.1 * u_n, u_n - 10.0),
+        )
+        n_idx = ns.topk(n_near, dim=1).indices
+        u_g = torch.rand(vc.shape, device=device, generator=gen)
+        gs = torch.where(vc, u_g + 1.0, u_g - 10.0)
+        gs.scatter_(1, n_idx, -100.0)
+        qi = torch.cat((n_idx, gs.topk(n_glob, dim=1).indices), dim=1)
     q3 = qi.unsqueeze(-1).expand(-1, -1, 3)
 
     pose_loc = torch.cat(
@@ -433,14 +465,22 @@ def _estimate_obj_from_depth(
 def select_best_candidate_stage1(
     policy: Stage2ActionPolicy,
     batch: dict[str, torch.Tensor],
-    stage1: Stage1Dynamics,
+    stage1: Stage1Dynamics | None,
     adapter: ExecutionAdapter | None,
     *,
     rerank_k: int,
     generator: torch.Generator,
+    rerank_mode: str = "stage1",
+    actuator_mode: str = "adapter_2a",
+    is_subgoal: bool = False,
     scramble_hq: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Sample K natural CFM candidates from policy and rerank via forward Stage 1 + 2A rollout."""
+    """Sample K natural CFM candidates from policy and select via Stage 1 or null control."""
+    valid_rerank = ("stage1", "random", "permute_scores", "scramble_hq")
+    if rerank_mode not in valid_rerank:
+        raise ValueError(
+            f"Unsupported rerank_mode={rerank_mode!r}; expected {valid_rerank}"
+        )
     dev = batch["anchor_loc"].device
     k_n = int(rerank_k)
     with torch.amp.autocast(
@@ -450,12 +490,36 @@ def select_best_candidate_stage1(
             batch, nfe=8, num_samples=k_n, generator=generator
         ).float()  # [K, H, 10]
 
+    end_pos = a_cands[:, :, :3].sum(dim=1)  # [K, 3]
+    cand_std_mm = float(end_pos.std(dim=0, correction=0).norm().item() * 1000.0)
+    qp = batch["query_pts"].float()
+    qv = batch["query_valid"].bool()
+    anc = batch["anchor_loc"].float()
+    n_obj_q = float(
+        (
+            qv[0]
+            & (qp[0, :, 2] > policy.config.patch_min_z_m)
+            & ((qp[0] - anc[0]).norm(dim=-1) <= policy.config.goal_anchor_radius_m)
+        )
+        .sum()
+        .item()
+    )
+    if rerank_mode == "random":
+        # True RNG-matched K-sample null control (always picks candidate 0).
+        return a_cands[0].cpu(), {
+            "cand_std_mm": cand_std_mm,
+            "chosen_diff_mm": 0.0,
+            "score_spread_mm": 0.0,
+            "n_obj_q": n_obj_q,
+        }
+    if stage1 is None:
+        raise ValueError(f"rerank_mode={rerank_mode!r} requires loaded Stage 1")
+
     b_k = {
         key: val.expand(k_n, *([-1] * (val.ndim - 1)))
         for key, val in batch.items()
         if isinstance(val, torch.Tensor)
     }
-
     pose_c = b_k["ee_pose_cur_loc"].float()
     b_fk, b_nrm, b_rad = ee_local_delta_pose6d_to_boundary(
         pose_c[:, :3],
@@ -466,7 +530,9 @@ def select_best_candidate_stage1(
         grip_mode="width",
         max_open=policy.config.grip_scale_m,
     )
-    if adapter is not None:
+    if actuator_mode == "adapter_2a":
+        if adapter is None:
+            raise ValueError("actuator_mode='adapter_2a' requires a loaded adapter")
         b_exec = adapter(
             b_k["ee_pts_obs_hist"],
             b_k["ee_pts_cmd_hist"],
@@ -474,14 +540,25 @@ def select_best_candidate_stage1(
             b_k["voxel_pos"],
             b_k["voxel_valid"],
         )
-    else:
+    elif actuator_mode == "tracked_fk":
+        b_exec = online_tracked_fk(
+            batch["ee_pts_obs_hist"].float(),
+            batch["ee_pts_cmd_hist"].float(),
+            b_fk.unsqueeze(0),
+        )[0]
+    elif actuator_mode == "fk_diff":
         b_exec = b_fk
+    else:
+        raise ValueError(
+            f"Unsupported actuator_mode={actuator_mode!r}; expected ('adapter_2a', 'tracked_fk', 'fk_diff')"
+        )
     b_val = torch.ones(b_rad.shape, device=dev, dtype=torch.bool)
-    hq_src = (
-        scramble_hq.to(device=dev, dtype=batch["h_q"].dtype)
-        if scramble_hq is not None
-        else batch["h_q"]
-    )
+    if rerank_mode == "scramble_hq":
+        if scramble_hq is None:
+            raise ValueError("rerank_mode='scramble_hq' requires scramble_hq")
+        hq_src = scramble_hq.to(device=dev, dtype=batch["h_q"].dtype)
+    else:
+        hq_src = batch["h_q"]
     with torch.amp.autocast(
         dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
     ):
@@ -500,9 +577,6 @@ def select_best_candidate_stage1(
             b_k["dt_s"],
         ).float()  # [K, Q, H, 3]
 
-    qp = batch["query_pts"].float()
-    qv = batch["query_valid"].bool()
-    anc = batch["anchor_loc"].float()
     wq = soft_patch_weights(
         qp,
         qv,
@@ -516,27 +590,26 @@ def select_best_candidate_stage1(
     u_g = g_end / g_mag
     proj = (p_end * u_g[None]).sum(dim=-1)
     perp = (p_end - proj[:, None] * u_g[None]).norm(dim=-1)
-    # Scale-invariant progress along goal minus lateral drift and overshoot + table clearance.
-    r_goal = proj.clamp_max(g_mag) - perp - 0.5 * (proj - g_mag).clamp_min(0.0)
+    # No hard overshoot sign-inversion on intermediate subgoals; gentle brake near final goal.
+    if is_subgoal:
+        r_goal = proj.clamp_max(g_mag * 1.5) - 1.2 * perp
+    else:
+        r_goal = (
+            proj.clamp_max(g_mag) - 1.2 * perp - 0.5 * (proj - g_mag).clamp_min(0.0)
+        )
     r_feas = -2.0 * F.relu(policy.config.table_z_floor_m - b_exec[..., 2]).mean(
         dim=(1, 2)
     )
     scores = r_goal + r_feas
-    best_i = int(scores.argmax().item())
+    if rerank_mode == "permute_scores":
+        best_i = int(
+            torch.randint(0, k_n, (1,), device=dev, generator=generator).item()
+        )
+    else:
+        best_i = int(scores.argmax().item())
 
-    end_pos = a_cands[:, :, :3].sum(dim=1)  # [K, 3]
-    cand_std_mm = float(end_pos.std(dim=0, correction=0).norm().item() * 1000.0)
     chosen_diff_mm = float((end_pos[best_i] - end_pos[0]).norm().item() * 1000.0)
     score_spread_mm = float((scores.max() - scores.min()).item() * 1000.0)
-    n_obj_q = float(
-        (
-            qv[0]
-            & (qp[0, :, 2] > policy.config.patch_min_z_m)
-            & ((qp[0] - anc[0]).norm(dim=-1) <= policy.config.goal_anchor_radius_m)
-        )
-        .sum()
-        .item()
-    )
     return a_cands[best_i].cpu(), {
         "cand_std_mm": cand_std_mm,
         "chosen_diff_mm": chosen_diff_mm,
@@ -556,7 +629,8 @@ def eval_closed_loop_task(
     device: torch.device,
     adapter: ExecutionAdapter | None = None,
     rerank_k: int = 1,
-    rerank_scramble: bool = False,
+    rerank_mode: str = "stage1",
+    actuator_mode: str = "adapter_2a",
     exec_steps: int = 4,
     max_cycles: int = 16,
     seed_offset: int = 5000,
@@ -604,12 +678,13 @@ def eval_closed_loop_task(
     hor = policy.config.horizon
     use_rerank = int(rerank_k) > 1
     n_q_live = 192 if use_rerank else 64
+    need_s1_rerank = use_rerank and rerank_mode != "random"
     scramble_hq_cur: torch.Tensor | None = None
 
     try:
-        if use_rerank and rerank_scramble:
+        if use_rerank and rerank_mode == "scramble_hq":
             if stage1 is None:
-                raise ValueError("rerank_scramble requires loaded Stage 1 model")
+                raise ValueError("scramble_hq requires loaded Stage 1 model")
             # Capture a real live SAPIEN scene from a disjoint seed for exact-norm mismatched h_q.
             env.reset(seed=seed_offset + 777)
             eu.agent.reset(qi)
@@ -741,25 +816,31 @@ def eval_closed_loop_task(
                         est_obj,
                         g_disp,
                         cfg1,
-                        stage1,
+                        stage1
+                        if (need_s1_rerank or policy.config.arm != "B0")
+                        else None,
                         device,
                         deg,
                         n_q_live,
                         ep_seed * 100 + cyc,
+                        anchor_focus=use_rerank,
                     )
                     if use_rerank:
-                        if stage1 is None:
-                            raise ValueError("rerank_k > 1 requires loaded Stage 1")
-                        if ep_first_hq is None:
+                        if need_s1_rerank and ep_first_hq is None:
                             ep_first_hq = batch["h_q"].detach().clone()
                         a_chunk, d_info = select_best_candidate_stage1(
                             policy,
                             batch,
-                            stage1,
+                            stage1 if need_s1_rerank else None,
                             adapter,
                             rerank_k=rerank_k,
                             generator=gen_act,
-                            scramble_hq=scramble_hq_cur if rerank_scramble else None,
+                            rerank_mode=rerank_mode,
+                            actuator_mode=actuator_mode,
+                            is_subgoal=(rmag > 0.105),
+                            scramble_hq=scramble_hq_cur
+                            if rerank_mode == "scramble_hq"
+                            else None,
                         )
                         for dk, dv in d_info.items():
                             diag_acc[dk].append(dv)
@@ -788,8 +869,12 @@ def eval_closed_loop_task(
                         z_pad + ROBOTIQ_PAD_TIP_OFFSET_M
                     )
                     p_tcp[2] = max(p_tcp[2], 0.018)
+                    # Log exact clamped EE boundary sent to the controller.
+                    p_ee_clamped = p_tcp + r_tcp[:, 2] * (
+                        z_pad + ROBOTIQ_PAD_TIP_OFFSET_M
+                    )
                     ee_cmd_k, _, _ = ee_surface_from_pose(
-                        p_cur_t.numpy().astype(np.float64),
+                        p_ee_clamped,
                         _rot_to_quat_wxyz(r_cur_t.numpy().astype(np.float64)),
                         g_w_cmd,
                         ee_mode=EE_MODE_PARALLEL_JAW,
@@ -837,7 +922,7 @@ def eval_closed_loop_task(
             progs_mm.append(prog)
             final_dists_mm.append(fin_dist * 1000.0)
             max_lifts_mm.append(max_lift * 1000.0)
-            if use_rerank and rerank_scramble and ep_first_hq is not None:
+            if use_rerank and rerank_mode == "scramble_hq" and ep_first_hq is not None:
                 scramble_hq_cur = ep_first_hq
     finally:
         env.close()
@@ -848,7 +933,8 @@ def eval_closed_loop_task(
         "n_episodes": n_episodes,
         "seed_offset": seed_offset,
         "rerank_k": int(rerank_k),
-        "rerank_scramble": bool(rerank_scramble),
+        "rerank_mode": rerank_mode,
+        "actuator_mode": actuator_mode,
         "success_rate": round(float(np.mean(succs)), 4),
         "success_ci95": _boot_ci(succs),
         "lift_rate": round(float(np.mean(lifts)), 4),
@@ -880,7 +966,16 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--n-episodes", type=int, default=20)
     ap.add_argument("--seed-offset", type=int, default=5000)
     ap.add_argument("--rerank-k", type=int, default=1)
-    ap.add_argument("--rerank-scramble", action="store_true")
+    ap.add_argument(
+        "--rerank-mode",
+        choices=("stage1", "random", "permute_scores", "scramble_hq"),
+        default="stage1",
+    )
+    ap.add_argument(
+        "--actuator-mode",
+        choices=("adapter_2a", "tracked_fk", "fk_diff"),
+        default="adapter_2a",
+    )
     ap.add_argument("--out-json", type=Path, required=True)
     args = ap.parse_args(argv)
 
@@ -892,7 +987,8 @@ def main(argv: list[str] | None = None) -> None:
         "policy_ckpt": str(args.policy_ckpt) if args.policy_ckpt else None,
         "adapter_ckpt": str(args.adapter_ckpt) if args.adapter_ckpt else None,
         "rerank_k": int(args.rerank_k),
-        "rerank_scramble": bool(args.rerank_scramble),
+        "rerank_mode": args.rerank_mode,
+        "actuator_mode": args.actuator_mode,
         "degradation_mode": args.degradation_mode,
     }
     t0 = time.perf_counter()
@@ -921,7 +1017,9 @@ def main(argv: list[str] | None = None) -> None:
         policy = Stage2ActionPolicy(cfg2).to(dev).eval()
         policy.load_state_dict(ck2["ema_state_dict"], strict=True)
         stage1 = None
-        if cfg2.arm != "B0" or int(args.rerank_k) > 1:
+        if cfg2.arm != "B0" or (
+            int(args.rerank_k) > 1 and args.rerank_mode != "random"
+        ):
             stage1 = Stage1Dynamics(cfg1).to(dev).eval()
             stage1.load_state_dict(
                 ck1.get("ema_state_dict") or ck1["model"], strict=True
@@ -940,7 +1038,8 @@ def main(argv: list[str] | None = None) -> None:
                 device=dev,
                 adapter=ad,
                 rerank_k=args.rerank_k,
-                rerank_scramble=args.rerank_scramble,
+                rerank_mode=args.rerank_mode,
+                actuator_mode=args.actuator_mode,
                 seed_offset=args.seed_offset,
             )
             out["tasks"][task] = res
