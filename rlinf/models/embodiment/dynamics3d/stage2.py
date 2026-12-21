@@ -553,11 +553,14 @@ class Stage2ActionPolicy(nn.Module):
         batch: dict[str, Any],
         *,
         nfe: int = 8,
+        num_samples: int = 1,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Integrate x1-CFM ODE from standard Gaussian over ``nfe`` Euler steps."""
         cfg = self.config
         c_cond, _ = self._encode_cond(batch)
+        if num_samples > 1:
+            c_cond = c_cond.repeat_interleave(int(num_samples), dim=0)
         bsz = c_cond.shape[0]
         dev = c_cond.device
         a = torch.randn(

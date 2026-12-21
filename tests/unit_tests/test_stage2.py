@@ -269,3 +269,73 @@ def test_soft_patch_weights_excludes_table_and_b3_norm_parity() -> None:
     s1 = _tiny_stage1()
     ad = ExecutionAdapter(hist_len=4, dim=32).eval()
     assert torch.isfinite(pol.train().compute_loss(b1_s, stage1=s1, adapter=ad)["loss"])
+
+
+def test_select_best_candidate_stage1_rerank_and_scramble() -> None:
+    import numpy as np
+
+    from examples.sft.eval_stage2_closedloop import (
+        _rot_to_quat_wxyz,
+        select_best_candidate_stage1,
+    )
+    from rlinf.models.embodiment.dynamics3d.schema import (
+        EE_MODE_PARALLEL_JAW,
+        ee_surface_from_pose,
+    )
+
+    s1 = _tiny_stage1()
+    ad = ExecutionAdapter(hist_len=4, dim=32).eval()
+    cfg = Stage2Config(dim=48, heads=4, layers=2, arch="dit", arm="B0", stage1_dim=48)
+    pol = Stage2ActionPolicy(cfg).eval()
+    b = _synth_stage2_batch(bsz=2, hor=8, nq=16, s1_dim=48)
+    b1 = {k: v[:1] for k, v in b.items()}
+    a_sel, diag = select_best_candidate_stage1(
+        pol, b1, s1, ad, rerank_k=4, generator=torch.Generator().manual_seed(5)
+    )
+    assert a_sel.shape == (8, 10) and torch.isfinite(a_sel).all()
+    assert diag["cand_std_mm"] >= 0.0 and diag["score_spread_mm"] >= 0.0
+    # Adapter=None (pure FK_diff) & scrambled h_q modes run cleanly.
+    a_no2a, _ = select_best_candidate_stage1(
+        pol, b1, s1, None, rerank_k=4, generator=torch.Generator().manual_seed(5)
+    )
+    assert a_no2a.shape == (8, 10) and torch.isfinite(a_no2a).all()
+    a_scr, _ = select_best_candidate_stage1(
+        pol,
+        b1,
+        s1,
+        ad,
+        rerank_k=4,
+        generator=torch.Generator().manual_seed(5),
+        scramble_hq=b["h_q"][1:2],
+    )
+    assert a_scr.shape == (8, 10) and torch.isfinite(a_scr).all()
+    # B3 num_samples>1 encodes bsz=1 once via scramble_hq (zero scene leakage).
+    p_b3 = Stage2ActionPolicy(
+        Stage2Config(
+            dim=48,
+            heads=4,
+            layers=2,
+            arch="dit",
+            arm="B3",
+            stage1_dim=48,
+            num_queries=16,
+        )
+    ).eval()
+    p_b3.set_b3_scramble_bank(torch.full((2, 16, 48), 5.0), torch.full((2, 48), 5.0))
+    b_alt = dict(b1)
+    b_alt["h_q"] = b1["h_q"] + 100.0
+    a_b3_1 = p_b3.sample(
+        b1, nfe=4, num_samples=4, generator=torch.Generator().manual_seed(9)
+    )
+    a_b3_2 = p_b3.sample(
+        b_alt, nfe=4, num_samples=4, generator=torch.Generator().manual_seed(9)
+    )
+    torch.testing.assert_close(a_b3_1, a_b3_2, atol=1e-6, rtol=1e-6)
+    # ee_surface_from_pose matches _rot_to_quat_wxyz world-pose convention.
+    pts_c, _, _ = ee_surface_from_pose(
+        np.array([0.1, 0.0, 0.05]),
+        _rot_to_quat_wxyz(np.eye(3)),
+        0.04,
+        ee_mode=EE_MODE_PARALLEL_JAW,
+    )
+    assert pts_c.shape == (32, 3) and np.isfinite(pts_c).all()

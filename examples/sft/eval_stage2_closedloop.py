@@ -18,6 +18,7 @@ import gymnasium as gym
 import mani_skill.envs  # noqa: F401
 import numpy as np
 import torch
+import torch.nn.functional as F
 from mani_skill.utils.structs.types import SimConfig
 from scipy.spatial.transform import Rotation
 
@@ -39,6 +40,7 @@ from rlinf.models.embodiment.dynamics3d.data import (  # noqa: E402
 from rlinf.models.embodiment.dynamics3d.fk import (  # noqa: E402
     ROBOTIQ_PAD_TIP_OFFSET_M,
     ROBOTIQ_TCP_Z_M,
+    ee_local_delta_pose6d_to_boundary,
     online_tracked_fk,
     rot6d_to_rotmat_torch,
 )
@@ -62,11 +64,13 @@ from rlinf.models.embodiment.dynamics3d.schema import (  # noqa: E402
     SEG_AGENT,
     SEG_STATIC,
     ee_surface_from_pose,
+    quat_wxyz_to_rotmat_torch,
 )
 from rlinf.models.embodiment.dynamics3d.stage2 import (  # noqa: E402
     ExecutionAdapter,
     Stage2ActionPolicy,
     Stage2Config,
+    soft_patch_weights,
 )
 
 ROBOT_UID = "fr3_robotiq_2f85_wristcam"
@@ -251,6 +255,13 @@ def _build_live_batch(
         .unsqueeze(0)
         .to(device)
     )
+    ee_ch = (
+        torch.from_numpy(
+            np.stack([f.get("ee_pts_cmd", f["ee_pts"]) for f in hist_frames], axis=0)
+        )
+        .unsqueeze(0)
+        .to(device)
+    )
     cur_p = hist_frames[-1]["ee_pose"]
     pose_w = torch.from_numpy(cur_p.copy()).unsqueeze(0).to(device)
     ee_yaw = ee_yaw_from_quat_wxyz(pose_w[:, 3:7])
@@ -318,6 +329,7 @@ def _build_live_batch(
         dim=-1,
     )
     ee_h_loc = _rot_z_vec(ee_h - orig[:, None, None, :], -ee_yaw)
+    ee_ch_loc = _rot_z_vec(ee_ch - orig[:, None, None, :], -ee_yaw)
     ee_n0 = _rot_z_vec(
         torch.from_numpy(hist_frames[-1]["ee_nrm"]).unsqueeze(0).to(device), -ee_yaw
     )
@@ -341,6 +353,7 @@ def _build_live_batch(
             [[hist_frames[-1]["grip"]]], device=device, dtype=torch.float32
         ),
         "ee_pts_obs_hist": ee_h_loc,
+        "ee_pts_cmd_hist": ee_ch_loc,
         "ee_pts_obs": ee_h_loc[:, -1],
         "ee_normals_obs": ee_n0,
         "ee_radii_obs": ee_r0,
@@ -416,6 +429,122 @@ def _estimate_obj_from_depth(
     return prev_obj_w
 
 
+@torch.inference_mode()
+def select_best_candidate_stage1(
+    policy: Stage2ActionPolicy,
+    batch: dict[str, torch.Tensor],
+    stage1: Stage1Dynamics,
+    adapter: ExecutionAdapter | None,
+    *,
+    rerank_k: int,
+    generator: torch.Generator,
+    scramble_hq: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Sample K natural CFM candidates from policy and rerank via forward Stage 1 + 2A rollout."""
+    dev = batch["anchor_loc"].device
+    k_n = int(rerank_k)
+    with torch.amp.autocast(
+        dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
+    ):
+        a_cands = policy.sample(
+            batch, nfe=8, num_samples=k_n, generator=generator
+        ).float()  # [K, H, 10]
+
+    b_k = {
+        key: val.expand(k_n, *([-1] * (val.ndim - 1)))
+        for key, val in batch.items()
+        if isinstance(val, torch.Tensor)
+    }
+
+    pose_c = b_k["ee_pose_cur_loc"].float()
+    b_fk, b_nrm, b_rad = ee_local_delta_pose6d_to_boundary(
+        pose_c[:, :3],
+        quat_wxyz_to_rotmat_torch(pose_c[:, 3:7]),
+        b_k["grip_cur"].float().squeeze(-1),
+        a_cands,
+        ee_mode=policy.config.ee_mode,
+        grip_mode="width",
+        max_open=policy.config.grip_scale_m,
+    )
+    if adapter is not None:
+        b_exec = adapter(
+            b_k["ee_pts_obs_hist"],
+            b_k["ee_pts_cmd_hist"],
+            b_fk,
+            b_k["voxel_pos"],
+            b_k["voxel_valid"],
+        )
+    else:
+        b_exec = b_fk
+    b_val = torch.ones(b_rad.shape, device=dev, dtype=torch.bool)
+    hq_src = (
+        scramble_hq.to(device=dev, dtype=batch["h_q"].dtype)
+        if scramble_hq is not None
+        else batch["h_q"]
+    )
+    with torch.amp.autocast(
+        dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")
+    ):
+        pred_disp = stage1.decoder.readout_horizon(
+            hq_src.expand(k_n, -1, -1),
+            b_k["query_pts"],
+            b_k["query_valid"],
+            b_k["ee_pts_obs"],
+            b_k["ee_normals_obs"],
+            b_k["ee_radii_obs"],
+            b_k["ee_valid_obs"],
+            b_exec,
+            b_nrm,
+            b_rad,
+            b_val,
+            b_k["dt_s"],
+        ).float()  # [K, Q, H, 3]
+
+    qp = batch["query_pts"].float()
+    qv = batch["query_valid"].bool()
+    anc = batch["anchor_loc"].float()
+    wq = soft_patch_weights(
+        qp,
+        qv,
+        anc,
+        radius_m=policy.config.goal_anchor_radius_m,
+        min_z_m=policy.config.patch_min_z_m,
+    )
+    p_end = torch.einsum("q,kqd->kd", wq[0], pred_disp[:, :, -1])  # [K, 3]
+    g_end = batch["goal_disp"][0, -1].float()  # [3]
+    g_mag = g_end.norm().clamp_min(1e-4)
+    u_g = g_end / g_mag
+    proj = (p_end * u_g[None]).sum(dim=-1)
+    perp = (p_end - proj[:, None] * u_g[None]).norm(dim=-1)
+    # Scale-invariant progress along goal minus lateral drift and overshoot + table clearance.
+    r_goal = proj.clamp_max(g_mag) - perp - 0.5 * (proj - g_mag).clamp_min(0.0)
+    r_feas = -2.0 * F.relu(policy.config.table_z_floor_m - b_exec[..., 2]).mean(
+        dim=(1, 2)
+    )
+    scores = r_goal + r_feas
+    best_i = int(scores.argmax().item())
+
+    end_pos = a_cands[:, :, :3].sum(dim=1)  # [K, 3]
+    cand_std_mm = float(end_pos.std(dim=0, correction=0).norm().item() * 1000.0)
+    chosen_diff_mm = float((end_pos[best_i] - end_pos[0]).norm().item() * 1000.0)
+    score_spread_mm = float((scores.max() - scores.min()).item() * 1000.0)
+    n_obj_q = float(
+        (
+            qv[0]
+            & (qp[0, :, 2] > policy.config.patch_min_z_m)
+            & ((qp[0] - anc[0]).norm(dim=-1) <= policy.config.goal_anchor_radius_m)
+        )
+        .sum()
+        .item()
+    )
+    return a_cands[best_i].cpu(), {
+        "cand_std_mm": cand_std_mm,
+        "chosen_diff_mm": chosen_diff_mm,
+        "score_spread_mm": score_spread_mm,
+        "n_obj_q": n_obj_q,
+    }
+
+
 def eval_closed_loop_task(
     policy: Stage2ActionPolicy,
     stage1: Stage1Dynamics | None,
@@ -425,6 +554,9 @@ def eval_closed_loop_task(
     n_episodes: int,
     deg: str,
     device: torch.device,
+    adapter: ExecutionAdapter | None = None,
+    rerank_k: int = 1,
+    rerank_scramble: bool = False,
     exec_steps: int = 4,
     max_cycles: int = 16,
     seed_offset: int = 5000,
@@ -463,9 +595,55 @@ def eval_closed_loop_task(
     base_cam, hand_cam = eu._sensors["base_camera"], eu._sensors["hand_camera"]
 
     succs, lifts, progs_mm, final_dists_mm, max_lifts_mm = [], [], [], [], []
+    diag_acc: dict[str, list[float]] = {
+        "cand_std_mm": [],
+        "chosen_diff_mm": [],
+        "score_spread_mm": [],
+        "n_obj_q": [],
+    }
     hor = policy.config.horizon
+    use_rerank = int(rerank_k) > 1
+    n_q_live = 192 if use_rerank else 64
+    scramble_hq_cur: torch.Tensor | None = None
 
     try:
+        if use_rerank and rerank_scramble:
+            if stage1 is None:
+                raise ValueError("rerank_scramble requires loaded Stage 1 model")
+            # Capture a real live SAPIEN scene from a disjoint seed for exact-norm mismatched h_q.
+            env.reset(seed=seed_offset + 777)
+            eu.agent.reset(qi)
+            ms.settle_maniskill_env(env, settle_steps=10)
+            eu.scene.update_render()
+            d0, s0, k0, c0 = _capture_binary_depth(base_cam, robot_segs, 2.50)
+            d1, s1, k1, c1 = _capture_binary_depth(hand_cam, robot_segs, 1.20)
+            tp, ree, gwm, ep, en, er = _live_ee_state(env)
+            f_scr = {
+                "depth": np.stack((d0, d1), axis=0),
+                "seg": np.stack((s0, s1), axis=0),
+                "cam_k": np.stack((k0, k1), axis=0),
+                "c2w": np.stack((c0, c1), axis=0),
+                "ee_pts": ep,
+                "ee_pts_cmd": ep,
+                "ee_nrm": en,
+                "ee_rad": er,
+                "ee_pose": np.array([*tp, *_rot_to_quat_wxyz(ree)], dtype=np.float32),
+                "grip": np.float32(gwm),
+            }
+            with torch.inference_mode():
+                b_scr = _build_live_batch(
+                    [f_scr] * cfg1.hist_len,
+                    np.zeros(3, dtype=np.float64),
+                    np.zeros((hor, 3), dtype=np.float32),
+                    cfg1,
+                    stage1,
+                    device,
+                    deg,
+                    n_q_live,
+                    seed_offset + 777,
+                )
+                scramble_hq_cur = b_scr["h_q"].detach().clone()
+
         for epi in range(n_episodes):
             ep_seed = seed_offset + epi
             env.reset(seed=ep_seed)
@@ -505,7 +683,9 @@ def eval_closed_loop_task(
             eu._obs_mode = om
             eu.scene.update_render()
 
-            def _capture_frame() -> dict[str, np.ndarray]:
+            def _capture_frame(
+                ee_cmd_pts: np.ndarray | None = None,
+            ) -> dict[str, np.ndarray]:
                 d0, s0, k0, c0 = _capture_binary_depth(base_cam, robot_segs, 2.50)
                 d1, s1, k1, c1 = _capture_binary_depth(hand_cam, robot_segs, 1.20)
                 tip_p, r_ee, gw_m, ee_pts, ee_n, ee_r = _live_ee_state(env)
@@ -516,6 +696,7 @@ def eval_closed_loop_task(
                     "cam_k": np.stack((k0, k1), axis=0),
                     "c2w": np.stack((c0, c1), axis=0),
                     "ee_pts": ee_pts,
+                    "ee_pts_cmd": ee_cmd_pts if ee_cmd_pts is not None else ee_pts,
                     "ee_nrm": ee_n,
                     "ee_rad": ee_r,
                     "ee_pose": np.array([*tip_p, *qo], dtype=np.float32),
@@ -538,6 +719,7 @@ def eval_closed_loop_task(
                 )
             gen_act = torch.Generator(device=device).manual_seed(ep_seed * 31)
 
+            ep_first_hq: torch.Tensor | None = None
             for cyc in range(max_cycles):
                 if task == "PushCube-v1":
                     rem = tgt_w - est_obj
@@ -562,19 +744,36 @@ def eval_closed_loop_task(
                         stage1,
                         device,
                         deg,
-                        64,
+                        n_q_live,
                         ep_seed * 100 + cyc,
                     )
-                    with torch.amp.autocast(
-                        device.type,
-                        dtype=torch.bfloat16,
-                        enabled=(device.type == "cuda"),
-                    ):
-                        a_chunk = (
-                            policy.sample(batch, nfe=8, generator=gen_act)[0]
-                            .float()
-                            .cpu()
+                    if use_rerank:
+                        if stage1 is None:
+                            raise ValueError("rerank_k > 1 requires loaded Stage 1")
+                        if ep_first_hq is None:
+                            ep_first_hq = batch["h_q"].detach().clone()
+                        a_chunk, d_info = select_best_candidate_stage1(
+                            policy,
+                            batch,
+                            stage1,
+                            adapter,
+                            rerank_k=rerank_k,
+                            generator=gen_act,
+                            scramble_hq=scramble_hq_cur if rerank_scramble else None,
                         )
+                        for dk, dv in d_info.items():
+                            diag_acc[dk].append(dv)
+                    else:
+                        with torch.amp.autocast(
+                            device.type,
+                            dtype=torch.bfloat16,
+                            enabled=(device.type == "cuda"),
+                        ):
+                            a_chunk = (
+                                policy.sample(batch, nfe=8, generator=gen_act)[0]
+                                .float()
+                                .cpu()
+                            )
 
                 tip_p, r_ee, _, _, _, _ = _live_ee_state(env)
                 p_cur_t = torch.from_numpy(tip_p.astype(np.float32))
@@ -582,17 +781,22 @@ def eval_closed_loop_task(
                 for k in range(min(exec_steps, hor)):
                     p_cur_t = p_cur_t + r_cur_t @ a_chunk[k, :3]
                     r_cur_t = r_cur_t @ rot6d_to_rotmat_torch(a_chunk[k, 3:9])
-                    g_c, z_pad = _aperture_to_robotiq_closedness(
-                        float(a_chunk[k, 9].item())
-                    )
+                    g_w_cmd = float(np.clip(a_chunk[k, 9].item(), 0.0, MAX_GRIP_OPEN_M))
+                    g_c, z_pad = _aperture_to_robotiq_closedness(g_w_cmd)
                     r_tcp = r_cur_t.numpy().astype(np.float64) @ _TCP_TO_EE_ROT
                     p_tcp = p_cur_t.numpy().astype(np.float64) - r_tcp[:, 2] * (
                         z_pad + ROBOTIQ_PAD_TIP_OFFSET_M
                     )
                     p_tcp[2] = max(p_tcp[2], 0.018)
+                    ee_cmd_k, _, _ = ee_surface_from_pose(
+                        p_cur_t.numpy().astype(np.float64),
+                        _rot_to_quat_wxyz(r_cur_t.numpy().astype(np.float64)),
+                        g_w_cmd,
+                        ee_mode=EE_MODE_PARALLEL_JAW,
+                    )
                     env.step(ms._world_pose_to_ms_action(p_tcp, r_tcp, g_c, rpw, rrw))
                     eu.scene.update_render()
-                    hist.append(_capture_frame())
+                    hist.append(_capture_frame(ee_cmd_pts=ee_cmd_k.astype(np.float32)))
 
                 # Ground-truth metric tracking only (never fed to policy); update depth tracker post-step.
                 gt_obj = actor.pose.p[0].detach().cpu().numpy().astype(np.float64)
@@ -633,14 +837,18 @@ def eval_closed_loop_task(
             progs_mm.append(prog)
             final_dists_mm.append(fin_dist * 1000.0)
             max_lifts_mm.append(max_lift * 1000.0)
+            if use_rerank and rerank_scramble and ep_first_hq is not None:
+                scramble_hq_cur = ep_first_hq
     finally:
         env.close()
 
-    return {
+    res_out: dict[str, Any] = {
         "task": task,
         "degradation": deg,
         "n_episodes": n_episodes,
         "seed_offset": seed_offset,
+        "rerank_k": int(rerank_k),
+        "rerank_scramble": bool(rerank_scramble),
         "success_rate": round(float(np.mean(succs)), 4),
         "success_ci95": _boot_ci(succs),
         "lift_rate": round(float(np.mean(lifts)), 4),
@@ -652,6 +860,11 @@ def eval_closed_loop_task(
         "ep_lift": [int(x) for x in lifts],
         "ep_final_dist_mm": [round(float(x), 1) for x in final_dists_mm],
     }
+    if use_rerank and diag_acc["cand_std_mm"]:
+        res_out["rerank_diag"] = {
+            k: round(float(np.mean(v)), 2) for k, v in diag_acc.items()
+        }
+    return res_out
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -666,6 +879,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--degradation-mode", type=str, default="clean")
     ap.add_argument("--n-episodes", type=int, default=20)
     ap.add_argument("--seed-offset", type=int, default=5000)
+    ap.add_argument("--rerank-k", type=int, default=1)
+    ap.add_argument("--rerank-scramble", action="store_true")
     ap.add_argument("--out-json", type=Path, required=True)
     args = ap.parse_args(argv)
 
@@ -675,23 +890,28 @@ def main(argv: list[str] | None = None) -> None:
     out: dict[str, Any] = {
         "stage1_ckpt": str(args.stage1_ckpt),
         "policy_ckpt": str(args.policy_ckpt) if args.policy_ckpt else None,
+        "adapter_ckpt": str(args.adapter_ckpt) if args.adapter_ckpt else None,
+        "rerank_k": int(args.rerank_k),
+        "rerank_scramble": bool(args.rerank_scramble),
         "degradation_mode": args.degradation_mode,
     }
     t0 = time.perf_counter()
 
-    if args.adapter_ckpt is not None and args.sapien_eval_dir is not None:
+    ad: ExecutionAdapter | None = None
+    if args.adapter_ckpt is not None:
         a_ck = torch.load(
             args.adapter_ckpt.resolve(), map_location="cpu", weights_only=False
         )
         ad = ExecutionAdapter(hist_len=a_ck["hist_len"], dim=a_ck["dim"]).to(dev).eval()
         ad.load_state_dict(a_ck["state_dict"], strict=True)
-        out["adapter_2a_sapien_zero_shot"] = eval_adapter_zero_shot_sapien(
-            ad, args.sapien_eval_dir, cfg1, dev
-        )
-        print(
-            f"[eval_stage2_cl] 2A zero-shot SAPIEN: {out['adapter_2a_sapien_zero_shot']}",
-            flush=True,
-        )
+        if args.sapien_eval_dir is not None:
+            out["adapter_2a_sapien_zero_shot"] = eval_adapter_zero_shot_sapien(
+                ad, args.sapien_eval_dir, cfg1, dev
+            )
+            print(
+                f"[eval_stage2_cl] 2A zero-shot SAPIEN: {out['adapter_2a_sapien_zero_shot']}",
+                flush=True,
+            )
 
     if args.policy_ckpt is not None:
         ck2 = torch.load(
@@ -701,7 +921,7 @@ def main(argv: list[str] | None = None) -> None:
         policy = Stage2ActionPolicy(cfg2).to(dev).eval()
         policy.load_state_dict(ck2["ema_state_dict"], strict=True)
         stage1 = None
-        if cfg2.arm != "B0":
+        if cfg2.arm != "B0" or int(args.rerank_k) > 1:
             stage1 = Stage1Dynamics(cfg1).to(dev).eval()
             stage1.load_state_dict(
                 ck1.get("ema_state_dict") or ck1["model"], strict=True
@@ -718,6 +938,9 @@ def main(argv: list[str] | None = None) -> None:
                 n_episodes=args.n_episodes,
                 deg=args.degradation_mode,
                 device=dev,
+                adapter=ad,
+                rerank_k=args.rerank_k,
+                rerank_scramble=args.rerank_scramble,
                 seed_offset=args.seed_offset,
             )
             out["tasks"][task] = res
