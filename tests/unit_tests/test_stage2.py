@@ -223,3 +223,49 @@ def test_ee_yaw_canonicalization_aligns_rotated_frames() -> None:
     q_can = _rot_z_quat_wxyz(q_90, -yaw)
     r_can = quat_wxyz_to_rotmat_torch(q_can)[0]
     torch.testing.assert_close(r_can, torch.eye(3), atol=1e-5, rtol=1e-5)
+
+
+def test_soft_patch_weights_excludes_table_and_b3_norm_parity() -> None:
+    from rlinf.models.embodiment.dynamics3d.stage2 import soft_patch_weights
+
+    # 1. Table points (z <= 8 mm) receive zero weight when foreground points exist above table.
+    pts = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 0.002],
+                [0.005, 0.0, 0.004],
+                [0.0, 0.0, 0.025],
+                [0.01, 0.0, 0.030],
+            ]
+        ]
+    )
+    valid = torch.ones((1, 4), dtype=torch.bool)
+    anc = torch.tensor([[0.0, 0.0, 0.020]])
+    w = soft_patch_weights(pts, valid, anc, radius_m=0.04, min_z_m=0.008)
+    assert float(w[0, :2].sum().item()) < 1e-6
+    assert abs(float(w[0, 2:].sum().item()) - 1.0) < 1e-5
+
+    # 2. B3 bsz=1 scramble bank preserves exact on-manifold scene norm (zero randn explosion).
+    cfg = Stage2Config(
+        dim=48, heads=4, layers=2, arch="dit", arm="B3", stage1_dim=48, num_queries=16
+    )
+    pol = Stage2ActionPolicy(cfg).eval()
+    b = _synth_stage2_batch(bsz=8, hor=8, nq=16, s1_dim=48)
+    pol.set_b3_scramble_bank(b["h_q"], b["global_latent"])
+    c_batched, _ = pol._encode_cond(b)
+    b1 = {k: v[:1] for k, v in b.items()}
+    c_single, _ = pol._encode_cond(b1)
+    ratio = float(c_single.norm().item() / c_batched.norm(dim=-1).mean().item())
+    assert 0.5 < ratio < 1.5, f"B3 bsz=1 norm drift: {ratio:.3f}"
+    # 3. Non-B3 arms have zero scramble buffers and bsz=1 compute_loss is finite.
+    for arm_name in ("B0", "B1", "B2"):
+        p_other = Stage2ActionPolicy(
+            Stage2Config(
+                dim=48, heads=4, layers=2, arch="dit", arm=arm_name, stage1_dim=48
+            )
+        )
+        assert not any(k.startswith("scramble_") for k in p_other.state_dict())
+    b1_s = {k: v[:1] for k, v in b.items()}
+    s1 = _tiny_stage1()
+    ad = ExecutionAdapter(hist_len=4, dim=32).eval()
+    assert torch.isfinite(pol.train().compute_loss(b1_s, stage1=s1, adapter=ad)["loss"])

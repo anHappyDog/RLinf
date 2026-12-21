@@ -33,13 +33,15 @@ class Stage2Config:
     arm: str = "B2"
     stage1_dim: int = 640
     voxel_feat_dim: int = 11
-    goal_anchor_radius_m: float = 0.06
-    phys_loss_weight: float = 1.0
-    feas_loss_weight: float = 0.5
-    phys_tau_min: float = 0.5
+    goal_anchor_radius_m: float = 0.04
+    patch_min_z_m: float = 0.008
+    phys_loss_weight: float = 0.08
+    feas_loss_weight: float = 0.05
+    phys_tau_min: float = 0.85
     table_z_floor_m: float = -0.005
     dpos_scale_m: float = 0.03
     grip_scale_m: float = 0.10
+    num_queries: int = 64
     ee_mode: str = EE_MODE_PARALLEL_JAW
 
     def __post_init__(self) -> None:
@@ -114,11 +116,16 @@ def soft_patch_weights(
     pts: torch.Tensor,
     valid: torch.Tensor,
     anchor: torch.Tensor,
-    radius_m: float = 0.06,
+    radius_m: float = 0.04,
+    min_z_m: float | None = None,
 ) -> torch.Tensor:
     """Pure geometric soft Gaussian weights ``[B, N]`` around ``anchor`` (zero ``obj_id``)."""
-    d2 = (pts.float() - anchor.float()[:, None, :]).pow(2).sum(dim=-1)
+    p = pts.float()
+    d2 = (p - anchor.float()[:, None, :]).pow(2).sum(dim=-1)
     v = valid.bool()
+    if min_z_m is not None:
+        v_hi = v & (p[..., 2] > float(min_z_m))
+        v = torch.where(v_hi.any(dim=-1, keepdim=True), v_hi, v)
     logits = torch.where(v, -0.5 * d2 / (float(radius_m) ** 2), -1e9)
     return torch.softmax(logits, dim=-1) * v.any(dim=-1, keepdim=True).float()
 
@@ -204,9 +211,16 @@ class ExecutionAdapter(nn.Module):
 class _VoxelContextEncoder(nn.Module):
     """Symmetric 4-frame voxel encoder for B0 (Scratch) using identical Stage 1 inputs."""
 
-    def __init__(self, voxel_feat_dim: int, dim: int, radius_m: float) -> None:
+    def __init__(
+        self,
+        voxel_feat_dim: int,
+        dim: int,
+        radius_m: float,
+        min_z_m: float | None = 0.008,
+    ) -> None:
         super().__init__()
         self.radius_m = radius_m
+        self.min_z_m = min_z_m
         self.pt_mlp = _mlp(3 + voxel_feat_dim + 3, dim, hidden=dim)
         self.fuse = _mlp(dim * 3, dim, hidden=dim)
 
@@ -221,7 +235,9 @@ class _VoxelContextEncoder(nn.Module):
         x = self.pt_mlp(torch.cat((vox_pos.float(), vox_feat.float(), rel), dim=-1))
         v = vox_valid.bool()
         vf = v.float()[..., None]
-        w_anc = soft_patch_weights(vox_pos, v, anchor_loc, self.radius_m)
+        w_anc = soft_patch_weights(
+            vox_pos, v, anchor_loc, self.radius_m, min_z_m=self.min_z_m
+        )
         p_anc = torch.einsum("bv,bvd->bd", w_anc, x)
         p_mean = (x * vf).sum(dim=1) / vf.sum(dim=1).clamp_min(1.0)
         p_max = torch.where(v[..., None], x, torch.full_like(x, -1e4)).amax(dim=1)
@@ -305,10 +321,24 @@ class Stage2ActionPolicy(nn.Module):
         self.config = cfg
         if cfg.arm == "B0":
             self.scene_enc: nn.Module = _VoxelContextEncoder(
-                cfg.voxel_feat_dim, cfg.dim, cfg.goal_anchor_radius_m
+                cfg.voxel_feat_dim,
+                cfg.dim,
+                cfg.goal_anchor_radius_m,
+                min_z_m=cfg.patch_min_z_m,
             )
         else:
             self.scene_enc = _mlp(cfg.stage1_dim * 3, cfg.dim, hidden=cfg.dim)
+        if cfg.arm == "B3":
+            self.register_buffer(
+                "scramble_hq",
+                torch.zeros((8, cfg.num_queries, cfg.stage1_dim), dtype=torch.float32),
+            )
+            self.register_buffer(
+                "scramble_glob",
+                torch.zeros((8, cfg.stage1_dim), dtype=torch.float32),
+            )
+            self.register_buffer("scramble_ready", torch.tensor(False))
+            self._b3_step = 0
         self.prop_enc = _mlp(cfg.hist_len * 6 + 7, cfg.dim, hidden=cfg.dim)
         self.goal_enc = _mlp(3 + cfg.horizon * 4, cfg.dim, hidden=cfg.dim)
         self.cond_norm = RMSNorm(cfg.dim)
@@ -323,6 +353,21 @@ class Stage2ActionPolicy(nn.Module):
             self.act_out = nn.Linear(cfg.dim, cfg.action_dim)
         else:
             self.unet = _DP3UNet1D(cfg.action_dim, cfg.dim)
+
+    def set_b3_scramble_bank(
+        self, hq_bank: torch.Tensor, glob_bank: torch.Tensor
+    ) -> None:
+        """Populate real on-manifold Stage 1 latents for B3 bsz=1 inference."""
+        if self.config.arm != "B3" or hq_bank.shape[0] == 0:
+            return
+        n_src = hq_bank.shape[0]
+        n_dst = self.scramble_hq.shape[0]
+        q = min(self.scramble_hq.shape[1], hq_bank.shape[1])
+        idx = torch.arange(n_dst, device=hq_bank.device) % n_src
+        with torch.no_grad():
+            self.scramble_hq[:, :q].copy_(hq_bank[idx, :q].float())
+            self.scramble_glob.copy_(glob_bank[idx].float())
+            self.scramble_ready.fill_(True)
 
     def _encode_cond(
         self, batch: dict[str, Any]
@@ -359,26 +404,31 @@ class Stage2ActionPolicy(nn.Module):
             hq = batch["h_q"].float()
             glob = batch["global_latent"].float()
             if cfg.arm == "B3":
-                # Scrambled Stage 1 control: mismatch scene across batch (or match-moment noise if B=1).
+                # Scrambled Stage 1 control: real mismatched on-manifold latents (exact norm parity).
                 if bsz > 1:
                     hq = torch.roll(hq, shifts=1, dims=0)
                     glob = torch.roll(glob, shifts=1, dims=0)
+                elif bool(self.scramble_ready.item()):
+                    idx = self._b3_step % self.scramble_hq.shape[0]
+                    self._b3_step += 1
+                    q_n = hq.shape[1]
+                    hq_b = self.scramble_hq[idx : idx + 1].to(hq.dtype)
+                    if hq_b.shape[1] >= q_n:
+                        hq = hq_b[:, :q_n]
+                    else:
+                        reps = (q_n + hq_b.shape[1] - 1) // hq_b.shape[1]
+                        hq = hq_b.repeat(1, reps, 1)[:, :q_n]
+                    glob = self.scramble_glob[idx : idx + 1].to(glob.dtype)
                 else:
-                    gen_s = torch.Generator(device=hq.device).manual_seed(99991)
-                    hq = (
-                        torch.randn(hq.shape, device=hq.device, generator=gen_s)
-                        * hq.std().clamp_min(1e-4)
-                        + hq.mean()
-                    )
-                    glob = (
-                        torch.randn(glob.shape, device=glob.device, generator=gen_s)
-                        * glob.std().clamp_min(1e-4)
-                        + glob.mean()
-                    )
+                    hq = torch.flip(hq, dims=[1])
             h_q_eff = hq
             qv = batch["query_valid"].bool()
             w_anc = soft_patch_weights(
-                batch["query_pts"], qv, anc, cfg.goal_anchor_radius_m
+                batch["query_pts"],
+                qv,
+                anc,
+                cfg.goal_anchor_radius_m,
+                min_z_m=cfg.patch_min_z_m,
             )
             hq_anc = torch.einsum("bq,bqd->bd", w_anc, hq)
             qvf = qv.float()[..., None]
@@ -411,10 +461,9 @@ class Stage2ActionPolicy(nn.Module):
         bsz = a_gt.shape[0]
         dev = a_gt.device
         a_gt_n = normalize_action(a_gt, cfg.dpos_scale_m, cfg.grip_scale_m)
-        # Stratified flow-time sampling: exact U(0,1) marginal with static half-batch >= phys_tau_min
-        # (eliminates per-step CPU-GPU sync from dynamic boolean indexing).
-        n_lo = bsz // 2
-        n_hi = bsz - n_lo
+        # Stratified flow-time sampling preserving exact U(0,1) marginal with n_hi >= phys_tau_min.
+        n_hi = max(1, int(round(bsz * (1.0 - cfg.phys_tau_min))))
+        n_lo = bsz - n_hi
         t_lo = torch.rand((n_lo,), device=dev, generator=generator) * cfg.phys_tau_min
         t_hi = cfg.phys_tau_min + torch.rand(
             (n_hi,), device=dev, generator=generator
@@ -475,6 +524,7 @@ class Stage2ActionPolicy(nn.Module):
                 batch["query_valid"][s],
                 batch["anchor_loc"][s],
                 cfg.goal_anchor_radius_m,
+                min_z_m=cfg.patch_min_z_m,
             )
             pred_patch = torch.einsum("bq,bqhd->bhd", wq, pred_disp.float())
             gm = batch["goal_mask"][s].float()

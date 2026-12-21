@@ -377,6 +377,45 @@ def _build_live_batch(
     return batch
 
 
+def _estimate_obj_from_depth(
+    frame: dict[str, np.ndarray],
+    prev_obj_w: np.ndarray,
+    deg: str,
+    device: torch.device,
+    seed: int,
+    *,
+    radius_m: float = 0.065,
+    min_z_m: float = 0.008,
+) -> np.ndarray:
+    """Zero-Oracle 3D foreground centroid tracker from live degraded depth (binary mask only)."""
+    gen = torch.Generator(device=device).manual_seed((seed + 17) & 0x7FFFFFFF)
+    depth_m = (
+        torch.from_numpy(frame["depth"])
+        .unsqueeze(0)
+        .unsqueeze(0)
+        .to(device=device, dtype=torch.float32)
+        * DEPTH_SCALE_M
+    )
+    seg = (
+        torch.from_numpy(frame["seg"])
+        .unsqueeze(0)
+        .unsqueeze(0)
+        .to(device=device, dtype=torch.long)
+    )
+    cam_k = torch.from_numpy(frame["cam_k"]).unsqueeze(0).to(device)
+    c2w = torch.from_numpy(frame["c2w"]).unsqueeze(0).unsqueeze(0).to(device)
+    pts_w, vd = unproject_depth_batch(
+        apply_depth_degradation(depth_m, deg, generator=gen), cam_k, c2w
+    )
+    pts = pts_w.reshape(-1, 3)
+    mask = (vd & (seg != SEG_AGENT)).reshape(-1) & (pts[:, 2] > float(min_z_m))
+    prev_t = torch.from_numpy(prev_obj_w.astype(np.float32)).to(device)
+    near = mask & ((pts - prev_t[None, :]).norm(dim=-1) <= float(radius_m))
+    if int(near.sum().item()) >= 8:
+        return pts[near].mean(dim=0).detach().cpu().numpy().astype(np.float64)
+    return prev_obj_w
+
+
 def eval_closed_loop_task(
     policy: Stage2ActionPolicy,
     stage1: Stage1Dynamics | None,
@@ -423,7 +462,7 @@ def eval_closed_loop_task(
     robot_segs = {int(lk.per_scene_id[0].item()) for lk in eu.agent.robot.links}
     base_cam, hand_cam = eu._sensors["base_camera"], eu._sensors["hand_camera"]
 
-    succs, progs_mm, final_dists_mm, max_lifts_mm = [], [], [], []
+    succs, lifts, progs_mm, final_dists_mm, max_lifts_mm = [], [], [], [], []
     hor = policy.config.horizon
 
     try:
@@ -447,9 +486,9 @@ def eval_closed_loop_task(
                 init_grip = 1.0
             else:
                 tgt_b = eu.cubeB.pose.p[0].detach().cpu().numpy().astype(np.float64)
-                tgt_w = np.array([tgt_b[0], tgt_b[1], 0.115], dtype=np.float64)
-                # Open jaws straddling cube at ~+10 mm above center (matching MuJoCo lift-onset p50).
-                stage_p = np.array([p0[0], p0[1], 0.036], dtype=np.float64)
+                tgt_w = np.array([tgt_b[0], tgt_b[1], 0.095], dtype=np.float64)
+                # Above top face of 40 mm cube (tip bottom ~40.1 mm, no pre-straddling cheat).
+                stage_p = np.array([p0[0], p0[1], 0.045], dtype=np.float64)
                 init_grip = 0.0
 
             # Approach to canonical staging neighborhood (6-9 cm from object, matching eval protocol).
@@ -487,21 +526,27 @@ def eval_closed_loop_task(
             hist: deque[dict[str, np.ndarray]] = deque(
                 [f0] * cfg1.hist_len, maxlen=cfg1.hist_len
             )
-            init_dist = float(np.linalg.norm(tgt_w - p0))
+            init_dist = float(
+                np.linalg.norm(
+                    (tgt_w - p0)[:2] if task == "PushCube-v1" else (tgt_w - p0)
+                )
+            )
             max_lift = 0.0
+            with torch.inference_mode():
+                est_obj = _estimate_obj_from_depth(
+                    f0, p0.copy(), deg, device, ep_seed * 100
+                )
             gen_act = torch.Generator(device=device).manual_seed(ep_seed * 31)
 
             for cyc in range(max_cycles):
-                cur_obj = actor.pose.p[0].detach().cpu().numpy().astype(np.float64)
-                max_lift = max(max_lift, float(cur_obj[2] - p0[2]))
                 if task == "PushCube-v1":
-                    rem = tgt_w - cur_obj
+                    rem = tgt_w - est_obj
                     rem[2] = 0.0
                 else:
                     rem = (
                         np.array([0.0, 0.0, 0.09], dtype=np.float64)
-                        if cur_obj[2] < 0.075
-                        else (tgt_w - cur_obj)
+                        if est_obj[2] < 0.075
+                        else (tgt_w - est_obj)
                     )
                 rmag = float(np.linalg.norm(rem))
                 step_goal = rem * min(1.0, 0.10 / max(rmag, 1e-6))
@@ -511,7 +556,7 @@ def eval_closed_loop_task(
                 with torch.inference_mode():
                     batch = _build_live_batch(
                         list(hist),
-                        cur_obj,
+                        est_obj,
                         g_disp,
                         cfg1,
                         stage1,
@@ -549,17 +594,22 @@ def eval_closed_loop_task(
                     eu.scene.update_render()
                     hist.append(_capture_frame())
 
-                fin_obj = actor.pose.p[0].detach().cpu().numpy().astype(np.float64)
-                max_lift = max(max_lift, float(fin_obj[2] - p0[2]))
+                # Ground-truth metric tracking only (never fed to policy); update depth tracker post-step.
+                gt_obj = actor.pose.p[0].detach().cpu().numpy().astype(np.float64)
+                max_lift = max(max_lift, float(gt_obj[2] - p0[2]))
+                with torch.inference_mode():
+                    est_obj = _estimate_obj_from_depth(
+                        hist[-1], est_obj, deg, device, ep_seed * 100 + cyc + 1
+                    )
                 if (
                     task == "PushCube-v1"
-                    and float(np.linalg.norm(fin_obj[:2] - tgt_w[:2])) < 0.055
+                    and float(np.linalg.norm(est_obj[:2] - tgt_w[:2])) < 0.055
                 ):
                     break
                 if (
                     task != "PushCube-v1"
-                    and max_lift > 0.045
-                    and float(np.linalg.norm(fin_obj[:2] - tgt_w[:2])) < 0.06
+                    and est_obj[2] > 0.065
+                    and float(np.linalg.norm(est_obj[:2] - tgt_w[:2])) < 0.060
                 ):
                     break
 
@@ -572,12 +622,14 @@ def eval_closed_loop_task(
                 )
             )
             prog = float((init_dist - fin_dist) * 1000.0)
+            lift_ok = float(max_lift >= 0.035)
             succ = (
                 float(fin_dist < 0.060)
                 if task == "PushCube-v1"
-                else float(max_lift >= 0.035)
+                else float(max_lift >= 0.035 and fin_dist < 0.080)
             )
             succs.append(succ)
+            lifts.append(lift_ok)
             progs_mm.append(prog)
             final_dists_mm.append(fin_dist * 1000.0)
             max_lifts_mm.append(max_lift * 1000.0)
@@ -588,11 +640,17 @@ def eval_closed_loop_task(
         "task": task,
         "degradation": deg,
         "n_episodes": n_episodes,
+        "seed_offset": seed_offset,
         "success_rate": round(float(np.mean(succs)), 4),
         "success_ci95": _boot_ci(succs),
+        "lift_rate": round(float(np.mean(lifts)), 4),
+        "lift_ci95": _boot_ci(lifts),
         "mean_progress_mm": round(float(np.mean(progs_mm)), 2),
         "mean_final_dist_mm": round(float(np.mean(final_dists_mm)), 2),
         "mean_max_lift_mm": round(float(np.mean(max_lifts_mm)), 2),
+        "ep_success": [int(x) for x in succs],
+        "ep_lift": [int(x) for x in lifts],
+        "ep_final_dist_mm": [round(float(x), 1) for x in final_dists_mm],
     }
 
 

@@ -537,10 +537,16 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
         arch=args.arch,
         arm=args.arm,
         stage1_dim=int(cache["stage1_dim"]),
+        num_queries=int(tr["h_q"].shape[1]),
+        goal_anchor_radius_m=args.goal_anchor_radius_m,
+        patch_min_z_m=args.patch_min_z_m,
+        phys_tau_min=args.phys_tau_min,
         phys_loss_weight=args.phys_loss_weight if args.arm in ("B2", "B3") else 0.0,
         feas_loss_weight=args.feas_loss_weight if args.arm in ("B2", "B3") else 0.0,
     )
     policy = Stage2ActionPolicy(cfg).to(device)
+    if cfg.arm == "B3":
+        policy.set_b3_scramble_bank(va["h_q"][:8], va["global_latent"][:8])
     ema = {
         _strip_orig_mod(k): v.detach().clone() for k, v in policy.state_dict().items()
     }
@@ -598,6 +604,8 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
             eff = min(0.995, (1.0 + step) / (10.0 + step))
             for k, v in policy.state_dict().items():
                 ck = _strip_orig_mod(k)
+                if ck.startswith("scramble_"):
+                    continue
                 if ema[ck].is_floating_point():
                     ema[ck].lerp_(v.detach().to(ema[ck].dtype), 1.0 - eff)
                 else:
@@ -653,7 +661,7 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
         )
         eval_ad.load_state_dict(a_ck["state_dict"], strict=True)
 
-    dpos_errs, grip_errs, phys_errs = [], [], []
+    dpos_errs, grip_errs, phys_errs, amp_ratios = [], [], [], []
     with torch.inference_mode():
         g_ev = torch.Generator(device=device).manual_seed(args.seed + 777)
         for s in range(0, n_va, 128):
@@ -672,6 +680,11 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
             grip_errs.append(
                 (a_pred[..., 9] - b["action_chunk"][..., 9]).abs().mean(dim=1)
             )
+            gt_mag = b["action_chunk"][..., :3].sum(dim=1).norm(dim=-1)
+            pr_mag = a_pred[..., :3].sum(dim=1).norm(dim=-1)
+            mv = gt_mag > 0.03
+            if mv.any():
+                amp_ratios.append(pr_mag[mv] / gt_mag[mv])
             if eval_ad is not None:
                 pose_c = b["ee_pose_cur_loc"].float()
                 b_fk, b_n, b_r = ee_local_delta_pose6d_to_boundary(
@@ -710,6 +723,7 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
                     b["query_valid"],
                     b["anchor_loc"],
                     cfg.goal_anchor_radius_m,
+                    min_z_m=cfg.patch_min_z_m,
                 )
                 pp = torch.einsum("bq,bqhd->bhd", wq, pd.float())[:, -1]
                 phys_errs.append((pp - b["goal_disp"][:, -1]).norm(dim=-1))
@@ -717,6 +731,9 @@ def train_policy(args: argparse.Namespace, device: torch.device) -> None:
     val_metrics = {
         "dpos_mm": round(float(torch.cat(dpos_errs).mean().item() * 1000.0), 3),
         "grip_mm": round(float(torch.cat(grip_errs).mean().item() * 1000.0), 3),
+        "amp_ratio": round(float(torch.cat(amp_ratios).mean().item()), 3)
+        if amp_ratios
+        else 1.0,
         "s1_goal_end_mm": round(float(torch.cat(phys_errs).mean().item() * 1000.0), 2)
         if phys_errs
         else 0.0,
@@ -775,8 +792,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--adapter-dim", type=int, default=128)
-    ap.add_argument("--phys-loss-weight", type=float, default=1.0)
-    ap.add_argument("--feas-loss-weight", type=float, default=0.5)
+    ap.add_argument("--goal-anchor-radius-m", type=float, default=0.04)
+    ap.add_argument("--patch-min-z-m", type=float, default=0.008)
+    ap.add_argument("--phys-tau-min", type=float, default=0.85)
+    ap.add_argument("--phys-loss-weight", type=float, default=0.08)
+    ap.add_argument("--feas-loss-weight", type=float, default=0.05)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--steps", type=int, default=3000)
     ap.add_argument("--lr", type=float, default=3e-4)
